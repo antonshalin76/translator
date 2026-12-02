@@ -273,14 +273,7 @@ impl ProcessDuplexRunner {
                 };
                 // Clear translation_running before returning/releasing lease or signaling thread_finished.
                 worker_lifecycle.finish();
-                let returned_lease = if thread_keep_lease.load(Ordering::Acquire) {
-                    lease.take()
-                } else {
-                    if let Some(mut held_lease) = lease.take() {
-                        let _ = held_lease.release();
-                    }
-                    None
-                };
+                let returned_lease = take_worker_stop_lease(result, &mut lease, &thread_keep_lease);
                 thread_finished.store(true, Ordering::Release);
                 let _ = done_sender.send((result, returned_lease));
             })
@@ -391,6 +384,21 @@ impl Drop for RunLifecycleDrop {
     }
 }
 
+fn take_worker_stop_lease(
+    result: Result<(), DuplexRuntimeError>,
+    lease: &mut Option<AudioOperationLease>,
+    keep_lease_on_stop: &AtomicBool,
+) -> Option<AudioOperationLease> {
+    if result.is_ok() && keep_lease_on_stop.load(Ordering::Acquire) {
+        lease.take()
+    } else {
+        if let Some(mut held_lease) = lease.take() {
+            let _ = held_lease.release();
+        }
+        None
+    }
+}
+
 struct ProcessActiveDuplex {
     stop_sender: watch::Sender<bool>,
     done_receiver:
@@ -403,14 +411,14 @@ struct ProcessActiveDuplex {
 impl ProcessActiveDuplex {
     fn finish_stop(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
         let _ = self.stop_sender.send(true);
-        let (_result, returned_lease) = self
+        let (result, returned_lease) = self
             .done_receiver
             .recv_timeout(STOP_TIMEOUT)
             .map_err(|_| DuplexRuntimeError::StopFailed)?;
         if let Some(thread) = self.thread.take() {
             thread.join().map_err(|_| DuplexRuntimeError::StopFailed)?;
         }
-        Ok(returned_lease)
+        Ok(if result.is_ok() { returned_lease } else { None })
     }
 }
 
@@ -1955,6 +1963,75 @@ mod tests {
         };
         assert_eq!(active.stop(), Ok(()));
         assert!(active.is_finished());
+    }
+
+    #[test]
+    fn process_active_duplex_stop_for_reconfigure_releases_lease_on_fatal_error_and_retains_on_ok()
+    {
+        let gate = AudioOperationGate::new();
+
+        // Case A: fatal teardown race returns Ok(None) and releases AudioOperationGate lease.
+        let mut lease_a = Some(gate.acquire_production().unwrap());
+        let (stop_tx_a, mut stop_rx_a) = watch::channel(false);
+        let (done_tx_a, done_rx_a) = std_mpsc::sync_channel(1);
+        let finished_a = Arc::new(AtomicBool::new(false));
+        let finished_a_worker = Arc::clone(&finished_a);
+        let keep_a = Arc::new(AtomicBool::new(false));
+        let keep_a_worker = Arc::clone(&keep_a);
+        let thread_a = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(wait_for_stop(&mut stop_rx_a));
+            let result = Err(DuplexRuntimeError::StartFailed);
+            let returned = take_worker_stop_lease(result, &mut lease_a, &keep_a_worker);
+            finished_a_worker.store(true, Ordering::Release);
+            let _ = done_tx_a.send((result, returned));
+        });
+        let mut active_a = ProcessActiveDuplex {
+            stop_sender: stop_tx_a,
+            done_receiver: done_rx_a,
+            thread: Some(thread_a),
+            finished: finished_a,
+            keep_lease_on_stop: keep_a,
+        };
+        let returned_a = active_a.stop_for_reconfigure().unwrap();
+        assert!(returned_a.is_none());
+        assert!(active_a.is_finished());
+        let round_trip_a = gate.acquire_human_round_trip(uuid::Uuid::new_v4()).unwrap();
+        drop(round_trip_a);
+
+        // Case B: clean stop_for_reconfigure retains Some(lease) while keeping gate busy.
+        let mut lease_b = Some(gate.acquire_production().unwrap());
+        let (stop_tx_b, mut stop_rx_b) = watch::channel(false);
+        let (done_tx_b, done_rx_b) = std_mpsc::sync_channel(1);
+        let finished_b = Arc::new(AtomicBool::new(false));
+        let finished_b_worker = Arc::clone(&finished_b);
+        let keep_b = Arc::new(AtomicBool::new(false));
+        let keep_b_worker = Arc::clone(&keep_b);
+        let thread_b = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(wait_for_stop(&mut stop_rx_b));
+            let result = Ok(());
+            let returned = take_worker_stop_lease(result, &mut lease_b, &keep_b_worker);
+            finished_b_worker.store(true, Ordering::Release);
+            let _ = done_tx_b.send((result, returned));
+        });
+        let mut active_b = ProcessActiveDuplex {
+            stop_sender: stop_tx_b,
+            done_receiver: done_rx_b,
+            thread: Some(thread_b),
+            finished: finished_b,
+            keep_lease_on_stop: keep_b,
+        };
+        let returned_b = active_b.stop_for_reconfigure().unwrap();
+        assert!(returned_b.is_some());
+        assert!(gate.acquire_human_round_trip(uuid::Uuid::new_v4()).is_err());
+        drop(returned_b);
+        let round_trip_b = gate.acquire_human_round_trip(uuid::Uuid::new_v4()).unwrap();
+        drop(round_trip_b);
     }
 
     #[test]
