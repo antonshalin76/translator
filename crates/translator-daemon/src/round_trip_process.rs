@@ -391,12 +391,14 @@ async fn execute_round_trip(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), RoundTripProcessError> {
     let mut outgoing_terminal = observer.outgoing_terminal_receiver();
-    resources.frames = resources
+    let capture_worker = resources
         .audio
         .as_mut()
-        .ok_or(RoundTripProcessError::Audio)?
-        .capture_english_utterance(&mut outgoing_terminal, stop)
-        .await?;
+        .ok_or(RoundTripProcessError::Audio)?;
+    resources.frames = tokio::select! {
+        _ = observer.wait_for_failure() => return Err(RoundTripProcessError::Progress),
+        captured = capture_worker.capture_english_utterance(&mut outgoing_terminal, stop) => captured?,
+    };
     tracing::info!(
         event = "round_trip_stage_completed",
         stage = "english_tap_capture",
@@ -743,6 +745,21 @@ impl ProgressObserver {
         }
     }
 
+    async fn wait_for_failure(&self) {
+        let mut receiver = self.checkpoint_sender.subscribe();
+        loop {
+            if matches!(
+                *receiver.borrow(),
+                RoundTripCheckpoint::Failed | RoundTripCheckpoint::Stopped
+            ) {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     async fn wait_for_incoming_terminal(
         &self,
         stop: &mut watch::Receiver<bool>,
@@ -778,6 +795,12 @@ impl ProgressObserver {
                 }
                 _ = wait_idle => {
                     let mut state = lock_recovering(&self.state);
+                    if matches!(
+                        state.checkpoint,
+                        RoundTripCheckpoint::Failed | RoundTripCheckpoint::Stopped
+                    ) {
+                        return Err(RoundTripProcessError::Progress);
+                    }
                     let target_ns = state
                         .incoming_playback_audible_until_ns
                         .saturating_add(INCOMING_SILENCE_SETTLE.as_nanos() as u64);

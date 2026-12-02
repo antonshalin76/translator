@@ -446,3 +446,92 @@ fn reconfigure_holds_audio_operation_gate_lease_across_stop_and_start() {
     let round_trip = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
     drop(round_trip);
 }
+
+#[test]
+fn reconfigure_returns_ok_without_restarting_after_background_fatal_exit() {
+    struct FatalStoppingRunner {
+        starts: AtomicUsize,
+        finished: Arc<AtomicBool>,
+        held_lease: Arc<Mutex<Option<AudioOperationLease>>>,
+    }
+
+    impl DuplexRunner for FatalStoppingRunner {
+        fn start(
+            &self,
+            _snapshot: RuntimeSnapshot,
+        ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
+            unreachable!("controller calls start_with_lease");
+        }
+
+        fn start_with_lease(
+            &self,
+            _snapshot: RuntimeSnapshot,
+            lease: AudioOperationLease,
+        ) -> Result<(Box<dyn ActiveDuplexRuntime>, Option<AudioOperationLease>), DuplexRuntimeError>
+        {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            *self.held_lease.lock().unwrap() = Some(lease);
+            struct FatalStoppingActive {
+                finished: Arc<AtomicBool>,
+                held_lease: Arc<Mutex<Option<AudioOperationLease>>>,
+            }
+            impl ActiveDuplexRuntime for FatalStoppingActive {
+                fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
+                    if let Some(mut lease) = self.held_lease.lock().unwrap().take() {
+                        let _ = lease.release();
+                    }
+                    Ok(())
+                }
+
+                fn stop_for_reconfigure(
+                    &mut self,
+                ) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
+                    if let Some(mut lease) = self.held_lease.lock().unwrap().take() {
+                        let _ = lease.release();
+                    }
+                    Ok(None)
+                }
+
+                fn is_finished(&self) -> bool {
+                    self.finished.load(Ordering::Acquire)
+                }
+            }
+            Ok((
+                Box::new(FatalStoppingActive {
+                    finished: Arc::clone(&self.finished),
+                    held_lease: Arc::clone(&self.held_lease),
+                }),
+                None,
+            ))
+        }
+    }
+
+    let gate = AudioOperationGate::new();
+    let finished = Arc::new(AtomicBool::new(false));
+    let held_lease = Arc::new(Mutex::new(None));
+    let runner = Arc::new(FatalStoppingRunner {
+        starts: AtomicUsize::new(0),
+        finished: Arc::clone(&finished),
+        held_lease: Arc::clone(&held_lease),
+    });
+    let controller = DuplexRuntimeHandle::with_runner_and_gate(runner.clone(), gate.clone());
+
+    // Case 1: stop_for_reconfigure raced background fatal exit (is_finished == false, reclaimed == None).
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    controller.reconfigure(RuntimeSnapshot::default()).unwrap();
+    assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
+    assert!(!controller.is_running());
+
+    // Case 2: reap_finished already sees finished == true before reconfigure runs.
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    if let Some(mut lease) = held_lease.lock().unwrap().take() {
+        assert!(lease.release());
+    }
+    finished.store(true, Ordering::Release);
+    controller.reconfigure(RuntimeSnapshot::default()).unwrap();
+    assert_eq!(runner.starts.load(Ordering::SeqCst), 2);
+    assert!(!controller.is_running());
+
+    let round_trip = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
+    drop(round_trip);
+}

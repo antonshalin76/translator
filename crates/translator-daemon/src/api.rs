@@ -438,15 +438,9 @@ async fn patch_direction(
                     .into_response();
                 };
                 let snapshot = state.store.snapshot();
-                match tokio::task::spawn_blocking(move || {
-                    if !controller.is_running() {
-                        return Ok(());
-                    }
-                    controller.reconfigure(snapshot)
-                })
-                .await
-                {
+                match tokio::task::spawn_blocking(move || controller.reconfigure(snapshot)).await {
                     Ok(Ok(())) => {}
+                    Ok(Err(error)) if error.code == "translation_not_running" => {}
                     Ok(Err(error)) => {
                         return ProblemDetails::new(error.status, error.code).into_response();
                     }

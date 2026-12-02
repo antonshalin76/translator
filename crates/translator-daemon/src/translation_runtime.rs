@@ -588,10 +588,7 @@ impl TranslationController for DuplexRuntimeHandle {
         let mut state = self.active.lock().expect("duplex runtime mutex poisoned");
         Self::reap_finished(&mut state);
         let Some(mut previous) = state.take() else {
-            return Err(ControlFailure {
-                status: StatusCode::CONFLICT,
-                code: "translation_not_running",
-            });
+            return Ok(());
         };
         let held_lease = previous.lease.take();
         let reclaimed_lease =
@@ -604,10 +601,7 @@ impl TranslationController for DuplexRuntimeHandle {
                 })?;
         let lease = match (held_lease, reclaimed_lease) {
             (Some(lease), _) | (None, Some(lease)) => lease,
-            (None, None) => self.gate.acquire_production().map_err(|_| ControlFailure {
-                status: StatusCode::CONFLICT,
-                code: "audio_operation_busy",
-            })?,
+            (None, None) => return Ok(()),
         };
         let (active, remaining_lease) = self
             .runner

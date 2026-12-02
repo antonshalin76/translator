@@ -316,3 +316,41 @@ fn runtime_capture_hard_stop_clears_enabled_state_and_rejects_more_audio() {
         Err(RuntimeMutationError::DebugCaptureUnavailable)
     );
 }
+
+#[test]
+fn trailing_empty_final_after_completed_turn_does_not_duplicate_debug_row() {
+    let store = RuntimeStore::default();
+    store.set_debug_text_enabled(true);
+
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some(("Привет".to_owned(), true)),
+        None,
+    ));
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        None,
+        Some(("Hello".to_owned(), true)),
+    ));
+    assert!(!store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some((String::new(), true)),
+        None,
+    ));
+    assert!(!store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        None,
+        Some((String::new(), true)),
+    ));
+
+    let (enabled, events) = store.debug_text_snapshot();
+    assert!(enabled);
+    assert_eq!(
+        events,
+        vec![translator_daemon::DebugTextEvent::for_direction(
+            translator_core::AudioDirection::Microphone,
+            "Привет",
+            "Hello",
+        )]
+    );
+}

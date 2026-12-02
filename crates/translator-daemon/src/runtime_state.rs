@@ -486,10 +486,12 @@ impl RuntimeStore {
             .expect("live debug partials mutex poisoned");
         let partial = &mut partials[slot];
         let max_bytes = crate::debug::MAX_DEBUG_TEXT_BYTES;
+        let mut updated = false;
 
         if let Some((chunk, is_final)) = transcript
             && !(partial.transcript_final && chunk.is_empty() && is_final)
         {
+            updated = true;
             if partial.transcript_final {
                 // New speech turn must open a fresh row instead of overwriting an earlier turn.
                 *partial = LiveDebugPartial::default();
@@ -509,6 +511,7 @@ impl RuntimeStore {
         if let Some((chunk, is_final)) = translation
             && !(partial.translation_final && chunk.is_empty() && is_final)
         {
+            updated = true;
             if partial.translation_final {
                 *partial = LiveDebugPartial::default();
             }
@@ -524,7 +527,7 @@ impl RuntimeStore {
             partial.translation_final = is_final;
         }
 
-        if partial.transcript.is_empty() && partial.translation.is_empty() {
+        if !updated || (partial.transcript.is_empty() && partial.translation.is_empty()) {
             return false;
         }
         let event = DebugTextEvent::for_direction(

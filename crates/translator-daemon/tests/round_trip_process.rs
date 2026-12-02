@@ -45,6 +45,7 @@ enum Scenario {
     NoDebugTextStageEvents,
     AudioWithoutOutcome,
     IncomingDrainWait,
+    EarlyProviderFailure,
 }
 
 struct Shared {
@@ -270,6 +271,16 @@ impl RoundTripAudioWorker for FakeAudio {
             self.shared.action("capture");
             match self.shared.scenario {
                 Scenario::Timeout => future::pending().await,
+                Scenario::EarlyProviderFailure => {
+                    let observer = self.shared.observer.lock().unwrap().clone().unwrap();
+                    observer.observe(DuplexRuntimeEvent::ProviderError {
+                        direction: AudioDirection::Microphone,
+                        utterance_id: None,
+                        code: SafeProviderErrorCode::ProviderAuthFailed,
+                        retryable: false,
+                    });
+                    future::pending().await
+                }
                 Scenario::Stop => {
                     if !*stop.borrow() {
                         let _ = stop.changed().await;
@@ -599,6 +610,24 @@ fn dropped_provider_utterance_fails_fast_without_waiting_for_session_timeout() {
 fn incoming_provider_drop_wakes_an_active_checkpoint_wait() {
     let shared = Shared::new(Scenario::IncomingProviderDrop);
     let timeout = Duration::from_secs(4);
+    let (store, gate, controller) = controller(Arc::clone(&shared), timeout);
+    let started = Instant::now();
+
+    RoundTripController::start(&controller).unwrap();
+    let snapshot = wait_for_checkpoint(&store, RoundTripCheckpoint::Failed);
+    wait_for_gate(&gate, AudioOperationState::Idle);
+
+    assert_eq!(
+        snapshot.self_test.status.safe_error,
+        Some(translator_daemon::RoundTripErrorCode::RuntimeFailed)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn early_provider_error_aborts_empty_capture_without_waiting_for_timeout() {
+    let shared = Shared::new(Scenario::EarlyProviderFailure);
+    let timeout = Duration::from_secs(10);
     let (store, gate, controller) = controller(Arc::clone(&shared), timeout);
     let started = Instant::now();
 
