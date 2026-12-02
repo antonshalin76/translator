@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -98,9 +100,58 @@ def has_go_away(message: Any) -> bool:
     return getattr(message, "go_away", None) is not None
 
 
+_AUTH_STATUS_RE = re.compile(r"\b(?:401|403)\b")
+_RATE_LIMIT_STATUS_RE = re.compile(r"\b429\b")
+_AUTH_STATUS_NAMES = frozenset(
+    {"UNAUTHENTICATED", "PERMISSION_DENIED", "UNAUTHORIZED", "FORBIDDEN"}
+)
+_RATE_LIMIT_STATUS_NAMES = frozenset(
+    {"RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}
+)
+
+
+def _extract_error_codes(error: BaseException) -> tuple[set[int], set[str]]:
+    numeric_codes: set[int] = set()
+    named_codes: set[str] = set()
+    candidates: list[Any] = [error]
+    response = getattr(error, "response", None)
+    if response is not None:
+        candidates.append(response)
+
+    for candidate in candidates:
+        for attr in ("code", "status_code", "status"):
+            raw = getattr(candidate, attr, None)
+            if callable(raw):
+                with contextlib.suppress(Exception):
+                    raw = raw()
+            if raw is None:
+                continue
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                numeric_codes.add(raw)
+                continue
+            if isinstance(raw, str):
+                named_codes.add(raw.strip().upper())
+                continue
+            name = getattr(raw, "name", None)
+            if isinstance(name, str):
+                named_codes.add(name.strip().upper())
+            value = getattr(raw, "value", None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                numeric_codes.add(value)
+    return numeric_codes, named_codes
+
+
 def classify_gemini_error(error: BaseException) -> SafeErrorCode:
+    numeric_codes, named_codes = _extract_error_codes(error)
+    if not numeric_codes.isdisjoint({401, 403}) or not named_codes.isdisjoint(
+        _AUTH_STATUS_NAMES
+    ):
+        return SafeErrorCode.PROVIDER_AUTH_FAILED
+    if 429 in numeric_codes or not named_codes.isdisjoint(_RATE_LIMIT_STATUS_NAMES):
+        return SafeErrorCode.RATE_LIMITED
+
     text = str(error).lower()
-    if any(
+    if _AUTH_STATUS_RE.search(text) is not None or any(
         token in text
         for token in (
             "api key",
@@ -109,15 +160,13 @@ def classify_gemini_error(error: BaseException) -> SafeErrorCode:
             "permission_denied",
             "permission denied",
             "unauthorized",
-            "401",
-            "403",
             "provider_auth_failed",
         )
     ):
         return SafeErrorCode.PROVIDER_AUTH_FAILED
-    if any(
+    if _RATE_LIMIT_STATUS_RE.search(text) is not None or any(
         token in text
-        for token in ("429", "rate limit", "rate_limit", "resource_exhausted", "quota")
+        for token in ("rate limit", "rate_limit", "resource_exhausted", "quota")
     ):
         return SafeErrorCode.RATE_LIMITED
     if "language" in text and any(

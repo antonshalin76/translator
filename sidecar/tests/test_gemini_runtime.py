@@ -1033,3 +1033,46 @@ def test_publication_error_and_cancelled_connect_still_cleanup_sessions() -> Non
         assert req3.session_id not in provider_cancel._sessions
 
     asyncio.run(run())
+
+
+def test_submit_frame_and_update_debug_text_noop_after_server_close() -> None:
+    async def run() -> None:
+        @asynccontextmanager
+        async def auth_fail_factory(req, api_key, resumption_handle):
+            yield FakeLiveSession(
+                [RuntimeError("401 UNAUTHENTICATED: API key invalid")]
+            )
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=auth_fail_factory,
+        )
+        req = make_open_request()
+
+        async def publish(batch, commit):
+            commit()
+
+        await provider.open_session(req, publish)
+        session = provider._sessions[req.session_id]
+        await asyncio.wait_for(session.closed_event.wait(), timeout=2.0)
+        assert session.closed is True
+
+        # While the closed session is still in the registry before wait_publications,
+        # in-flight frames and debug text updates must no-op instead of raising open_session_required.
+        await provider.submit_frame(make_input_frame(req, uuid4(), uuid4(), 0))
+        await provider.update_debug_text(
+            UpdateDebugText(session_id=req.session_id, enabled=True)
+        )
+
+        await provider.wait_publications(req.session_id)
+        assert req.session_id not in provider._sessions
+
+        with pytest.raises(GeminiProviderProtocolError, match="open_session_required"):
+            await provider.submit_frame(make_input_frame(req, uuid4(), uuid4(), 0))
+        with pytest.raises(GeminiProviderProtocolError, match="open_session_required"):
+            await provider.update_debug_text(
+                UpdateDebugText(session_id=req.session_id, enabled=True)
+            )
+
+    asyncio.run(run())

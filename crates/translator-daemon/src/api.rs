@@ -134,6 +134,10 @@ pub trait TranslationController: Send + Sync {
         true
     }
 
+    fn manages_runtime_store(&self) -> bool {
+        false
+    }
+
     fn reconfigure(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
         self.stop()?;
         self.start(snapshot)
@@ -327,10 +331,10 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
         }
         None => state.store.snapshot(),
     };
-    let controller_check = controller.clone();
+    let manages_store = controller.manages_runtime_store();
     match tokio::task::spawn_blocking(move || controller.start(snapshot)).await {
         Ok(Ok(())) => {
-            if controller_check.is_running() {
+            if !manages_store {
                 state.store.set_translation_running(true);
             }
             Json(state.store.snapshot()).into_response()
@@ -352,9 +356,12 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
         )
         .into_response();
     };
+    let manages_store = controller.manages_runtime_store();
     match tokio::task::spawn_blocking(move || controller.stop()).await {
         Ok(Ok(())) => {
-            state.store.set_translation_running(false);
+            if !manages_store {
+                state.store.set_translation_running(false);
+            }
             if let Some(manual_routes) = state.manual_routes.clone() {
                 let store = state.store.clone();
                 if tokio::task::spawn_blocking(move || manual_routes.refresh_audio_state(&store))
@@ -440,10 +447,13 @@ async fn patch_direction(
                     .into_response();
                 };
                 let snapshot = state.store.snapshot();
+                let manages_store = controller.manages_runtime_store();
                 match tokio::task::spawn_blocking(move || controller.reconfigure(snapshot)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        state.store.set_translation_running(false);
+                        if !manages_store {
+                            state.store.set_translation_running(false);
+                        }
                         return ProblemDetails::new(error.status, error.code).into_response();
                     }
                     Err(_) => {

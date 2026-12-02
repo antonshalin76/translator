@@ -353,6 +353,11 @@ fn fatal_background_exit_releases_gate_and_allows_restart_without_stop() {
     finished.store(true, Ordering::Release);
 
     assert!(!controller.is_running());
+    // Stop after fatal exit must report not-running after reaping the finished handle.
+    assert_eq!(
+        controller.stop().unwrap_err().code,
+        "translation_not_running"
+    );
     // Round-trip self-test can acquire the shared gate immediately.
     let round_trip_lease = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
     drop(round_trip_lease);

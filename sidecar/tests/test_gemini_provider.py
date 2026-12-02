@@ -227,6 +227,35 @@ def test_resumption_and_go_away_helpers_and_error_classification() -> None:
     assert has_go_away(msg) is True
 
     assert classify_gemini_error(RuntimeError("401 UNAUTHENTICATED: API key invalid")) is SafeErrorCode.PROVIDER_AUTH_FAILED
+    assert classify_gemini_error(RuntimeError("HTTP 403 Forbidden")) is SafeErrorCode.PROVIDER_AUTH_FAILED
     assert classify_gemini_error(RuntimeError("429 RESOURCE_EXHAUSTED quota")) is SafeErrorCode.RATE_LIMITED
+    assert classify_gemini_error(RuntimeError("status=429")) is SafeErrorCode.RATE_LIMITED
     assert classify_gemini_error(RuntimeError("unsupported language code")) is SafeErrorCode.UNSUPPORTED_LANGUAGE
     assert classify_gemini_error(RuntimeError("socket reset by peer")) is SafeErrorCode.PROVIDER_UNAVAILABLE
+    # Ephemeral ports and byte counts must not false-positive as 401/403/429.
+    assert classify_gemini_error(RuntimeError("connection reset on port 40123")) is SafeErrorCode.PROVIDER_UNAVAILABLE
+    assert classify_gemini_error(RuntimeError("truncated 1403 bytes")) is SafeErrorCode.PROVIDER_UNAVAILABLE
+    assert classify_gemini_error(RuntimeError("peer 10.0.0.1:42901 closed")) is SafeErrorCode.PROVIDER_UNAVAILABLE
+
+    class StructuredError(RuntimeError):
+        def __init__(self, *, code=None, status_code=None, response=None) -> None:
+            super().__init__("opaque failure")
+            self.code = code
+            self.status_code = status_code
+            self.response = response
+
+    assert classify_gemini_error(StructuredError(code=401)) is SafeErrorCode.PROVIDER_AUTH_FAILED
+    assert classify_gemini_error(StructuredError(status_code=403)) is SafeErrorCode.PROVIDER_AUTH_FAILED
+    assert classify_gemini_error(StructuredError(response=SimpleNamespace(status_code=429))) is SafeErrorCode.RATE_LIMITED
+    assert (
+        classify_gemini_error(
+            StructuredError(code=lambda: SimpleNamespace(name="PERMISSION_DENIED"))
+        )
+        is SafeErrorCode.PROVIDER_AUTH_FAILED
+    )
+    assert (
+        classify_gemini_error(
+            StructuredError(code=lambda: SimpleNamespace(name="RESOURCE_EXHAUSTED"))
+        )
+        is SafeErrorCode.RATE_LIMITED
+    )

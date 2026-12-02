@@ -35,7 +35,7 @@ use crate::{
 };
 
 const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(15);
-const START_ACK_TIMEOUT: Duration = Duration::from_secs(25);
+const START_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
@@ -96,6 +96,10 @@ pub trait DuplexRunner: Send + Sync {
         &self,
         snapshot: RuntimeSnapshot,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError>;
+
+    fn manages_runtime_store(&self) -> bool {
+        false
+    }
 
     fn start_with_lease(
         &self,
@@ -230,7 +234,7 @@ impl ProcessDuplexRunner {
         mut lease: Option<AudioOperationLease>,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
         if launch.bypass_only() {
-            return Ok(Box::new(BypassActiveDuplex { _lease: lease }));
+            return Ok(Box::new(BypassActiveDuplex::new(lease, self.store.clone())));
         }
         let config = self.config.clone();
         let observer = self.observer.clone();
@@ -240,9 +244,12 @@ impl ProcessDuplexRunner {
         let (stop_sender, stop_receiver) = watch::channel(false);
         let (ack_sender, ack_receiver) = std_mpsc::sync_channel(1);
         let (done_sender, done_receiver) = std_mpsc::sync_channel(1);
+        let lifecycle = RunLifecycle::new(store.clone());
+        let worker_lifecycle = lifecycle.clone();
         let thread = thread::Builder::new()
             .name("translator-duplex-runtime".into())
             .spawn(move || {
+                let _worker_drop = RunLifecycleDrop(worker_lifecycle.clone());
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
@@ -255,12 +262,15 @@ impl ProcessDuplexRunner {
                         ack_sender,
                         observer,
                         store,
+                        &worker_lifecycle,
                     )),
                     Err(_) => {
                         let _ = ack_sender.send(Err(DuplexRuntimeError::StartFailed));
                         Err(DuplexRuntimeError::StartFailed)
                     }
                 };
+                // Clear translation_running before releasing lease or signaling thread_finished.
+                worker_lifecycle.finish();
                 if let Some(mut held_lease) = lease.take() {
                     let _ = held_lease.release();
                 }
@@ -276,12 +286,16 @@ impl ProcessDuplexRunner {
                 finished,
             })),
             Ok(Err(error)) => {
+                lifecycle.abort_start();
                 let _ = stop_sender.send(true);
+                drop(ack_receiver);
                 let _ = thread.join();
                 Err(error)
             }
             Err(_) => {
+                lifecycle.abort_start();
                 let _ = stop_sender.send(true);
+                drop(ack_receiver);
                 let _ = thread.join();
                 Err(DuplexRuntimeError::StartFailed)
             }
@@ -298,6 +312,10 @@ impl DuplexRunner for ProcessDuplexRunner {
         self.start_launch(launch, None)
     }
 
+    fn manages_runtime_store(&self) -> bool {
+        self.store.is_some()
+    }
+
     fn start_with_lease(
         &self,
         snapshot: RuntimeSnapshot,
@@ -307,6 +325,65 @@ impl DuplexRunner for ProcessDuplexRunner {
         let launch = DuplexLaunch::try_from(snapshot)?;
         let active = self.start_launch(launch, Some(lease))?;
         Ok((active, None))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunLifecycleState {
+    Starting,
+    Running,
+    Ended,
+}
+
+#[derive(Clone)]
+struct RunLifecycle {
+    state: Arc<Mutex<RunLifecycleState>>,
+    store: Option<RuntimeStore>,
+}
+
+impl RunLifecycle {
+    fn new(store: Option<RuntimeStore>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RunLifecycleState::Starting)),
+            store,
+        }
+    }
+
+    fn commit_running(&self, stop: &watch::Receiver<bool>) -> bool {
+        let mut state = self.state.lock().expect("run lifecycle mutex poisoned");
+        if *state != RunLifecycleState::Starting || *stop.borrow() {
+            *state = RunLifecycleState::Ended;
+            return false;
+        }
+        *state = RunLifecycleState::Running;
+        if let Some(store) = self.store.as_ref() {
+            store.set_translation_running(true);
+        }
+        true
+    }
+
+    fn abort_start(&self) {
+        let mut state = self.state.lock().expect("run lifecycle mutex poisoned");
+        if *state == RunLifecycleState::Starting {
+            *state = RunLifecycleState::Ended;
+        }
+    }
+
+    fn finish(&self) {
+        let mut state = self.state.lock().expect("run lifecycle mutex poisoned");
+        let was_running = *state == RunLifecycleState::Running;
+        *state = RunLifecycleState::Ended;
+        if was_running && let Some(store) = self.store.as_ref() {
+            store.set_translation_running(false);
+        }
+    }
+}
+
+struct RunLifecycleDrop(RunLifecycle);
+
+impl Drop for RunLifecycleDrop {
+    fn drop(&mut self) {
+        self.0.finish();
     }
 }
 
@@ -336,15 +413,47 @@ impl ActiveDuplexRuntime for ProcessActiveDuplex {
 }
 
 struct BypassActiveDuplex {
-    _lease: Option<AudioOperationLease>,
+    lease: Option<AudioOperationLease>,
+    store: Option<RuntimeStore>,
+    stopped: bool,
+}
+
+impl BypassActiveDuplex {
+    fn new(lease: Option<AudioOperationLease>, store: Option<RuntimeStore>) -> Self {
+        if let Some(store) = store.as_ref() {
+            store.set_translation_running(true);
+        }
+        Self {
+            lease,
+            store,
+            stopped: false,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if let Some(store) = self.store.as_ref() {
+            store.set_translation_running(false);
+        }
+        if let Some(mut lease) = self.lease.take() {
+            let _ = lease.release();
+        }
+    }
 }
 
 impl ActiveDuplexRuntime for BypassActiveDuplex {
     fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
-        if let Some(mut lease) = self._lease.take() {
-            let _ = lease.release();
-        }
+        self.shutdown();
         Ok(())
+    }
+}
+
+impl Drop for BypassActiveDuplex {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -390,6 +499,7 @@ impl DuplexRuntimeHandle {
 
     fn stop_active(&self) -> Result<(), DuplexRuntimeError> {
         let mut state = self.active.lock().expect("duplex runtime mutex poisoned");
+        Self::reap_finished(&mut state);
         let mut active = state.take().ok_or(DuplexRuntimeError::StopFailed)?;
         active.runtime.stop()
     }
@@ -446,6 +556,10 @@ impl TranslationController for DuplexRuntimeHandle {
         let mut state = self.active.lock().expect("duplex runtime mutex poisoned");
         Self::reap_finished(&mut state);
         state.is_some()
+    }
+
+    fn manages_runtime_store(&self) -> bool {
+        self.runner.manages_runtime_store()
     }
 }
 
@@ -680,14 +794,13 @@ async fn shutdown_fatal(
     supervisor: &mut SidecarSupervisor<ProcessSidecarRuntime>,
     store: Option<&RuntimeStore>,
     mark_provider_unready: bool,
+    lifecycle: &RunLifecycle,
 ) {
     let _ = supervisor.shutdown().await;
-    if let Some(store) = store {
-        if mark_provider_unready {
-            store.set_provider_ready(false);
-        }
-        store.set_translation_running(false);
+    if mark_provider_unready && let Some(store) = store {
+        store.set_provider_ready(false);
     }
+    lifecycle.finish();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,6 +818,7 @@ async fn run_process_duplex(
     ack: std_mpsc::SyncSender<Result<(), DuplexRuntimeError>>,
     observer: Arc<dyn DuplexRuntimeObserver>,
     store: Option<RuntimeStore>,
+    lifecycle: &RunLifecycle,
 ) -> Result<(), DuplexRuntimeError> {
     let runtime = ProcessSidecarRuntime::new(
         config.python,
@@ -723,14 +837,19 @@ async fn run_process_duplex(
         .launch()
         .cloned()
         .ok_or(DuplexRuntimeError::StartFailed)?;
-    if let Err(error) = wait_provider_ready(
-        &config.socket_path,
-        &sidecar_launch.token,
-        sidecar_launch.generation_id,
-        PROVIDER_READY_TIMEOUT,
-    )
-    .await
-    {
+    let ready_result = tokio::select! {
+        _ = wait_for_stop(&mut stop) => {
+            let _ = supervisor.shutdown().await;
+            return Ok(());
+        }
+        result = wait_provider_ready(
+            &config.socket_path,
+            &sidecar_launch.token,
+            sidecar_launch.generation_id,
+            PROVIDER_READY_TIMEOUT,
+        ) => result,
+    };
+    if let Err(error) = ready_result {
         if let Some(store) = store.as_ref() {
             store.set_provider_ready(false);
         }
@@ -755,21 +874,29 @@ async fn run_process_duplex(
             if let Some(ack) = ack.take() {
                 let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
             }
-            shutdown_fatal(&mut supervisor, store.as_ref(), true).await;
+            shutdown_fatal(&mut supervisor, store.as_ref(), true, lifecycle).await;
             return Err(DuplexRuntimeError::StartFailed);
         };
-        let microphone = prepare_optional_direction(
-            sync_direction_debug_text(launch.microphone.clone(), store.as_ref()),
-            &config.socket_path,
-            &sidecar_launch.token,
-        )
-        .await;
-        let speaker = prepare_optional_direction(
-            sync_direction_debug_text(launch.speaker.clone(), store.as_ref()),
-            &config.socket_path,
-            &sidecar_launch.token,
-        )
-        .await;
+        let (microphone, speaker) = tokio::select! {
+            _ = wait_for_stop(&mut stop) => {
+                let _ = supervisor.shutdown().await;
+                return Ok(());
+            }
+            results = async {
+                tokio::join!(
+                    prepare_optional_direction(
+                        sync_direction_debug_text(launch.microphone.clone(), store.as_ref()),
+                        &config.socket_path,
+                        &sidecar_launch.token,
+                    ),
+                    prepare_optional_direction(
+                        sync_direction_debug_text(launch.speaker.clone(), store.as_ref()),
+                        &config.socket_path,
+                        &sidecar_launch.token,
+                    ),
+                )
+            } => results,
+        };
         let (microphone, speaker) = match (microphone, speaker) {
             (Ok(microphone), Ok(speaker)) => (microphone, speaker),
             (microphone, speaker) => {
@@ -781,7 +908,7 @@ async fn run_process_duplex(
                 if let Some(ack) = ack.take() {
                     let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
                 }
-                shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                 return Err(DuplexRuntimeError::StartFailed);
             }
         };
@@ -789,7 +916,7 @@ async fn run_process_duplex(
             if let Some(ack) = ack.take() {
                 let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
             }
-            shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
             return Err(DuplexRuntimeError::StartFailed);
         }
         let microphone_id = microphone
@@ -803,13 +930,14 @@ async fn run_process_duplex(
                 if let Some(ack) = ack.take() {
                     let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
                 }
-                shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                 return Err(DuplexRuntimeError::StartFailed);
             }
         }
         if let Some(ack) = ack.take() {
-            if let Some(store) = store.as_ref() {
-                store.set_translation_running(true);
+            if !lifecycle.commit_running(&stop) {
+                let _ = supervisor.shutdown().await;
+                return Ok(());
             }
             let _ = ack.send(Ok(()));
         }
@@ -818,11 +946,11 @@ async fn run_process_duplex(
         let restart_session = match (microphone, speaker) {
             (Some(microphone), Some(speaker)) => {
                 let Some(microphone_id) = microphone_id else {
-                    shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                    shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                     return Err(DuplexRuntimeError::StartFailed);
                 };
                 let Some(speaker_id) = speaker_id else {
-                    shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                    shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                     return Err(DuplexRuntimeError::StartFailed);
                 };
                 let microphone_future = run_direction(
@@ -866,7 +994,7 @@ async fn run_process_duplex(
                             return Ok(());
                         }
                         if matches!(result, Ok(DirectionExit::Fatal)) {
-                            shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                             return Err(DuplexRuntimeError::StartFailed);
                         }
                         microphone_id
@@ -879,7 +1007,7 @@ async fn run_process_duplex(
                             return Ok(());
                         }
                         if matches!(result, Ok(DirectionExit::Fatal)) {
-                            shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                             return Err(DuplexRuntimeError::StartFailed);
                         }
                         speaker_id
@@ -917,7 +1045,7 @@ async fn run_process_duplex(
                             return Ok(());
                         }
                         if matches!(result, Ok(DirectionExit::Fatal)) {
-                            shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                             return Err(DuplexRuntimeError::StartFailed);
                         }
                         session_id
@@ -925,7 +1053,7 @@ async fn run_process_duplex(
                 }
             }
             (None, None) => {
-                shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+                shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
                 return Err(DuplexRuntimeError::StartFailed);
             }
         };
@@ -935,32 +1063,39 @@ async fn run_process_duplex(
         }
 
         if register_fault_restart(&mut restart_count, observer.as_ref()).is_err() {
-            shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
             return Err(DuplexRuntimeError::StartFailed);
         }
         tracing::warn!(event = "duplex_generation_restart", attempt = restart_count);
-        if supervisor
-            .close_session(restart_session, std::future::pending())
-            .await
-            .is_err()
-        {
-            shutdown_fatal(&mut supervisor, store.as_ref(), false).await;
+        let close_result = tokio::select! {
+            _ = wait_for_stop(&mut stop) => {
+                let _ = supervisor.shutdown().await;
+                return Ok(());
+            }
+            result = supervisor.close_session(restart_session, std::future::pending()) => result,
+        };
+        if close_result.is_err() {
+            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
             return Err(DuplexRuntimeError::StartFailed);
         }
         let Some(sidecar_launch) = supervisor.launch().cloned() else {
-            shutdown_fatal(&mut supervisor, store.as_ref(), true).await;
+            shutdown_fatal(&mut supervisor, store.as_ref(), true, lifecycle).await;
             return Err(DuplexRuntimeError::StartFailed);
         };
-        if wait_provider_ready(
-            &config.socket_path,
-            &sidecar_launch.token,
-            sidecar_launch.generation_id,
-            PROVIDER_READY_TIMEOUT,
-        )
-        .await
-        .is_err()
-        {
-            shutdown_fatal(&mut supervisor, store.as_ref(), true).await;
+        let restart_ready = tokio::select! {
+            _ = wait_for_stop(&mut stop) => {
+                let _ = supervisor.shutdown().await;
+                return Ok(());
+            }
+            result = wait_provider_ready(
+                &config.socket_path,
+                &sidecar_launch.token,
+                sidecar_launch.generation_id,
+                PROVIDER_READY_TIMEOUT,
+            ) => result,
+        };
+        if restart_ready.is_err() {
+            shutdown_fatal(&mut supervisor, store.as_ref(), true, lifecycle).await;
             return Err(DuplexRuntimeError::StartFailed);
         }
     }
@@ -1519,10 +1654,11 @@ fn register_fault_restart(
 }
 
 async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
-    if *stop.borrow() {
-        return;
+    while !*stop.borrow() {
+        if stop.changed().await.is_err() {
+            return;
+        }
     }
-    let _ = stop.changed().await;
 }
 
 fn monotonic_ns() -> u64 {
@@ -1765,5 +1901,37 @@ mod tests {
         };
         assert_eq!(active.stop(), Ok(()));
         assert!(active.is_finished());
+    }
+
+    #[test]
+    fn start_ack_timeout_covers_concurrent_startup_budget() {
+        assert!(START_ACK_TIMEOUT >= PROVIDER_READY_TIMEOUT + DIRECTION_OPEN_TIMEOUT);
+    }
+
+    #[test]
+    fn run_lifecycle_prevents_commit_after_abort_and_clears_once() {
+        let store = RuntimeStore::default();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let aborted = RunLifecycle::new(Some(store.clone()));
+        aborted.abort_start();
+        assert!(!aborted.commit_running(&stop_rx));
+        assert!(!store.snapshot().translation_running);
+
+        let (stopped_tx, stopped_rx) = watch::channel(true);
+        drop(stopped_tx);
+        let pre_stopped = RunLifecycle::new(Some(store.clone()));
+        assert!(!pre_stopped.commit_running(&stopped_rx));
+        assert!(!store.snapshot().translation_running);
+
+        let running = RunLifecycle::new(Some(store.clone()));
+        assert!(running.commit_running(&stop_rx));
+        assert!(store.snapshot().translation_running);
+        {
+            let _drop_guard = RunLifecycleDrop(running.clone());
+        }
+        assert!(!store.snapshot().translation_running);
+        running.finish();
+        assert!(!store.snapshot().translation_running);
     }
 }

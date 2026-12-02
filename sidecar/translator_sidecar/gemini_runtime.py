@@ -206,10 +206,10 @@ class GeminiLiveProvider:
         self._event_sequences.pop(session.request.session_id, None)
 
     async def submit_frame(self, frame: ProviderInputFrame) -> None:
-        session = self._active_session(frame.session_id)
-        self._validate_frame(session, frame)
-        if session.close_requested:
+        session = self._require_session(frame.session_id)
+        if session.close_requested or session.closed:
             return
+        self._validate_frame(session, frame)
         try:
             session.input_queue.put_nowait(frame.pcm)
         except asyncio.QueueFull:
@@ -220,11 +220,13 @@ class GeminiLiveProvider:
                 session.input_queue.put_nowait(frame.pcm)
 
     async def cancel_utterance(self, request: CancelUtterance) -> None:
-        self._active_session(request.session_id)
+        self._require_session(request.session_id)
         raise GeminiProviderProtocolError("cancellation_unsupported")
 
     async def update_debug_text(self, request: UpdateDebugText) -> None:
-        session = self._active_session(request.session_id)
+        session = self._require_session(request.session_id)
+        if session.close_requested or session.closed:
+            return
         if session.debug_text_enabled != request.enabled:
             session.debug_text_enabled = request.enabled
             session.config_reload_event.set()
@@ -693,9 +695,9 @@ class GeminiLiveProvider:
             safe_error=safe_error,
         )
 
-    def _active_session(self, session_id: UUID) -> _GeminiSession:
+    def _require_session(self, session_id: UUID) -> _GeminiSession:
         session = self._sessions.get(session_id)
-        if session is None or session.closed:
+        if session is None:
             raise GeminiProviderProtocolError("open_session_required")
         return session
 

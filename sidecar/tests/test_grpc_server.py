@@ -393,3 +393,112 @@ def test_ungraceful_client_stream_abort_cleans_up_session_registry(tmp_path: Pat
             await server.stop()
 
     run(scenario())
+
+
+def test_server_close_with_inflight_frames_drains_terminal_events_without_abort(
+    tmp_path: Path,
+) -> None:
+    class AuthFailLive:
+        async def send_realtime_input(self, *, audio) -> None:
+            pass
+
+        async def receive(self):
+            await asyncio.sleep(0.03)
+            raise RuntimeError("401 UNAUTHENTICATED: API key invalid")
+            yield  # pragma: no cover
+
+    @asynccontextmanager
+    async def factory(req, api_key, resumption_handle):
+        yield AuthFailLive()
+
+    async def scenario() -> None:
+        tmp_path.chmod(0o700)
+        sock = tmp_path / "sidecar.sock"
+        gen_id = uuid4()
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        server = ProviderGrpcServer(
+            SidecarServerConfig(
+                socket_path=sock,
+                token=TOKEN,
+                generation_id=gen_id,
+                now_ns=lambda: 0,
+            ),
+            gemini_provider=provider,
+            provider_ready=True,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(f"unix:{sock}") as channel:
+                stub = provider_pb2_grpc.ProviderTransportStub(channel)
+                meta = ((AUTH_METADATA_KEY, f"Bearer {TOKEN}"),)
+                sid = uuid4()
+                req_q: asyncio.Queue[provider_pb2.ProviderRequest | None] = asyncio.Queue()
+                await req_q.put(open_request(sid))
+
+                async def req_gen():
+                    while True:
+                        item = await req_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                async def pump_inflight_requests(stop_pump: asyncio.Event) -> None:
+                    utt = uuid4()
+                    seq = 0
+                    while not stop_pump.is_set() and seq < 200:
+                        await req_q.put(frame_request(sid, sequence=seq, utterance_id=utt))
+                        if seq in (0, 5):
+                            await req_q.put(
+                                provider_pb2.ProviderRequest(
+                                    update_debug_text=provider_pb2.UpdateDebugText(
+                                        schema_version="translator.provider.update_debug_text.v1",
+                                        session_id=str(sid),
+                                        enabled=True,
+                                    )
+                                )
+                            )
+                        seq += 1
+                        await asyncio.sleep(0.005)
+                    await req_q.put(None)
+
+                stop_pump = asyncio.Event()
+                stream = stub.Stream(req_gen(), metadata=meta)
+                pump = asyncio.create_task(pump_inflight_requests(stop_pump))
+                seen_events: list[tuple[str, object]] = []
+                try:
+                    async for event in stream:
+                        kind = event.WhichOneof("event")
+                        if kind == "error":
+                            seen_events.append((kind, (event.error.code, event.error.retryable)))
+                        elif kind == "session_closed":
+                            seen_events.append((kind, event.session_closed.reason))
+                        else:
+                            seen_events.append((kind or "unknown", None))
+                finally:
+                    stop_pump.set()
+                    await req_q.put(None)
+                    await asyncio.gather(pump, return_exceptions=True)
+
+                assert (
+                    "error",
+                    (
+                        provider_pb2.SAFE_ERROR_CODE_PROVIDER_AUTH_FAILED,
+                        False,
+                    ),
+                ) in seen_events
+                assert (
+                    "session_closed",
+                    provider_pb2.SESSION_CLOSE_REASON_PROVIDER_FAILURE,
+                ) in seen_events
+                await asyncio.sleep(0.05)
+                assert provider._sessions == {}
+                assert provider._event_sequences == {}
+                await provider.shutdown()
+        finally:
+            await server.stop()
+
+    run(scenario())

@@ -1482,3 +1482,60 @@ fn listener_accepts_only_ipv4_and_ipv6_loopback_addresses() {
         validate_listen_address(SocketAddr::new("2001:db8::1".parse().unwrap(), 47_681)).is_err()
     );
 }
+
+#[tokio::test]
+async fn start_translation_does_not_overwrite_fatal_exit_when_controller_manages_store() {
+    struct StoreManagedFatalController {
+        store: RuntimeStore,
+    }
+
+    impl TranslationController for StoreManagedFatalController {
+        fn start(&self, _snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+            self.store.set_translation_running(true);
+            // Simulate immediate post-ack background fatal exit before API inspects store.
+            self.store.set_translation_running(false);
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            // Simulate the pre-teardown window where finished has not flipped yet.
+            true
+        }
+
+        fn manages_runtime_store(&self) -> bool {
+            true
+        }
+    }
+
+    let store = RuntimeStore::default();
+    let controller = Arc::new(StoreManagedFatalController {
+        store: store.clone(),
+    });
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            translation: Some(controller),
+            ..ApiControllers::default()
+        },
+    );
+
+    let response = router
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/start",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["translation_running"], false);
+    assert!(!store.snapshot().translation_running);
+}

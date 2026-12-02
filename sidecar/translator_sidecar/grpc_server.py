@@ -209,6 +209,7 @@ class _InvalidRequest(ValueError):
 class _StreamState:
     session_id: UUID | None = None
     closed: bool = False
+    server_closed: bool = False
     runtime_provider: RuntimeProvider | None = None
 
 
@@ -259,11 +260,13 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
         event_drained.set()
         opened_enqueued = asyncio.Event()
         transport_closed = asyncio.Event()
+        stop_consumer = asyncio.Event()
         consumer_done = False
 
         def fail(code: grpc.StatusCode, detail: str) -> None:
             if not failure:
                 failure.append((code, detail))
+            stop_consumer.set()
             opened_enqueued.set()
             event_drained.set()
             signal.set()
@@ -329,19 +332,45 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                 ) from None
             event_drained.clear()
             commit()
+            if any(event.HasField("session_closed") for event in encoded):
+                state.server_closed = True
+                stop_consumer.set()
             signal.set()
 
         async def consume_requests() -> None:
             nonlocal consumer_done
             try:
-                while not failure and not state.closed:
-                    item = await control.get()
+                while not failure and not state.closed and not state.server_closed:
+                    if control.empty():
+                        get_task = asyncio.create_task(control.get())
+                        stop_task = asyncio.create_task(stop_consumer.wait())
+                        done, pending = await asyncio.wait(
+                            {get_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        await asyncio.gather(*done, return_exceptions=True)
+                        if (
+                            stop_task in done
+                            or stop_consumer.is_set()
+                            or failure
+                            or state.closed
+                            or state.server_closed
+                        ):
+                            break
+                        item = get_task.result()
+                    else:
+                        item = control.get_nowait()
                     if item is _CONTROL_END:
                         break
                     await event_drained.wait()
                     gate = self._config.control_processing_gate
                     if gate is not None:
                         await gate.wait()
+                    if failure or state.closed or state.server_closed:
+                        break
                     try:
                         if not self._uses_runtime_provider:
                             produced = self._handle_request(item, state)
@@ -428,15 +457,15 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
         consumer_task = asyncio.create_task(consume_requests())
         try:
             while True:
-                if failure:
-                    code, detail = failure[0]
-                    await context.abort(code, detail)
                 if not events.empty():
                     event = events.get_nowait()
                     if events.empty():
                         event_drained.set()
                     yield event
                     continue
+                if failure:
+                    code, detail = failure[0]
+                    await context.abort(code, detail)
                 if consumer_done:
                     break
                 signal.clear()
@@ -445,6 +474,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                     continue
                 await signal.wait()
         finally:
+            stop_consumer.set()
             transport_closed.set()
             opened_enqueued.set()
             event_drained.set()
@@ -605,12 +635,13 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
             if provider is None or state.closed:
                 return
             try:
-                await provider.close_session(
-                    CloseProviderSession(
-                        session_id=state.session_id,
-                        reason=CloseRequestReason.DAEMON_SHUTDOWN,
+                if not state.server_closed:
+                    await provider.close_session(
+                        CloseProviderSession(
+                            session_id=state.session_id,
+                            reason=CloseRequestReason.DAEMON_SHUTDOWN,
+                        )
                     )
-                )
             except Exception:
                 pass
             finally:
