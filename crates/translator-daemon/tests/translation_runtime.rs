@@ -8,11 +8,9 @@ use translator_audio::{
     AEC_SINK, AEC_SOURCE, AcousticSafety, AecCapability, DeviceHealth, DeviceSelectionState,
     DeviceState, OutputMode, PhysicalDevice,
 };
-use translator_core::{AudioDirection, TranslationMode};
 use translator_daemon::{
-    ActiveDuplexRuntime, AudioOperationGate, DuplexRunner, DuplexRuntimeError, DuplexRuntimeEvent,
-    DuplexRuntimeHandle, DuplexRuntimeObserver, RuntimeLatencyObserver, RuntimeSnapshot,
-    RuntimeStore, TranslationController, resolve_duplex_audio_targets,
+    ActiveDuplexRuntime, AudioOperationGate, DuplexRunner, DuplexRuntimeError, DuplexRuntimeHandle,
+    RuntimeSnapshot, RuntimeStore, TranslationController, resolve_duplex_audio_targets,
 };
 use uuid::Uuid;
 
@@ -198,38 +196,31 @@ fn audio_targets_fall_back_to_physical_devices_when_acoustic_safety_is_not_valid
 }
 
 #[test]
-fn runtime_latency_observer_drives_existing_quality_first_policy_without_content() {
+fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
     let store = RuntimeStore::default();
-    let observer = RuntimeLatencyObserver::new(store.clone());
+    let mut sub = store.subscribe_debug_text();
+    assert!(!*sub.borrow());
 
-    for index in 0..3 {
-        let utterance_id = Uuid::new_v4();
-        let capture_ns = 1_000_000_000 + index * 10_000_000_000;
-        observer.observe(DuplexRuntimeEvent::SpeechStarted {
-            direction: AudioDirection::Microphone,
-            utterance_id,
-            capture_monotonic_ns: capture_ns,
-        });
-        observer.observe(DuplexRuntimeEvent::AudioFrame {
-            direction: AudioDirection::Microphone,
-            utterance_id,
-            sequence: 0,
-            provider_monotonic_ns: capture_ns + 4_000_000_000,
-            observed_monotonic_ns: capture_ns + 4_000_000_000,
-            queue_lag_ms: 20,
-        });
-        observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
-            direction: AudioDirection::Microphone,
-            utterance_id,
-        });
-    }
+    assert!(!store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some("secret".to_owned()),
+        Some("secret translation".to_owned()),
+    ));
+    assert!(store.snapshot().latest_debug_text.is_none());
 
-    let microphone = store
-        .snapshot()
-        .latency_policy
-        .into_iter()
-        .find(|state| state.direction_id == AudioDirection::Microphone)
-        .unwrap();
-    assert_eq!(microphone.current_mode, TranslationMode::Balanced);
-    assert_eq!(microphone.reason.as_deref(), Some("consecutive_utterances"));
+    store.set_debug_text_enabled(true);
+    assert!(sub.has_changed().unwrap());
+    assert!(*sub.borrow_and_update());
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some("Привет".to_owned()),
+        Some("Hello".to_owned()),
+    ));
+    assert_eq!(
+        store.snapshot().latest_debug_text.unwrap().translation,
+        "Hello"
+    );
+
+    store.set_debug_text_enabled(false);
+    assert!(store.snapshot().latest_debug_text.is_none());
 }

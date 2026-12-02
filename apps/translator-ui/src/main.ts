@@ -2,28 +2,27 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   DEFAULT_AUDIO_MIX,
+  DEFAULT_GEMINI_MODEL_ID,
   DebugTextRing,
+  SUPPORTED_TARGET_LANGUAGES,
   buildUiModel,
-  cloudOptInChangeIntent,
   currentAudioMixPatchIntent,
   debugToggleIntent,
+  directionEchoIntent,
+  directionTargetIntent,
   directionToggleIntent,
   formatMs,
   labelLanguage,
-  providerPatchIntent,
   roundTripControlState,
   type AudioDirection,
   type AudioMixField,
   type AudioMixVolumes,
   type DebugControl,
+  type DebugTextEvent,
   type DirectionState,
-  type Language,
-  type LatencyPolicyState,
-  type ProviderId,
   type RouteCandidate,
   type RuntimeSnapshot,
-  type TranslationMode,
-  type VoiceGender,
+  type TargetLanguageCode,
 } from "./uiModel";
 
 type UiSection = "status" | "routes" | "diagnostics";
@@ -31,7 +30,6 @@ type UiSection = "status" | "routes" | "diagnostics";
 interface AppState {
   snapshot: RuntimeSnapshot;
   connected: boolean;
-  cloudOptIn: boolean;
   busy: string | null;
   error: string | null;
   lastUpdated: Date | null;
@@ -47,7 +45,6 @@ let wasDisconnected = true;
 const state: AppState = {
   snapshot: defaultSnapshot(),
   connected: false,
-  cloudOptIn: false,
   busy: null,
   error: null,
   lastUpdated: null,
@@ -75,14 +72,14 @@ function render(): void {
 
 function appShell(model: ReturnType<typeof buildUiModel>): HTMLElement {
   const shell = element("div", "app-shell");
-  shell.append(sidebar(model));
+  shell.append(sidebar());
 
   const main = element("main");
   main.append(
     topbar(),
     warningBand(model),
     runtimeBand(model),
-    controlsBand(),
+    controlsBand(model),
     audioMixBand(model),
     directionGrid(),
     routeSection(),
@@ -94,7 +91,7 @@ function appShell(model: ReturnType<typeof buildUiModel>): HTMLElement {
   return shell;
 }
 
-function sidebar(model: ReturnType<typeof buildUiModel>): HTMLElement {
+function sidebar(): HTMLElement {
   const aside = element("aside", "sidebar");
   aside.setAttribute("aria-label", "Разделы");
 
@@ -110,12 +107,8 @@ function sidebar(model: ReturnType<typeof buildUiModel>): HTMLElement {
 
   const privacy = element("div", "privacy-state");
   privacy.append(
-    element("span", `status-dot ${model.cloudWarningVisible ? "warn" : "ok"}`),
-    element(
-      "span",
-      "",
-      model.cloudWarningVisible ? "Включен cloud egress" : "Аудио локально",
-    ),
+    element("span", "status-dot warn"),
+    element("span", "", "Google Cloud · Gemini Live"),
   );
 
   aside.append(brand, nav, privacy);
@@ -144,7 +137,7 @@ function topbar(): HTMLElement {
   const header = element("header", "topbar");
   const title = element("div");
   title.append(
-    element("p", "eyebrow", "Локальный сервис"),
+    element("p", "eyebrow", "Google Cloud · Gemini Live Translate"),
     element("h1", "", "Состояние переводчика"),
   );
   const status = element(
@@ -159,28 +152,26 @@ function topbar(): HTMLElement {
 function warningBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
   const band = element("section", "warning-stack");
   const warnings: HTMLElement[] = [];
+  if (model.audioLeavesMachine) {
+    warnings.push(
+      warning("cloud", "Google Cloud: аудио передаётся в Gemini Live API."),
+    );
+  }
   if (model.debugTextWarning) {
-    warnings.push(warning("debug", "Debug text включен: transcript/translation видны только в этом окне."));
+    warnings.push(
+      warning("debug", "Debug text включен: transcript/translation видны только в этом окне."),
+    );
   }
   if (model.debugCaptureWarning) {
-    warnings.push(warning("capture", "Debug capture пишет аудио-артефакты в отладочное хранилище daemon."));
-  }
-  if (model.cloudWarningVisible) {
-    warnings.push(warning("cloud", "Cloud provider включен: аудио уходит во внешний сервис."));
+    warnings.push(
+      warning("capture", "Debug capture пишет аудио-артефакты в отладочное хранилище daemon."),
+    );
   }
   if (model.acousticFeedbackWarning) {
     warnings.push(
       warning(
         "acoustic",
         "Acoustic fallback активен: сервис продолжает аудио, но возможна обратная связь без AEC/наушников.",
-      ),
-    );
-  }
-  if (model.latencyDebt.classification === "fails_usable_limit") {
-    warnings.push(
-      warning(
-        "latency",
-        "Task 7 latency debt: local provider fails usable limit; нужен provider comparison.",
       ),
     );
   }
@@ -208,7 +199,7 @@ function runtimeBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
       "",
       [
         state.snapshot.translation_running ? "Перевод запущен" : "Перевод остановлен",
-        `Provider: ${state.snapshot.provider_id}`,
+        `Gemini Live (${model.modelId})`,
         `Provider health: ${providerHealthText()}`,
         `Diagnostics: ${model.diagnostics.checkpoint ?? "idle"}`,
       ].join(" · "),
@@ -226,8 +217,13 @@ function runtimeBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
   return section;
 }
 
-function controlsBand(): HTMLElement {
+function controlsBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
   const section = element("section", "control-band");
+  const badge = element("div", "control-item");
+  badge.append(
+    element("span", "", "Cloud egress"),
+    element("span", "", `Gemini Live · ${model.modelId}`),
+  );
   section.append(
     commandButton(
       state.snapshot.translation_running ? "Stop" : "Start",
@@ -235,60 +231,11 @@ function controlsBand(): HTMLElement {
       undefined,
       "translation",
     ),
-    providerControl(),
+    badge,
     debugControl("debug_text"),
     debugControl("debug_capture"),
   );
   return section;
-}
-
-function providerControl(): HTMLElement {
-  const wrap = element("label", "control-item");
-  wrap.append(element("span", "", "Provider"));
-  const select = selectControl<ProviderId>(
-    state.snapshot.provider_id,
-    [
-      ["local", "Local"],
-      ["openai", "OpenAI"],
-    ],
-    (providerId) => {
-      const intent = providerPatchIntent(providerId, state.cloudOptIn);
-      if (intent.blocked) {
-        state.error = "OpenAI требует явный cloud opt-in.";
-        render();
-        return;
-      }
-      debugTextRing.handleLifecycleEvent("provider_switch");
-      void invokeAction(intent.command, intent.args, "provider");
-    },
-  );
-  wrap.append(select);
-
-  const optIn = element("label", "inline-check");
-  const checkbox = element("input") as HTMLInputElement;
-  checkbox.type = "checkbox";
-  checkbox.checked = state.cloudOptIn;
-  checkbox.disabled = state.busy !== null || !state.connected;
-  checkbox.addEventListener("change", () => {
-    state.cloudOptIn = checkbox.checked;
-    const revocation = cloudOptInChangeIntent(
-      state.snapshot.provider_id,
-      checkbox.checked,
-    );
-    if (revocation.revokesCloudProvider) {
-      clearDebugText("provider_switch");
-      void invokeAction(
-        revocation.command,
-        revocation.args,
-        "provider",
-      );
-      return;
-    }
-    render();
-  });
-  optIn.append(checkbox, element("span", "", "Cloud opt-in"));
-  wrap.append(optIn);
-  return wrap;
 }
 
 function debugControl(control: DebugControl): HTMLElement {
@@ -393,7 +340,6 @@ function directionGrid(): HTMLElement {
 
 function directionPanel(directionId: AudioDirection): HTMLElement {
   const direction = directionState(directionId);
-  const latency = latencyState(directionId);
   const enabled = directionEnabled(direction);
   const panel = element("article", `direction-panel ${enabled ? "active" : "inactive"}`);
 
@@ -401,11 +347,7 @@ function directionPanel(directionId: AudioDirection): HTMLElement {
   const copy = element("div");
   copy.append(
     element("p", "eyebrow", directionId === "microphone" ? "Микрофон" : "Динамики"),
-    element(
-      "h2",
-      "",
-      `${labelLanguage(direction.source_language)} → ${labelLanguage(direction.target_language)}`,
-    ),
+    element("h2", "", `Авто → ${labelLanguage(direction.target_language)}`),
   );
   const directionStateText = state.connected
     ? directionEnabledText(enabled)
@@ -415,54 +357,30 @@ function directionPanel(directionId: AudioDirection): HTMLElement {
     element("span", `state-text ${enabled ? "enabled" : "disabled"}`, directionStateText),
   );
 
-  const pairControls = element("div", "segmented");
-  pairControls.append(
-    pairButton(direction, "ru", "en"),
-    pairButton(direction, "en", "ru"),
+  const quickTargets = element("div", "segmented");
+  quickTargets.append(
+    quickTargetButton(direction, "en"),
+    quickTargetButton(direction, "ru"),
   );
 
-  const mode = selectControl<TranslationMode>(
-    latency?.current_mode ?? "quality_first",
-    [
-      ["quality_first", "Quality"],
-      ["balanced", "Balanced"],
-      ["streaming_first", "Streaming"],
-    ],
-    (currentMode) =>
-      void invokeAction(
-        "translator_set_latency_mode",
-        { directionId, currentMode },
-        `${directionId}-mode`,
-      ),
+  const targetSelect = selectControl<TargetLanguageCode>(
+    direction.target_language,
+    SUPPORTED_TARGET_LANGUAGES.map(([code, label]) => [code, `${code.toUpperCase()} · ${label}`]),
+    (targetLanguage) => {
+      const intent = directionTargetIntent(directionId, targetLanguage);
+      void invokeAction(intent.command, intent.args, `${directionId}-target`);
+    },
   );
-
-  const voice = selectControl<VoiceGender>(
-    direction.voice_profile.gender,
-    [
-      ["male", "Мужской"],
-      ["female", "Женский"],
-    ],
-    (gender) =>
-      void invokeAction(
-        "translator_set_voice_profile",
-        {
-          directionId,
-          language: direction.target_language,
-          gender,
-          engine: state.snapshot.provider_id === "openai" ? "openai" : "piper",
-        },
-        `${directionId}-voice`,
-      ),
-  );
+  targetSelect.disabled = state.busy !== null || !state.connected || state.snapshot.translation_running;
 
   const controls = element("div", "inline-controls");
   controls.append(
     directionToggle(direction),
-    labeledControl("Mode", mode),
-    labeledControl("Voice", voice),
+    labeledControl("Target", targetSelect),
+    echoToggle(direction),
   );
 
-  panel.append(heading, pairControls, controls);
+  panel.append(heading, quickTargets, controls);
   return panel;
 }
 
@@ -481,23 +399,38 @@ function directionToggle(direction: DirectionState): HTMLElement {
   return label;
 }
 
-function pairButton(direction: DirectionState, source: Language, target: Language): HTMLElement {
-  const active =
-    direction.source_language === source && direction.target_language === target;
+function echoToggle(direction: DirectionState): HTMLElement {
+  const checked = direction.echo_target_language;
+  const intent = directionEchoIntent(direction.direction_id, !checked);
+  const label = element("label", "inline-check");
+  const input = element("input") as HTMLInputElement;
+  input.type = "checkbox";
+  input.checked = checked;
+  input.disabled =
+    state.busy !== null || !state.connected || state.snapshot.translation_running;
+  input.addEventListener("change", () => {
+    void invokeAction(intent.command, intent.args, `${direction.direction_id}-echo`);
+  });
+  label.append(input, element("span", "", "Echo target"));
+  return label;
+}
+
+function quickTargetButton(
+  direction: DirectionState,
+  targetLanguage: TargetLanguageCode,
+): HTMLElement {
+  const active = direction.target_language === targetLanguage;
   const button = element("button", `segment ${active ? "active" : ""}`);
   button.type = "button";
-  button.textContent = `${source.toUpperCase()} → ${target.toUpperCase()}`;
-  button.disabled = state.busy !== null || active;
+  button.textContent = `→ ${targetLanguage.toUpperCase()}`;
+  button.disabled =
+    state.busy !== null ||
+    !state.connected ||
+    state.snapshot.translation_running ||
+    active;
   button.addEventListener("click", () => {
-    void invokeAction(
-      "translator_set_direction",
-      {
-        directionId: direction.direction_id,
-        sourceLanguage: source,
-        targetLanguage: target,
-      },
-      `${direction.direction_id}-direction`,
-    );
+    const intent = directionTargetIntent(direction.direction_id, targetLanguage);
+    void invokeAction(intent.command, intent.args, `${direction.direction_id}-direction`);
   });
   return button;
 }
@@ -765,9 +698,6 @@ function applySnapshot(snapshot: RuntimeSnapshot): void {
   if (state.snapshot.translation_running && !snapshot.translation_running) {
     clearDebugText("session_stop");
   }
-  if (state.snapshot.provider_id !== snapshot.provider_id) {
-    clearDebugText("provider_switch");
-  }
   if (previousSessionId && previousSessionId !== nextSessionId) {
     clearDebugText("daemon_restart");
   }
@@ -776,19 +706,26 @@ function applySnapshot(snapshot: RuntimeSnapshot): void {
   }
 
   state.snapshot = snapshot;
-  if (snapshot.provider_id === "openai") {
-    state.cloudOptIn = true;
-  }
   state.lastUpdated = new Date();
-  const debugText = snapshot.self_test?.status.debug_text;
-  if (snapshot.debug_text_enabled && debugText) {
-    const key = `${snapshot.self_test?.status.session_id ?? ""}:${debugText.transcript}:${debugText.translation}`;
-    if (key !== lastDebugTextKey) {
-      debugTextRing.push(debugText);
-      lastDebugTextKey = key;
-    }
+  if (snapshot.debug_text_enabled) {
+    pushDebugEvent(snapshot.latest_debug_text, "live");
+    pushDebugEvent(
+      snapshot.self_test?.status.debug_text,
+      snapshot.self_test?.status.session_id ?? "self-test",
+    );
   }
   render();
+}
+
+function pushDebugEvent(debugText: DebugTextEvent | null | undefined, scope: string): void {
+  if (!debugText) {
+    return;
+  }
+  const key = `${scope}:${debugText.direction_id ?? ""}:${debugText.transcript}:${debugText.translation}`;
+  if (key !== lastDebugTextKey) {
+    debugTextRing.push(debugText);
+    lastDebugTextKey = key;
+  }
 }
 
 function clearDebugText(event?: Parameters<DebugTextRing["handleLifecycleEvent"]>[0]): void {
@@ -809,15 +746,13 @@ function defaultSnapshot(): RuntimeSnapshot {
     translation_running: false,
     debug_text_enabled: false,
     debug_capture_enabled: false,
-    provider_id: "local",
+    provider_id: "gemini",
+    model_id: DEFAULT_GEMINI_MODEL_ID,
+    audio_leaves_machine: true,
     audio_mix: { ...DEFAULT_AUDIO_MIX },
     directions: [
-      defaultDirection("microphone", "ru", "en"),
-      defaultDirection("speaker", "en", "ru"),
-    ],
-    latency_policy: [
-      defaultLatency("microphone"),
-      defaultLatency("speaker"),
+      defaultDirection("microphone", "en"),
+      defaultDirection("speaker", "ru"),
     ],
     self_test: {
       availability: "unavailable",
@@ -833,40 +768,21 @@ function defaultSnapshot(): RuntimeSnapshot {
 
 function defaultDirection(
   directionId: AudioDirection,
-  sourceLanguage: Language,
-  targetLanguage: Language,
+  targetLanguage: TargetLanguageCode,
 ): DirectionState {
   return {
     direction_id: directionId,
-    source_language: sourceLanguage,
     target_language: targetLanguage,
+    echo_target_language: false,
     enabled: true,
-    voice_profile: {
-      language: targetLanguage,
-      gender: "male",
-      engine: "piper",
-    },
-  };
-}
-
-function defaultLatency(directionId: AudioDirection): LatencyPolicyState {
-  return {
-    direction_id: directionId,
-    current_mode: "quality_first",
-    p50_first_audio_ms: null,
-    p95_first_audio_ms: 0,
-    p95_last_audio_ms: 0,
-    p95_queue_lag_ms: 0,
-    reason: null,
   };
 }
 
 function directionState(directionId: AudioDirection): DirectionState {
-  const sourceLanguage = directionId === "microphone" ? "ru" : "en";
-  const targetLanguage = directionId === "microphone" ? "en" : "ru";
+  const targetLanguage: TargetLanguageCode = directionId === "microphone" ? "en" : "ru";
   return (
     state.snapshot.directions?.find((direction) => direction.direction_id === directionId) ??
-    defaultDirection(directionId, sourceLanguage, targetLanguage)
+    defaultDirection(directionId, targetLanguage)
   );
 }
 
@@ -876,10 +792,6 @@ function directionEnabled(direction: DirectionState): boolean {
 
 function directionEnabledText(enabled: boolean): string {
   return enabled ? "Включен" : "Отключен";
-}
-
-function latencyState(directionId: AudioDirection): LatencyPolicyState | undefined {
-  return state.snapshot.latency_policy?.find((latency) => latency.direction_id === directionId);
 }
 
 function selectControl<T extends string>(

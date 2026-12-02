@@ -1,4 +1,4 @@
-"""Authenticated grpc.aio transport for the local provider sidecar."""
+"""Authenticated grpc.aio transport for the Gemini Live Translate sidecar."""
 
 from __future__ import annotations
 
@@ -9,25 +9,21 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Protocol, TypeVar
 from uuid import UUID
 
 import grpc
 
+from .gemini_runtime import GeminiProviderProtocolError
 from .generated.translator.provider.v1 import provider_pb2, provider_pb2_grpc
-from .local.local_provider import (
-    LocalProvider,
-    LocalProviderPublicationError,
-    LocalProviderProtocolError,
-)
 from .provider_contract import (
+    DEFAULT_GEMINI_MODEL_ID,
     AudioDirection,
     CancelReason,
     CancelUtterance,
     CloseProviderSession,
     CloseRequestReason,
     ComputeDevice,
-    Language,
     OpenProviderSession,
     PcmFormat,
     PrivacySafeProviderError,
@@ -45,17 +41,19 @@ from .provider_contract import (
     SafeErrorCode,
     SampleFormat,
     SessionCloseReason,
-    TranslationMode,
     UpdateDebugText,
     UtteranceOutcome,
-    VoiceEngine,
-    VoiceGender,
-    VoiceProfile,
 )
 from .provider_engine import ProviderEngine, ProviderProtocolError
 
 AUTH_METADATA_KEY = "authorization"
 CHANNEL_CAPACITY = 64
+_SAFE_ERROR_STATUS = {
+    SafeErrorCode.PROVIDER_AUTH_FAILED.value: grpc.StatusCode.UNAUTHENTICATED,
+    SafeErrorCode.PROVIDER_UNAVAILABLE.value: grpc.StatusCode.UNAVAILABLE,
+    SafeErrorCode.RATE_LIMITED.value: grpc.StatusCode.RESOURCE_EXHAUSTED,
+    SafeErrorCode.UNSUPPORTED_LANGUAGE.value: grpc.StatusCode.INVALID_ARGUMENT,
+}
 
 _OPEN_VERSION = "translator.provider.open_session.v1"
 _INPUT_VERSION = "translator.provider.input.v1"
@@ -64,6 +62,9 @@ _CLOSE_VERSION = "translator.provider.close_session.v1"
 _DEBUG_VERSION = "translator.provider.update_debug_text.v1"
 _PROBE_REQUEST_VERSION = "translator.provider.probe_request.v1"
 _PROBE_RESPONSE_VERSION = "translator.provider.probe_response.v1"
+
+T = TypeVar("T")
+
 
 def _proto_events(
     *events: provider_pb2.ProviderEvent,
@@ -91,42 +92,46 @@ class RuntimeProvider(Protocol):
     async def shutdown(self) -> None: ...
 
 
+class ProviderPublicationError(RuntimeError):
+    pass
+
+
 class ChannelOverflow(RuntimeError):
     pass
 
 
-class BoundedChannel[T]:
+class BoundedChannel[Item]:
     def __init__(self, capacity: int = CHANNEL_CAPACITY) -> None:
         if not 1 <= capacity <= CHANNEL_CAPACITY:
             raise ValueError("channel capacity must be between 1 and 64")
         self.capacity = capacity
-        self._queue: asyncio.Queue[T] = asyncio.Queue(maxsize=capacity)
+        self._queue: asyncio.Queue[Item] = asyncio.Queue(maxsize=capacity)
 
-    def put_nowait(self, item: T) -> None:
+    def put_nowait(self, item: Item) -> None:
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull as error:
             raise ChannelOverflow("resource_exhausted") from error
 
-    async def put(self, item: T) -> None:
+    async def put(self, item: Item) -> None:
         await self._queue.put(item)
 
-    def put_terminal(self, error: T, terminal: T) -> None:
+    def put_terminal(self, error: Item, terminal: Item) -> None:
         if self.capacity - self.qsize() < 2:
             raise ChannelOverflow("resource_exhausted")
         self._queue.put_nowait(error)
         self._queue.put_nowait(terminal)
 
-    def put_many_nowait(self, items: tuple[T, ...]) -> None:
+    def put_many_nowait(self, items: tuple[Item, ...]) -> None:
         if self.capacity - self.qsize() < len(items):
             raise ChannelOverflow("resource_exhausted")
         for item in items:
             self._queue.put_nowait(item)
 
-    async def get(self) -> T:
+    async def get(self) -> Item:
         return await self._queue.get()
 
-    def get_nowait(self) -> T:
+    def get_nowait(self) -> Item:
         return self._queue.get_nowait()
 
     def qsize(self) -> int:
@@ -206,8 +211,6 @@ class _StreamState:
     session_id: UUID | None = None
     closed: bool = False
     runtime_provider: RuntimeProvider | None = None
-    runtime_provider_id: ProviderId | None = None
-    provider_acquired: bool = False
 
 
 _CONTROL_END = object()
@@ -218,15 +221,12 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
         self,
         config: SidecarServerConfig,
         engine: ProviderEngine,
-        local_provider: LocalProvider | None,
-        openai_provider: RuntimeProvider | None,
+        gemini_provider: RuntimeProvider | None,
         owner: ProviderGrpcServer,
     ) -> None:
         self._config = config
         self._engine = engine
-        self._uses_runtime_provider = (
-            local_provider is not None or openai_provider is not None
-        )
+        self._uses_runtime_provider = gemini_provider is not None
         self._owner = owner
 
     async def Probe(self, request, context):
@@ -253,12 +253,14 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
         signal = asyncio.Event()
         event_drained = asyncio.Event()
         event_drained.set()
+        opened_enqueued = asyncio.Event()
         transport_closed = asyncio.Event()
         consumer_done = False
 
         def fail(code: grpc.StatusCode, detail: str) -> None:
             if not failure:
                 failure.append((code, detail))
+            opened_enqueued.set()
             signal.set()
 
         async def produce_requests() -> None:
@@ -299,16 +301,17 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                     "resource_exhausted",
                 )
 
-        async def publish_local(
+        async def publish_runtime(
             batch,
             commit: Callable[[], None],
         ) -> None:
-            if transport_closed.is_set():
-                raise LocalProviderPublicationError("provider transport is closed")
+            await opened_enqueued.wait()
+            if transport_closed.is_set() or failure:
+                raise ProviderPublicationError("provider transport is closed")
             encoded = tuple(_event_to_proto(event) for event in batch)
             await event_drained.wait()
-            if transport_closed.is_set():
-                raise LocalProviderPublicationError("provider transport is closed")
+            if transport_closed.is_set() or failure:
+                raise ProviderPublicationError("provider transport is closed")
             try:
                 events.put_many_nowait(encoded)
             except ChannelOverflow:
@@ -316,7 +319,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                     grpc.StatusCode.RESOURCE_EXHAUSTED,
                     "resource_exhausted",
                 )
-                raise LocalProviderPublicationError(
+                raise ProviderPublicationError(
                     "provider transport capacity reached"
                 ) from None
             event_drained.clear()
@@ -341,7 +344,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                             produced = await self._handle_runtime_request(
                                 item,
                                 state,
-                                publish_local,
+                                publish_runtime,
                             )
                     except _InvalidRequest:
                         fail(
@@ -349,11 +352,18 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                             "invalid_request",
                         )
                         break
-                    except (
-                        LocalProviderProtocolError,
-                        ProviderProtocolError,
-                        ValueError,
-                    ):
+                    except GeminiProviderProtocolError as error:
+                        code = _SAFE_ERROR_STATUS.get(
+                            str(error), grpc.StatusCode.INVALID_ARGUMENT
+                        )
+                        detail = (
+                            str(error)
+                            if str(error) in _SAFE_ERROR_STATUS
+                            else "protocol_error"
+                        )
+                        fail(code, detail)
+                        break
+                    except (ProviderProtocolError, ValueError):
                         fail(
                             grpc.StatusCode.INVALID_ARGUMENT,
                             "protocol_error",
@@ -378,6 +388,12 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                             await enqueue_event(event)
                             if failure:
                                 break
+                    if (
+                        self._uses_runtime_provider
+                        and not failure
+                        and item.WhichOneof("request") == "open_session"
+                    ):
+                        opened_enqueued.set()
                     if (
                         not self._uses_runtime_provider
                         and not failure
@@ -425,6 +441,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                 await signal.wait()
         finally:
             transport_closed.set()
+            opened_enqueued.set()
             producer_task.cancel()
             consumer_task.cancel()
             await asyncio.gather(
@@ -432,13 +449,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                 consumer_task,
                 return_exceptions=True,
             )
-            try:
-                await self._cleanup_session(state)
-            finally:
-                if state.provider_acquired:
-                    state.provider_acquired = False
-                    if state.runtime_provider_id is ProviderId.LOCAL:
-                        await self._owner.release_local_provider(state.runtime_provider)
+            await self._cleanup_session(state)
 
     def _handle_request(
         self,
@@ -532,57 +543,47 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
         if kind is None:
             raise _InvalidRequest("missing request")
         if state.session_id is None and kind != "open_session":
-            raise LocalProviderProtocolError("open_session_required")
+            raise ProviderProtocolError("open_session_required")
         if state.session_id is not None and kind == "open_session":
-            raise LocalProviderProtocolError("duplicate_open_session")
+            raise ProviderProtocolError("duplicate_open_session")
 
         if kind == "open_session":
             model = _open_from_proto(request.open_session)
             provider = await self._owner.acquire_runtime_provider(model.provider_id)
-            try:
-                opened, health = await provider.open_session(
-                    model,
-                    publish,
-                )
-            except BaseException:
-                if model.provider_id is ProviderId.LOCAL:
-                    await self._owner.release_local_provider(provider)
-                raise
+            opened, health = await provider.open_session(model, publish)
             state.runtime_provider = provider
-            state.runtime_provider_id = model.provider_id
-            state.provider_acquired = model.provider_id is ProviderId.LOCAL
             state.session_id = model.session_id
             return _proto_events(_event_to_proto(opened), _event_to_proto(health))
 
         provider = state.runtime_provider
         if provider is None:
-            raise LocalProviderProtocolError("open_session_required")
+            raise ProviderProtocolError("open_session_required")
 
         if kind == "input_frame":
             frame = _frame_from_proto(request.input_frame)
             if frame.session_id != state.session_id:
-                raise LocalProviderProtocolError("session_identity_mismatch")
+                raise ProviderProtocolError("session_identity_mismatch")
             await provider.submit_frame(frame)
             return _proto_events()
 
         if kind == "cancel_utterance":
             model = _cancel_from_proto(request.cancel_utterance)
             if model.session_id != state.session_id:
-                raise LocalProviderProtocolError("session_identity_mismatch")
+                raise ProviderProtocolError("session_identity_mismatch")
             await provider.cancel_utterance(model)
             return _proto_events()
 
         if kind == "update_debug_text":
             model = _debug_from_proto(request.update_debug_text)
             if model.session_id != state.session_id:
-                raise LocalProviderProtocolError("session_identity_mismatch")
+                raise ProviderProtocolError("session_identity_mismatch")
             await provider.update_debug_text(model)
             return _proto_events()
 
         if kind == "close_session":
             model = _close_from_proto(request.close_session)
             if model.session_id != state.session_id:
-                raise LocalProviderProtocolError("session_identity_mismatch")
+                raise ProviderProtocolError("session_identity_mismatch")
             await provider.close_session(model)
             await provider.wait_publications(model.session_id)
             state.closed = True
@@ -595,9 +596,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
             return
         if self._uses_runtime_provider:
             provider = state.runtime_provider
-            if provider is None:
-                return
-            if state.closed:
+            if provider is None or state.closed:
                 return
             try:
                 await provider.close_session(
@@ -611,17 +610,16 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                 pass
             return
         try:
-            if state.closed:
-                return
-            try:
-                self._engine.close_session(
-                    CloseProviderSession(
-                        session_id=state.session_id,
-                        reason=CloseRequestReason.DAEMON_SHUTDOWN,
+            if not state.closed:
+                try:
+                    self._engine.close_session(
+                        CloseProviderSession(
+                            session_id=state.session_id,
+                            reason=CloseRequestReason.DAEMON_SHUTDOWN,
+                        )
                     )
-                )
-            except Exception:
-                pass
+                except Exception:
+                    pass
         finally:
             try:
                 self._engine.release_session(state.session_id)
@@ -635,124 +633,32 @@ class ProviderGrpcServer:
         config: SidecarServerConfig,
         *,
         engine: ProviderEngine | None = None,
-        local_provider: LocalProvider | None = None,
-        openai_provider: RuntimeProvider | None = None,
+        gemini_provider: RuntimeProvider | None = None,
         provider_ready: bool = True,
     ) -> None:
-        if engine is not None and (
-            local_provider is not None or openai_provider is not None
-        ):
+        if engine is not None and gemini_provider is not None:
             raise ValueError("provider backends are mutually exclusive")
         self.config = config
         self.engine = engine or ProviderEngine()
-        self.local_provider = local_provider
-        self.openai_provider = openai_provider
+        self.gemini_provider = gemini_provider
         self.provider_ready = provider_ready
         self.consumed_request_count = 0
         self.created_channel_capacities: list[tuple[str, int]] = []
         self._server: grpc.aio.Server | None = None
         self._parent_fd: int | None = None
         self._lifecycle_lock = asyncio.Lock()
-        self._provider_lock = asyncio.Lock()
-        self._provider_leases: dict[int, int] = {}
-        self._provider_instances: dict[int, LocalProvider] = {}
-        self._retired_providers: set[int] = set()
-        if local_provider is not None:
-            identity = id(local_provider)
-            self._provider_leases[identity] = 0
-            self._provider_instances[identity] = local_provider
 
     async def acquire_runtime_provider(
         self,
         provider_id: ProviderId,
     ) -> RuntimeProvider:
-        if provider_id is ProviderId.LOCAL:
-            return await self.acquire_local_provider()
-        if provider_id is ProviderId.OPENAI and self.openai_provider is not None:
-            return self.openai_provider
-        raise LocalProviderProtocolError("provider is unavailable")
+        if provider_id is ProviderId.GEMINI and self.gemini_provider is not None:
+            return self.gemini_provider
+        raise ProviderProtocolError("provider is unavailable")
 
-    async def acquire_local_provider(self) -> LocalProvider:
-        async with self._provider_lock:
-            provider = self.local_provider
-            if provider is None:
-                raise RuntimeError("local provider is unavailable")
-            identity = id(provider)
-            self._provider_instances.setdefault(identity, provider)
-            self._provider_leases[identity] = self._provider_leases.get(identity, 0) + 1
-            return provider
-
-    async def release_local_provider(
-        self,
-        provider: LocalProvider | None,
-    ) -> None:
-        if provider is None:
-            return
-        shutdown: LocalProvider | None = None
-        async with self._provider_lock:
-            identity = id(provider)
-            leases = self._provider_leases.get(identity)
-            if leases is None or leases <= 0:
-                return
-            leases -= 1
-            self._provider_leases[identity] = leases
-            if leases == 0 and identity in self._retired_providers:
-                self._retired_providers.remove(identity)
-                self._provider_leases.pop(identity, None)
-                shutdown = self._provider_instances.pop(
-                    identity,
-                    None,
-                )
-        if shutdown is not None:
-            await shutdown.shutdown()
-
-    async def replace_local_provider(
-        self,
-        provider: LocalProvider,
-    ) -> None:
-        shutdown: LocalProvider | None = None
-        async with self._provider_lock:
-            previous = self.local_provider
-            if previous is provider:
-                return
-            identity = id(provider)
-            self._provider_instances[identity] = provider
-            self._provider_leases.setdefault(identity, 0)
-            self.local_provider = provider
-            self.provider_ready = True
-            if previous is not None:
-                previous_identity = id(previous)
-                self._retired_providers.add(previous_identity)
-                if self._provider_leases.get(previous_identity, 0) == 0:
-                    self._retired_providers.remove(previous_identity)
-                    self._provider_leases.pop(previous_identity, None)
-                    shutdown = self._provider_instances.pop(
-                        previous_identity,
-                        None,
-                    )
-        if shutdown is not None:
-            await shutdown.shutdown()
-
-    async def _shutdown_local_providers(self) -> None:
-        async with self._provider_lock:
-            providers = tuple(self._provider_instances.values())
-            self._provider_instances.clear()
-            self._provider_leases.clear()
-            self._retired_providers.clear()
-            self.local_provider = None
-        first_error: Exception | None = None
-        for provider in providers:
-            try:
-                await provider.shutdown()
-            except Exception as error:
-                if first_error is None:
-                    first_error = error
-        if first_error is not None:
-            raise first_error
-
-    async def _shutdown_openai_provider(self) -> None:
-        provider = self.openai_provider
-        self.openai_provider = None
+    async def _shutdown_gemini_provider(self) -> None:
+        provider = self.gemini_provider
+        self.gemini_provider = None
         if provider is not None:
             await provider.shutdown()
 
@@ -768,8 +674,7 @@ class ProviderGrpcServer:
                 _ProviderServicer(
                     self.config,
                     self.engine,
-                    self.local_provider,
-                    self.openai_provider,
+                    self.gemini_provider,
                     self,
                 ),
                 server,
@@ -806,8 +711,7 @@ class ProviderGrpcServer:
     async def stop(self) -> None:
         async with self._lifecycle_lock:
             if self._server is None:
-                await self._shutdown_local_providers()
-                await self._shutdown_openai_provider()
+                await self._shutdown_gemini_provider()
                 return
             server = self._server
             stop_task = asyncio.ensure_future(server.stop(grace=0))
@@ -829,8 +733,7 @@ class ProviderGrpcServer:
                 if self._parent_fd is not None:
                     os.close(self._parent_fd)
                     self._parent_fd = None
-                await self._shutdown_local_providers()
-                await self._shutdown_openai_provider()
+                await self._shutdown_gemini_provider()
             if cancelled is not None:
                 raise cancelled
 
@@ -880,33 +783,12 @@ _DIRECTION_FROM_PROTO = {
     provider_pb2.AUDIO_DIRECTION_SPEAKER: AudioDirection.SPEAKER,
 }
 _DIRECTION_TO_PROTO = {value: key for key, value in _DIRECTION_FROM_PROTO.items()}
-_MODE_FROM_PROTO = {
-    provider_pb2.TRANSLATION_MODE_QUALITY_FIRST: TranslationMode.QUALITY_FIRST,
-    provider_pb2.TRANSLATION_MODE_BALANCED: TranslationMode.BALANCED,
-    provider_pb2.TRANSLATION_MODE_STREAMING_FIRST: TranslationMode.STREAMING_FIRST,
-}
-_MODE_TO_PROTO = {value: key for key, value in _MODE_FROM_PROTO.items()}
-_LANGUAGE_FROM_PROTO = {
-    provider_pb2.LANGUAGE_RU: Language.RU,
-    provider_pb2.LANGUAGE_EN: Language.EN,
-}
-_LANGUAGE_TO_PROTO = {value: key for key, value in _LANGUAGE_FROM_PROTO.items()}
 _SAMPLE_FROM_PROTO = {
     provider_pb2.SAMPLE_FORMAT_S16LE: SampleFormat.S16LE,
 }
 _SAMPLE_TO_PROTO = {value: key for key, value in _SAMPLE_FROM_PROTO.items()}
-_VOICE_GENDER_FROM_PROTO = {
-    provider_pb2.VOICE_GENDER_MALE: VoiceGender.MALE,
-    provider_pb2.VOICE_GENDER_FEMALE: VoiceGender.FEMALE,
-}
-_VOICE_ENGINE_FROM_PROTO = {
-    provider_pb2.VOICE_ENGINE_PIPER: VoiceEngine.PIPER,
-    provider_pb2.VOICE_ENGINE_SILERO: VoiceEngine.SILERO,
-    provider_pb2.VOICE_ENGINE_OPENAI: VoiceEngine.OPENAI,
-}
 _PROVIDER_FROM_PROTO = {
-    provider_pb2.PROVIDER_ID_LOCAL: ProviderId.LOCAL,
-    provider_pb2.PROVIDER_ID_OPENAI: ProviderId.OPENAI,
+    provider_pb2.PROVIDER_ID_GEMINI: ProviderId.GEMINI,
 }
 _CLOSE_FROM_PROTO = {
     provider_pb2.CLOSE_REQUEST_REASON_USER_STOP: CloseRequestReason.USER_STOP,
@@ -952,36 +834,12 @@ def _open_from_proto(value) -> OpenProviderSession:
     return OpenProviderSession(
         session_id=_uuid(value.session_id),
         provider_id=_enum(_PROVIDER_FROM_PROTO, value.provider_id),
+        model_id=value.model_id or DEFAULT_GEMINI_MODEL_ID,
         direction_id=_enum(_DIRECTION_FROM_PROTO, value.direction_id),
-        source_language=_enum(_LANGUAGE_FROM_PROTO, value.source_language),
-        target_language=_enum(_LANGUAGE_FROM_PROTO, value.target_language),
-        mode=_enum(_MODE_FROM_PROTO, value.mode),
+        target_language_code=value.target_language_code,
+        echo_target_language=value.echo_target_language,
         requested_input_format=_pcm_from_proto(value.requested_input_format),
         requested_output_format=_pcm_from_proto(value.requested_output_format),
-        voice_profile=VoiceProfile(
-            language=_enum(
-                _LANGUAGE_FROM_PROTO,
-                value.voice_profile.language,
-            ),
-            gender=_enum(
-                _VOICE_GENDER_FROM_PROTO,
-                value.voice_profile.gender,
-            ),
-            engine=_enum(
-                _VOICE_ENGINE_FROM_PROTO,
-                value.voice_profile.engine,
-            ),
-            model_path=(
-                value.voice_profile.model_path
-                if value.voice_profile.HasField("model_path")
-                else None
-            ),
-            provider_voice_id=(
-                value.voice_profile.provider_voice_id
-                if value.voice_profile.HasField("provider_voice_id")
-                else None
-            ),
-        ),
         debug_text_enabled=value.debug_text_enabled,
     )
 
@@ -1000,15 +858,7 @@ def _frame_from_proto(value) -> ProviderInputFrame:
         channels=value.channels,
         sample_format=_enum(_SAMPLE_FROM_PROTO, value.sample_format),
         frame_duration_ms=value.frame_duration_ms,
-        source_language=_enum(
-            _LANGUAGE_FROM_PROTO,
-            value.source_language,
-        ),
-        target_language=_enum(
-            _LANGUAGE_FROM_PROTO,
-            value.target_language,
-        ),
-        mode=_enum(_MODE_FROM_PROTO, value.mode),
+        target_language_code=value.target_language_code,
         pcm=value.pcm,
         end_of_utterance=value.end_of_utterance,
     )
@@ -1179,13 +1029,11 @@ def _event_to_proto(event) -> provider_pb2.ProviderEvent:
             event_sequence=event.event_sequence,
             code={
                 SafeErrorCode.PROVIDER_UNAVAILABLE: provider_pb2.SAFE_ERROR_CODE_PROVIDER_UNAVAILABLE,
-                SafeErrorCode.MODEL_NOT_LOADED: provider_pb2.SAFE_ERROR_CODE_MODEL_NOT_LOADED,
-                SafeErrorCode.UNSUPPORTED_LANGUAGE_PAIR: provider_pb2.SAFE_ERROR_CODE_UNSUPPORTED_LANGUAGE_PAIR,
+                SafeErrorCode.UNSUPPORTED_LANGUAGE: provider_pb2.SAFE_ERROR_CODE_UNSUPPORTED_LANGUAGE,
                 SafeErrorCode.QUEUE_OVERFLOW: provider_pb2.SAFE_ERROR_CODE_QUEUE_OVERFLOW,
                 SafeErrorCode.CANCELLED: provider_pb2.SAFE_ERROR_CODE_CANCELLED,
-                SafeErrorCode.NO_SPEECH: provider_pb2.SAFE_ERROR_CODE_NO_SPEECH,
-                SafeErrorCode.CLOUD_NOT_ENABLED: provider_pb2.SAFE_ERROR_CODE_CLOUD_NOT_ENABLED,
                 SafeErrorCode.PROVIDER_AUTH_FAILED: provider_pb2.SAFE_ERROR_CODE_PROVIDER_AUTH_FAILED,
+                SafeErrorCode.RATE_LIMITED: provider_pb2.SAFE_ERROR_CODE_RATE_LIMITED,
             }[event.code],
             retryable=event.retryable,
             safe_message=event.safe_message,
@@ -1205,8 +1053,7 @@ def _health_to_proto(event: ProviderHealth) -> provider_pb2.ProviderEvent:
         direction_id=_DIRECTION_TO_PROTO[event.direction_id],
         event_sequence=event.event_sequence,
         provider_id={
-            ProviderId.LOCAL: provider_pb2.PROVIDER_ID_LOCAL,
-            ProviderId.OPENAI: provider_pb2.PROVIDER_ID_OPENAI,
+            ProviderId.GEMINI: provider_pb2.PROVIDER_ID_GEMINI,
         }[event.provider_id],
         provider_name=event.provider_name,
         state={
@@ -1227,9 +1074,6 @@ def _health_to_proto(event: ProviderHealth) -> provider_pb2.ProviderEvent:
     for model in event.models:
         value.models.add(
             kind={
-                "asr": provider_pb2.MODEL_KIND_ASR,
-                "mt": provider_pb2.MODEL_KIND_MT,
-                "tts": provider_pb2.MODEL_KIND_TTS,
                 "speech_to_speech": provider_pb2.MODEL_KIND_SPEECH_TO_SPEECH,
             }[model.kind.value],
             id=model.id,
@@ -1241,8 +1085,6 @@ def _health_to_proto(event: ProviderHealth) -> provider_pb2.ProviderEvent:
             }[model.state.value],
             device=(
                 {
-                    ComputeDevice.CUDA: provider_pb2.COMPUTE_DEVICE_CUDA,
-                    ComputeDevice.CPU: provider_pb2.COMPUTE_DEVICE_CPU,
                     ComputeDevice.CLOUD: provider_pb2.COMPUTE_DEVICE_CLOUD,
                 }[model.device]
                 if model.device is not None

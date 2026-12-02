@@ -31,6 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           if grep -RInE \
+            --exclude='.env' \
             --exclude='.env.example' \
             --exclude-dir='.git' \
             --exclude-dir='target' \
@@ -38,7 +39,7 @@ jobs:
             --exclude-dir='.venv' \
             --exclude-dir='dist' \
             --exclude-dir='output' \
-            '(sk-proj-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|BEGIN (RSA|OPENSSH|EC|PRIVATE) KEY)' \
+            '(sk-proj-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|BEGIN (RSA|OPENSSH|EC|PRIVATE) KEY)' \
             .; then
             echo "Potential committed secret found."
             exit 1
@@ -115,13 +116,7 @@ jobs:
 
       - name: Offline sidecar tests
         working-directory: sidecar
-        run: |
-          uv run pytest \
-            tests/test_provider_contract.py \
-            tests/test_openai_provider.py \
-            tests/test_openai_runtime.py \
-            tests/test_provider_engine.py \
-            tests/test_source_commit.py
+        run: uv run pytest -v
 
   ui:
     name: Tauri UI frontend
@@ -171,5 +166,5 @@ jobs:
             tests.test_task1_boundaries \
             tests.test_task8_ui_controls \
             tests.test_task9_desktop_run_mode \
-            tests.test_task10_simulated_app_stream_smoke \
-            tests.test_task11_openai_adapter_preflight
+            tests.test_translator_ui_compact_layout \
+            tests.test_gemini_live_contract

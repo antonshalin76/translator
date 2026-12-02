@@ -1,21 +1,36 @@
+use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use translator_audio::{AudioGraphState, DeviceState, RouteCandidate, RoutingState};
-use translator_core::{
-    AudioDirection, Language, LatencyPolicyState, ProviderId, TranslationMode, VoiceEngine,
-    VoiceGender, VoiceProfile,
-};
+use translator_core::{AudioDirection, DEFAULT_GEMINI_MODEL_ID, ProviderId, TargetLanguageCode};
 
 use crate::{
     DebugCaptureSession, DebugCaptureStopReason, DebugCaptureStore, DebugTextBuffer,
-    DebugTextEvent, DebugTextStatus, DuplexLatencyPolicy, LatencySample, LatencyTransition,
-    RoundTripPreconditions, RoundTripStatus,
+    DebugTextEvent, DebugTextStatus, RoundTripPreconditions, RoundTripStatus,
 };
 
 const DEFAULT_EVENT_CAPACITY: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct DebugTextSnapshot {
+    pub direction_id: AudioDirection,
+    pub transcript: String,
+    pub translation: String,
+}
+
+impl fmt::Debug for DebugTextSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DebugTextSnapshot")
+            .field("direction_id", &self.direction_id)
+            .field("transcript", &"[REDACTED]")
+            .field("translation", &"[REDACTED]")
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSnapshot {
@@ -25,8 +40,10 @@ pub struct RuntimeSnapshot {
     pub directions: Vec<DirectionState>,
     pub audio_mix: AudioMixState,
     pub provider_id: ProviderId,
+    pub model_id: String,
     pub audio_leaves_machine: bool,
-    pub latency_policy: Vec<LatencyPolicyState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_debug_text: Option<DebugTextSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_graph: Option<AudioGraphState>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,22 +60,34 @@ impl Default for RuntimeSnapshot {
             debug_text_enabled: false,
             debug_capture_enabled: false,
             directions: vec![
-                DirectionState::new(AudioDirection::Microphone, Language::Ru, Language::En),
-                DirectionState::new(AudioDirection::Speaker, Language::En, Language::Ru),
+                DirectionState::new(
+                    AudioDirection::Microphone,
+                    TargetLanguageCode::try_new("en").expect("static code valid"),
+                ),
+                DirectionState::new(
+                    AudioDirection::Speaker,
+                    TargetLanguageCode::try_new("ru").expect("static code valid"),
+                ),
             ],
             audio_mix: AudioMixState::default(),
-            provider_id: ProviderId::Local,
-            audio_leaves_machine: false,
-            latency_policy: vec![
-                default_latency_state(AudioDirection::Microphone),
-                default_latency_state(AudioDirection::Speaker),
-            ],
+            provider_id: ProviderId::Gemini,
+            model_id: configured_model_id(),
+            audio_leaves_machine: true,
+            latest_debug_text: None,
             audio_graph: None,
             routes: None,
             devices: None,
             self_test: RoundTripSelfTestState::default(),
         }
     }
+}
+
+fn configured_model_id() -> String {
+    std::env::var("GEMINI_TRANSLATE_MODEL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL_ID.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,75 +109,40 @@ impl Default for AudioMixState {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DirectionState {
     pub direction_id: AudioDirection,
-    pub source_language: Language,
-    pub target_language: Language,
+    pub target_language: TargetLanguageCode,
+    pub echo_target_language: bool,
     pub enabled: bool,
-    pub voice_profile: VoiceProfile,
 }
 
 impl DirectionState {
-    fn new(
-        direction_id: AudioDirection,
-        source_language: Language,
-        target_language: Language,
-    ) -> Self {
+    fn new(direction_id: AudioDirection, target_language: TargetLanguageCode) -> Self {
         Self {
             direction_id,
-            source_language,
             target_language,
+            echo_target_language: false,
             enabled: true,
-            voice_profile: VoiceProfile {
-                language: target_language,
-                gender: VoiceGender::Male,
-                engine: VoiceEngine::Piper,
-                model_path: None,
-                provider_voice_id: None,
-            },
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeMutationError {
-    InvalidLanguagePair,
-    VoiceLanguageMismatch,
-    CloudProviderOptInRequired,
+    InvalidTargetLanguage,
     DebugCaptureUnavailable,
     DebugCaptureStopped(DebugCaptureStopReason),
     InvalidAudioMixVolume,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectionPatch {
     pub direction_id: AudioDirection,
-    pub source_language: Option<Language>,
-    pub target_language: Option<Language>,
+    pub target_language: Option<String>,
+    pub echo_target_language: Option<bool>,
     pub enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderPatch {
-    pub provider_id: ProviderId,
-    pub cloud_opt_in: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LatencyPolicyPatch {
-    pub direction_id: AudioDirection,
-    pub current_mode: TranslationMode,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VoiceProfilePatch {
-    pub direction_id: AudioDirection,
-    pub voice_profile: VoiceProfile,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -225,10 +219,10 @@ pub struct RuntimeStore {
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     events: Arc<EventBus>,
     debug_text: Arc<Mutex<DebugTextBuffer>>,
+    debug_text_watch: watch::Sender<bool>,
     debug_capture: Arc<Mutex<DebugCaptureRuntime>>,
     debug_capture_deadline: watch::Sender<Option<u64>>,
     monotonic_origin: Instant,
-    latency: Arc<Mutex<DuplexLatencyPolicy>>,
 }
 
 #[derive(Debug, Default)]
@@ -246,14 +240,15 @@ impl Default for RuntimeStore {
 impl RuntimeStore {
     pub fn with_event_capacity(capacity: usize) -> Self {
         let (debug_capture_deadline, _) = watch::channel(None);
+        let (debug_text_watch, _) = watch::channel(false);
         Self {
             snapshot: Arc::new(RwLock::new(RuntimeSnapshot::default())),
             events: Arc::new(EventBus::new(capacity)),
             debug_text: Arc::new(Mutex::new(DebugTextBuffer::default())),
+            debug_text_watch,
             debug_capture: Arc::new(Mutex::new(DebugCaptureRuntime::default())),
             debug_capture_deadline,
             monotonic_origin: Instant::now(),
-            latency: Arc::new(Mutex::new(DuplexLatencyPolicy::default())),
         }
     }
 
@@ -264,9 +259,14 @@ impl RuntimeStore {
             .expect("runtime state lock poisoned")
             .clone();
         if !snapshot.debug_text_enabled {
+            snapshot.latest_debug_text = None;
             snapshot.self_test.status.debug_text = None;
         }
         snapshot
+    }
+
+    pub fn subscribe_debug_text(&self) -> watch::Receiver<bool> {
+        self.debug_text_watch.subscribe()
     }
 
     pub fn set_audio_graph(&self, state: AudioGraphState) {
@@ -347,69 +347,22 @@ impl RuntimeStore {
     }
 
     pub fn set_direction(&self, patch: DirectionPatch) -> Result<(), RuntimeMutationError> {
-        let language_pair = match (patch.source_language, patch.target_language) {
-            (Some(source_language), Some(target_language))
-                if source_language != target_language =>
-            {
-                Some((source_language, target_language))
-            }
-            (None, None) => None,
-            _ => return Err(RuntimeMutationError::InvalidLanguagePair),
-        };
+        let target_language = patch
+            .target_language
+            .map(TargetLanguageCode::try_new)
+            .transpose()
+            .map_err(|_| RuntimeMutationError::InvalidTargetLanguage)?;
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         let direction = direction_mut(&mut snapshot, patch.direction_id);
-        if let Some((source_language, target_language)) = language_pair {
-            direction.source_language = source_language;
+        if let Some(target_language) = target_language {
             direction.target_language = target_language;
-            if direction.voice_profile.language != target_language {
-                direction.voice_profile.language = target_language;
-                direction.voice_profile.model_path = None;
-                direction.voice_profile.provider_voice_id = None;
-            }
+        }
+        if let Some(echo_target_language) = patch.echo_target_language {
+            direction.echo_target_language = echo_target_language;
         }
         if let Some(enabled) = patch.enabled {
             direction.enabled = enabled;
         }
-        drop(snapshot);
-        self.publish_snapshot_changed();
-        Ok(())
-    }
-
-    pub fn set_provider(&self, patch: ProviderPatch) -> Result<(), RuntimeMutationError> {
-        if patch.provider_id == ProviderId::Openai && patch.cloud_opt_in != Some(true) {
-            return Err(RuntimeMutationError::CloudProviderOptInRequired);
-        }
-        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
-        snapshot.provider_id = patch.provider_id;
-        snapshot.audio_leaves_machine = patch.provider_id == ProviderId::Openai;
-        snapshot.self_test.status.debug_text = None;
-        drop(snapshot);
-        self.debug_text
-            .lock()
-            .expect("debug text mutex poisoned")
-            .clear_for_provider_switch();
-        self.publish_snapshot_changed();
-        Ok(())
-    }
-
-    pub fn set_latency_policy(&self, patch: LatencyPolicyPatch) {
-        let mut latency = self.latency.lock().expect("latency mutex poisoned");
-        if let Some(transition) =
-            latency.force_mode(patch.direction_id, self.monotonic_ms(), patch.current_mode)
-        {
-            self.update_latency_snapshot(&latency);
-            log_latency_transition(transition);
-            self.publish_snapshot_changed();
-        }
-    }
-
-    pub fn set_voice_profile(&self, patch: VoiceProfilePatch) -> Result<(), RuntimeMutationError> {
-        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
-        let direction = direction_mut(&mut snapshot, patch.direction_id);
-        if patch.voice_profile.language != direction.target_language {
-            return Err(RuntimeMutationError::VoiceLanguageMismatch);
-        }
-        direction.voice_profile = patch.voice_profile;
         drop(snapshot);
         self.publish_snapshot_changed();
         Ok(())
@@ -482,6 +435,7 @@ impl RuntimeStore {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.translation_running = running;
         if !running {
+            snapshot.latest_debug_text = None;
             snapshot.self_test.status.debug_text = None;
             self.debug_text
                 .lock()
@@ -501,11 +455,52 @@ impl RuntimeStore {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.debug_text_enabled = enabled;
         if !enabled {
+            snapshot.latest_debug_text = None;
             snapshot.self_test.status.debug_text = None;
         }
         drop(snapshot);
+        let _ = self.debug_text_watch.send(enabled);
         self.publish_snapshot_changed();
         tracing::info!(event = "debug_text_state_changed", enabled);
+    }
+
+    pub fn record_live_debug_text(
+        &self,
+        direction_id: AudioDirection,
+        transcript: Option<String>,
+        translation: Option<String>,
+    ) -> bool {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if !snapshot.debug_text_enabled {
+            return false;
+        }
+        let current = snapshot
+            .latest_debug_text
+            .as_ref()
+            .filter(|item| item.direction_id == direction_id)
+            .cloned()
+            .unwrap_or_else(|| DebugTextSnapshot {
+                direction_id,
+                transcript: String::new(),
+                translation: String::new(),
+            });
+        let updated = DebugTextSnapshot {
+            direction_id,
+            transcript: transcript.unwrap_or(current.transcript),
+            translation: translation.unwrap_or(current.translation),
+        };
+        let pushed = self
+            .debug_text
+            .lock()
+            .expect("debug text mutex poisoned")
+            .push(DebugTextEvent::new(
+                updated.transcript.clone(),
+                updated.translation.clone(),
+            ));
+        snapshot.latest_debug_text = Some(updated);
+        drop(snapshot);
+        self.publish_snapshot_changed();
+        pushed
     }
 
     pub fn configure_debug_capture(&self, store: DebugCaptureStore) {
@@ -635,77 +630,9 @@ impl RuntimeStore {
             .safe_status()
     }
 
-    pub fn record_latency_utterance(
-        &self,
-        direction: AudioDirection,
-        at_ms: u64,
-        sample: LatencySample,
-    ) -> Option<LatencyTransition> {
-        let mut latency = self.latency.lock().expect("latency mutex poisoned");
-        let transition = latency.record_utterance(direction, at_ms, sample);
-        self.update_latency_snapshot(&latency);
-        if let Some(transition) = transition {
-            log_latency_transition(transition);
-            self.publish_snapshot_changed();
-        }
-        transition
-    }
-
-    pub fn observe_latency_queue(
-        &self,
-        direction: AudioDirection,
-        at_ms: u64,
-        queue_lag_ms: Option<u32>,
-    ) -> Option<LatencyTransition> {
-        let mut latency = self.latency.lock().expect("latency mutex poisoned");
-        let transition = latency.observe_queue_lag(direction, at_ms, queue_lag_ms);
-        self.update_latency_snapshot(&latency);
-        if let Some(transition) = transition {
-            log_latency_transition(transition);
-            self.publish_snapshot_changed();
-        }
-        transition
-    }
-
-    pub fn evaluate_latency_epoch(
-        &self,
-        direction: AudioDirection,
-        epoch_end_ms: u64,
-    ) -> Option<LatencyTransition> {
-        let mut latency = self.latency.lock().expect("latency mutex poisoned");
-        let transition = latency.evaluate_epoch(direction, epoch_end_ms);
-        self.update_latency_snapshot(&latency);
-        if let Some(transition) = transition {
-            log_latency_transition(transition);
-        }
-        self.publish_snapshot_changed();
-        transition
-    }
-
     pub fn monotonic_ms(&self) -> u64 {
         u64::try_from(self.monotonic_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
-
-    fn update_latency_snapshot(&self, latency: &DuplexLatencyPolicy) {
-        self.snapshot
-            .write()
-            .expect("runtime state lock poisoned")
-            .latency_policy = vec![
-            latency.state(AudioDirection::Microphone).clone(),
-            latency.state(AudioDirection::Speaker).clone(),
-        ];
-    }
-}
-
-fn log_latency_transition(transition: LatencyTransition) {
-    tracing::info!(
-        event = "latency_mode_changed",
-        direction = ?transition.direction,
-        from = ?transition.from,
-        to = ?transition.to,
-        reason = ?transition.reason,
-        at_ms = transition.at_ms
-    );
 }
 
 fn direction_mut(
@@ -717,18 +644,6 @@ fn direction_mut(
         .iter_mut()
         .find(|direction| direction.direction_id == direction_id)
         .expect("both runtime directions always exist")
-}
-
-fn default_latency_state(direction_id: AudioDirection) -> LatencyPolicyState {
-    LatencyPolicyState::new(
-        direction_id,
-        TranslationMode::QualityFirst,
-        0,
-        0,
-        0,
-        None,
-        None,
-    )
 }
 
 #[cfg(test)]

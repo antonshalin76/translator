@@ -1,29 +1,23 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs,
     num::NonZeroU32,
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
-    },
+    sync::{Arc, Mutex, mpsc as std_mpsc},
     thread,
     time::Duration,
 };
 
 use axum::http::StatusCode;
 use rustix::time::{ClockId, clock_gettime};
-use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::watch;
 use translator_audio::{
-    AEC_SINK, AEC_SOURCE, AecCapability, BoundedPcmQueue, CaptureEvent, GraphHealth, MIC_OUT_SINK,
-    OutputMode, PulsePcmCapture, PulsePcmCommand, PulsePcmPlayback, REMOTE_IN_SINK,
-    SpeechSegmenter, WebRtcVoiceDetector,
+    AEC_SINK, AEC_SOURCE, AecCapability, BoundedPcmQueue, GraphHealth, MIC_OUT_SINK, OutputMode,
+    PulsePcmCapture, PulsePcmCommand, PulsePcmPlayback, REMOTE_IN_SINK,
 };
-use translator_core::{AudioDirection, ProviderId, TranslationMode};
+use translator_core::{AudioDirection, ProviderId};
 use translator_ipc::{
     ProviderStreamClient,
     provider::{CloseRequestReason, ProviderState, provider_event},
@@ -32,16 +26,17 @@ use translator_ipc::{
 
 use crate::{
     AudioOperationGate, AudioOperationLease, CLOSE_ACK_TIMEOUT, ControlFailure, DirectionEffect,
-    DirectionRuntimeConfig, DirectionSession, DirectionWatchdogEffect, LatencySample,
-    ProcessSidecarRuntime, RuntimeSnapshot, RuntimeStore, SafeProviderErrorCode, SidecarSupervisor,
-    TerminalOutcome, TranslationController,
+    DirectionRuntimeConfig, DirectionSession, DirectionWatchdogEffect, ProcessSidecarRuntime,
+    RuntimeSnapshot, RuntimeStore, SafeProviderErrorCode, SidecarSupervisor, TerminalOutcome,
+    TranslationController,
 };
 
-const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(120);
-const START_ACK_TIMEOUT: Duration = Duration::from_secs(130);
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const START_ACK_TIMEOUT: Duration = Duration::from_secs(25);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(25);
+const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
 const MAX_RUNTIME_RESTARTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -72,14 +67,6 @@ pub enum DuplexRuntimeEvent {
         utterance_id: uuid::Uuid,
         capture_monotonic_ns: u64,
     },
-    TranscriptFinal {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-    },
-    TranslationFinal {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-    },
     AudioFrame {
         direction: AudioDirection,
         utterance_id: uuid::Uuid,
@@ -87,17 +74,6 @@ pub enum DuplexRuntimeEvent {
         provider_monotonic_ns: u64,
         observed_monotonic_ns: u64,
         queue_lag_ms: u32,
-    },
-    FirstAudioExpired {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        observed_monotonic_ns: u64,
-    },
-    ProviderLatency {
-        direction: AudioDirection,
-        utterance_id: Option<uuid::Uuid>,
-        tts_first_audio_ms: Option<u32>,
-        provider_total_ms: Option<u32>,
     },
     ProviderError {
         direction: AudioDirection,
@@ -117,369 +93,10 @@ pub enum DuplexRuntimeEvent {
     GenerationRestart {
         attempt: NonZeroU32,
     },
-}
-
-pub const TASK7_BRIDGE_SCHEMA_VERSION: &str = "translator.task7-bridge.v1";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Task7BridgeFailureStage {
-    RuntimeLease,
-    AudioGraphEnsure,
-    RuntimeConfiguration,
-    RuntimeStart,
-    RuntimeStop,
-    ControlInput,
-    AudioGraphCleanup,
-    Output,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Task7BridgeEvent {
-    schema_version: &'static str,
-    #[serde(flatten)]
-    payload: Task7BridgeEventPayload,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum Task7BridgeEventPayload {
-    Ready {
-        pid: u32,
-        monotonic_ns: u64,
-    },
-    SpeechStarted {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        monotonic_ns: u64,
-    },
-    AsrFinal {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        monotonic_ns: u64,
-    },
-    TranslationFinal {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        monotonic_ns: u64,
-    },
-    AudioFrame {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        sequence: u64,
-        provider_monotonic_ns: u64,
-        monotonic_ns: u64,
-        queue_lag_ms: u32,
-    },
-    FirstAudioExpired {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        monotonic_ns: u64,
-    },
-    ProviderLatency {
-        direction: AudioDirection,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        utterance_id: Option<uuid::Uuid>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tts_first_audio_ms: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        provider_total_ms: Option<u32>,
-        monotonic_ns: u64,
-    },
-    ProviderError {
-        direction: AudioDirection,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        utterance_id: Option<uuid::Uuid>,
-        code: SafeProviderErrorCode,
-        retryable: bool,
-        monotonic_ns: u64,
-    },
-    UtteranceTerminalOutcome {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        outcome: TerminalOutcome,
-        monotonic_ns: u64,
-    },
-    UtteranceTerminal {
-        direction: AudioDirection,
-        utterance_id: uuid::Uuid,
-        monotonic_ns: u64,
-    },
-    GenerationRestart {
-        attempt: NonZeroU32,
-        monotonic_ns: u64,
-    },
-    Stopped {
-        monotonic_ns: u64,
-    },
-    Failure {
-        stage: Task7BridgeFailureStage,
-        code: &'static str,
-        monotonic_ns: u64,
-    },
-}
-
-impl Task7BridgeEvent {
-    pub fn ready(pid: u32) -> Self {
-        Self::new(Task7BridgeEventPayload::Ready {
-            pid,
-            monotonic_ns: monotonic_ns(),
-        })
-    }
-
-    pub fn from_runtime(event: DuplexRuntimeEvent) -> Self {
-        let payload = match event {
-            DuplexRuntimeEvent::SpeechStarted {
-                direction,
-                utterance_id,
-                capture_monotonic_ns,
-            } => Task7BridgeEventPayload::SpeechStarted {
-                direction,
-                utterance_id,
-                monotonic_ns: capture_monotonic_ns,
-            },
-            DuplexRuntimeEvent::TranscriptFinal {
-                direction,
-                utterance_id,
-            } => Task7BridgeEventPayload::AsrFinal {
-                direction,
-                utterance_id,
-                monotonic_ns: monotonic_ns(),
-            },
-            DuplexRuntimeEvent::TranslationFinal {
-                direction,
-                utterance_id,
-            } => Task7BridgeEventPayload::TranslationFinal {
-                direction,
-                utterance_id,
-                monotonic_ns: monotonic_ns(),
-            },
-            DuplexRuntimeEvent::AudioFrame {
-                direction,
-                utterance_id,
-                sequence,
-                provider_monotonic_ns,
-                observed_monotonic_ns,
-                queue_lag_ms,
-            } => Task7BridgeEventPayload::AudioFrame {
-                direction,
-                utterance_id,
-                sequence,
-                provider_monotonic_ns,
-                monotonic_ns: observed_monotonic_ns,
-                queue_lag_ms,
-            },
-            DuplexRuntimeEvent::FirstAudioExpired {
-                direction,
-                utterance_id,
-                observed_monotonic_ns,
-            } => Task7BridgeEventPayload::FirstAudioExpired {
-                direction,
-                utterance_id,
-                monotonic_ns: observed_monotonic_ns,
-            },
-            DuplexRuntimeEvent::ProviderLatency {
-                direction,
-                utterance_id,
-                tts_first_audio_ms,
-                provider_total_ms,
-            } => Task7BridgeEventPayload::ProviderLatency {
-                direction,
-                utterance_id,
-                tts_first_audio_ms,
-                provider_total_ms,
-                monotonic_ns: monotonic_ns(),
-            },
-            DuplexRuntimeEvent::ProviderError {
-                direction,
-                utterance_id,
-                code,
-                retryable,
-            } => Task7BridgeEventPayload::ProviderError {
-                direction,
-                utterance_id,
-                code,
-                retryable,
-                monotonic_ns: monotonic_ns(),
-            },
-            DuplexRuntimeEvent::UtteranceTerminalOutcome {
-                direction,
-                utterance_id,
-                outcome,
-            } => Task7BridgeEventPayload::UtteranceTerminalOutcome {
-                direction,
-                utterance_id,
-                outcome,
-                monotonic_ns: monotonic_ns(),
-            },
-            DuplexRuntimeEvent::UtteranceTerminal {
-                direction,
-                utterance_id,
-            } => Task7BridgeEventPayload::UtteranceTerminal {
-                direction,
-                utterance_id,
-                monotonic_ns: monotonic_ns(),
-            },
-            DuplexRuntimeEvent::GenerationRestart { attempt } => {
-                Task7BridgeEventPayload::GenerationRestart {
-                    attempt,
-                    monotonic_ns: monotonic_ns(),
-                }
-            }
-        };
-        Self::new(payload)
-    }
-
-    pub fn stopped() -> Self {
-        Self::new(Task7BridgeEventPayload::Stopped {
-            monotonic_ns: monotonic_ns(),
-        })
-    }
-
-    pub fn failure(stage: Task7BridgeFailureStage, code: &'static str) -> Self {
-        Self::new(Task7BridgeEventPayload::Failure {
-            stage,
-            code,
-            monotonic_ns: monotonic_ns(),
-        })
-    }
-
-    fn new(payload: Task7BridgeEventPayload) -> Self {
-        Self {
-            schema_version: TASK7_BRIDGE_SCHEMA_VERSION,
-            payload,
-        }
-    }
 }
 
 pub trait DuplexRuntimeObserver: Send + Sync {
     fn observe(&self, event: DuplexRuntimeEvent);
-
-    fn requested_mode(&self, _direction: AudioDirection) -> Option<TranslationMode> {
-        None
-    }
-}
-
-#[derive(Debug, Default)]
-struct ObservedUtterance {
-    capture_monotonic_ns: u64,
-    first_audio_monotonic_ns: Option<u64>,
-    last_audio_monotonic_ns: Option<u64>,
-    max_queue_lag_ms: u32,
-}
-
-pub struct RuntimeLatencyObserver {
-    store: RuntimeStore,
-    utterances: Mutex<HashMap<(AudioDirection, uuid::Uuid), ObservedUtterance>>,
-}
-
-impl RuntimeLatencyObserver {
-    pub fn new(store: RuntimeStore) -> Self {
-        Self {
-            store,
-            utterances: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-impl DuplexRuntimeObserver for RuntimeLatencyObserver {
-    fn observe(&self, event: DuplexRuntimeEvent) {
-        let mut utterances = self
-            .utterances
-            .lock()
-            .expect("latency observer mutex poisoned");
-        match event {
-            DuplexRuntimeEvent::SpeechStarted {
-                direction,
-                utterance_id,
-                capture_monotonic_ns,
-            } => {
-                utterances.insert(
-                    (direction, utterance_id),
-                    ObservedUtterance {
-                        capture_monotonic_ns,
-                        ..ObservedUtterance::default()
-                    },
-                );
-            }
-            DuplexRuntimeEvent::AudioFrame {
-                direction,
-                utterance_id,
-                observed_monotonic_ns,
-                queue_lag_ms,
-                ..
-            } => {
-                if let Some(utterance) = utterances.get_mut(&(direction, utterance_id)) {
-                    utterance
-                        .first_audio_monotonic_ns
-                        .get_or_insert(observed_monotonic_ns);
-                    utterance.last_audio_monotonic_ns = Some(observed_monotonic_ns);
-                    utterance.max_queue_lag_ms = utterance.max_queue_lag_ms.max(queue_lag_ms);
-                    self.store.observe_latency_queue(
-                        direction,
-                        observed_monotonic_ns / 1_000_000,
-                        Some(queue_lag_ms),
-                    );
-                }
-            }
-            DuplexRuntimeEvent::FirstAudioExpired {
-                direction,
-                utterance_id,
-                observed_monotonic_ns,
-            } => {
-                if let Some(utterance) = utterances.get_mut(&(direction, utterance_id)) {
-                    utterance.first_audio_monotonic_ns = Some(observed_monotonic_ns);
-                    utterance.last_audio_monotonic_ns = Some(observed_monotonic_ns);
-                }
-            }
-            DuplexRuntimeEvent::UtteranceTerminal {
-                direction,
-                utterance_id,
-            } => {
-                let Some(utterance) = utterances.remove(&(direction, utterance_id)) else {
-                    return;
-                };
-                let (Some(first), Some(last)) = (
-                    utterance.first_audio_monotonic_ns,
-                    utterance.last_audio_monotonic_ns,
-                ) else {
-                    return;
-                };
-                let first_audio_ms = duration_ms(utterance.capture_monotonic_ns, first);
-                let last_audio_ms = duration_ms(utterance.capture_monotonic_ns, last);
-                self.store.record_latency_utterance(
-                    direction,
-                    last / 1_000_000,
-                    LatencySample {
-                        first_audio_ms,
-                        last_audio_ms,
-                        queue_lag_ms: utterance.max_queue_lag_ms,
-                    },
-                );
-            }
-            DuplexRuntimeEvent::TranscriptFinal { .. }
-            | DuplexRuntimeEvent::TranslationFinal { .. }
-            | DuplexRuntimeEvent::ProviderLatency { .. }
-            | DuplexRuntimeEvent::ProviderError { .. }
-            | DuplexRuntimeEvent::UtteranceTerminalOutcome { .. } => {}
-            DuplexRuntimeEvent::GenerationRestart { .. } => {
-                utterances.clear();
-            }
-        }
-    }
-
-    fn requested_mode(&self, direction: AudioDirection) -> Option<TranslationMode> {
-        self.store
-            .snapshot()
-            .latency_policy
-            .into_iter()
-            .find(|policy| policy.direction_id == direction)
-            .map(|policy| policy.current_mode)
-    }
-}
-
-fn duration_ms(start_ns: u64, end_ns: u64) -> u32 {
-    u32::try_from(end_ns.saturating_sub(start_ns) / 1_000_000).unwrap_or(u32::MAX)
 }
 
 struct NoopDuplexRuntimeObserver;
@@ -520,6 +137,7 @@ impl ProcessDuplexConfig {
 pub struct ProcessDuplexRunner {
     config: ProcessDuplexConfig,
     observer: Arc<dyn DuplexRuntimeObserver>,
+    store: Option<RuntimeStore>,
 }
 
 impl ProcessDuplexRunner {
@@ -527,6 +145,15 @@ impl ProcessDuplexRunner {
         Self {
             config,
             observer: Arc::new(NoopDuplexRuntimeObserver),
+            store: None,
+        }
+    }
+
+    pub fn with_store(config: ProcessDuplexConfig, store: RuntimeStore) -> Self {
+        Self {
+            config,
+            observer: Arc::new(NoopDuplexRuntimeObserver),
+            store: Some(store),
         }
     }
 
@@ -534,7 +161,11 @@ impl ProcessDuplexRunner {
         config: ProcessDuplexConfig,
         observer: Arc<dyn DuplexRuntimeObserver>,
     ) -> Self {
-        Self { config, observer }
+        Self {
+            config,
+            observer,
+            store: None,
+        }
     }
 
     pub fn start_with_audio_targets(
@@ -555,6 +186,7 @@ impl ProcessDuplexRunner {
         }
         let config = self.config.clone();
         let observer = self.observer.clone();
+        let store = self.store.clone();
         let (stop_sender, stop_receiver) = watch::channel(false);
         let (ack_sender, ack_receiver) = std_mpsc::sync_channel(1);
         let (done_sender, done_receiver) = std_mpsc::sync_channel(1);
@@ -572,6 +204,7 @@ impl ProcessDuplexRunner {
                         stop_receiver,
                         ack_sender,
                         observer,
+                        store,
                     )),
                     Err(_) => {
                         let _ = ack_sender.send(Err(DuplexRuntimeError::StartFailed));
@@ -777,7 +410,7 @@ pub fn resolve_duplex_audio_targets(
         .name
         .clone();
     let (microphone_capture, speaker_playback) = match &devices.acoustic.mode {
-        OutputMode::Headphones
+        OutputMode::Headphones | OutputMode::OpenSpeaker
             if matches!(
                 &devices.acoustic.aec_capability,
                 AecCapability::ValidatedFor {
@@ -788,19 +421,9 @@ pub fn resolve_duplex_audio_targets(
         {
             (AEC_SOURCE.to_owned(), AEC_SINK.to_owned())
         }
-        OutputMode::Headphones => (source, sink),
-        OutputMode::OpenSpeaker
-            if matches!(
-                &devices.acoustic.aec_capability,
-                AecCapability::ValidatedFor {
-                    source_name,
-                    sink_name,
-                } if source_name == &source && sink_name == &sink
-            ) =>
-        {
-            (AEC_SOURCE.to_owned(), AEC_SINK.to_owned())
+        OutputMode::Headphones | OutputMode::OpenSpeaker | OutputMode::UnknownUnsafe => {
+            (source, sink)
         }
-        OutputMode::OpenSpeaker | OutputMode::UnknownUnsafe => (source, sink),
     };
     Ok(DuplexAudioTargets {
         microphone_capture,
@@ -863,8 +486,9 @@ impl DuplexLaunch {
 }
 
 fn validate_launch_snapshot(snapshot: &RuntimeSnapshot) -> Result<(), DuplexRuntimeError> {
-    if !matches!(snapshot.provider_id, ProviderId::Local | ProviderId::Openai)
-        || (snapshot.provider_id == ProviderId::Openai && !snapshot.audio_leaves_machine)
+    if snapshot.provider_id != ProviderId::Gemini
+        || !snapshot.audio_leaves_machine
+        || snapshot.model_id.trim().is_empty()
         || snapshot
             .audio_graph
             .as_ref()
@@ -877,23 +501,10 @@ fn validate_launch_snapshot(snapshot: &RuntimeSnapshot) -> Result<(), DuplexRunt
             .directions
             .iter()
             .filter(|state| state.direction_id == direction);
-        let state = states
+        let _ = states
             .next()
             .ok_or(DuplexRuntimeError::InvalidConfiguration)?;
-        if states.next().is_some()
-            || snapshot
-                .latency_policy
-                .iter()
-                .filter(|policy| policy.direction_id == direction)
-                .count()
-                != 1
-        {
-            return Err(DuplexRuntimeError::InvalidConfiguration);
-        }
-        if state.enabled
-            && (state.source_language == state.target_language
-                || state.voice_profile.language != state.target_language)
-        {
+        if states.next().is_some() {
             return Err(DuplexRuntimeError::InvalidConfiguration);
         }
     }
@@ -940,22 +551,13 @@ fn direction_launch(
         .iter()
         .find(|candidate| candidate.direction_id == direction)
         .ok_or(DuplexRuntimeError::InvalidConfiguration)?;
-    let mode = snapshot
-        .latency_policy
-        .iter()
-        .find(|candidate| candidate.direction_id == direction)
-        .ok_or(DuplexRuntimeError::InvalidConfiguration)?
-        .current_mode;
     Ok(DirectionLaunch {
         runtime: DirectionRuntimeConfig {
-            provider_id: snapshot.provider_id,
             direction,
-            source_language: state.source_language,
-            target_language: state.target_language,
-            mode,
-            voice_gender: state.voice_profile.gender,
-            voice_engine: state.voice_profile.engine,
+            target_language: state.target_language.clone(),
+            echo_target_language: state.echo_target_language,
             debug_text_enabled: snapshot.debug_text_enabled,
+            model_id: snapshot.model_id.clone(),
         },
         capture_device,
         playback_device,
@@ -976,45 +578,6 @@ struct PreparedDirection {
 enum DirectionExit {
     Stopped,
     RestartRequired,
-    ModeChanged,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GenerationRestart {
-    Policy,
-    Fault,
-}
-
-#[derive(Default)]
-struct GenerationPolicyBarrier {
-    reopen_requested: AtomicBool,
-    microphone_active: AtomicBool,
-    speaker_active: AtomicBool,
-}
-
-impl GenerationPolicyBarrier {
-    fn request_reopen(&self) {
-        self.reopen_requested.store(true, Ordering::Release);
-    }
-
-    fn reopen_requested(&self) -> bool {
-        self.reopen_requested.load(Ordering::Acquire)
-    }
-
-    fn set_active(&self, direction: AudioDirection, active: bool) {
-        self.active_flag(direction).store(active, Ordering::Release);
-    }
-
-    fn is_active(&self, direction: AudioDirection) -> bool {
-        self.active_flag(direction).load(Ordering::Acquire)
-    }
-
-    fn active_flag(&self, direction: AudioDirection) -> &AtomicBool {
-        match direction {
-            AudioDirection::Microphone => &self.microphone_active,
-            AudioDirection::Speaker => &self.speaker_active,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1027,10 +590,11 @@ struct QueuedPlaybackMetadata {
 
 async fn run_process_duplex(
     config: ProcessDuplexConfig,
-    mut launch: DuplexLaunch,
+    launch: DuplexLaunch,
     mut stop: watch::Receiver<bool>,
     ack: std_mpsc::SyncSender<Result<(), DuplexRuntimeError>>,
     observer: Arc<dyn DuplexRuntimeObserver>,
+    store: Option<RuntimeStore>,
 ) -> Result<(), DuplexRuntimeError> {
     let runtime = ProcessSidecarRuntime::new(
         config.python,
@@ -1058,11 +622,11 @@ async fn run_process_duplex(
     .await
     {
         let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
-        tracing::error!(event = "provider_models_unavailable", code = ?error);
+        tracing::error!(event = "provider_unavailable", code = ?error);
         let _ = supervisor.shutdown().await;
         return Err(DuplexRuntimeError::StartFailed);
     }
-    tracing::info!(event = "provider_models_ready");
+    tracing::info!(event = "provider_ready");
 
     let mut restart_count = 0;
     let mut ack = Some(ack);
@@ -1076,13 +640,13 @@ async fn run_process_duplex(
             .cloned()
             .ok_or(DuplexRuntimeError::StartFailed)?;
         let microphone = prepare_optional_direction(
-            launch.microphone.clone(),
+            sync_direction_debug_text(launch.microphone.clone(), store.as_ref()),
             &config.socket_path,
             &sidecar_launch.token,
         )
         .await;
         let speaker = prepare_optional_direction(
-            launch.speaker.clone(),
+            sync_direction_debug_text(launch.speaker.clone(), store.as_ref()),
             &config.socket_path,
             &sidecar_launch.token,
         )
@@ -1125,8 +689,7 @@ async fn run_process_duplex(
         }
 
         let (generation_stop_sender, generation_stop) = watch::channel(false);
-        let policy_barrier = Arc::new(GenerationPolicyBarrier::default());
-        let (restart, restart_session) = match (microphone, speaker) {
+        let restart_session = match (microphone, speaker) {
             (Some(microphone), Some(speaker)) => {
                 let microphone_id = microphone_id.ok_or(DuplexRuntimeError::StartFailed)?;
                 let speaker_id = speaker_id.ok_or(DuplexRuntimeError::StartFailed)?;
@@ -1135,14 +698,14 @@ async fn run_process_duplex(
                     stop.clone(),
                     generation_stop.clone(),
                     observer.clone(),
-                    policy_barrier.clone(),
+                    store.clone(),
                 );
                 let speaker_future = run_direction(
                     speaker,
                     stop.clone(),
                     generation_stop,
                     observer.clone(),
-                    policy_barrier.clone(),
+                    store.clone(),
                 );
                 tokio::pin!(microphone_future);
                 tokio::pin!(speaker_future);
@@ -1156,7 +719,7 @@ async fn run_process_duplex(
                     result = &mut microphone_future => Finished::Microphone(result),
                     result = &mut speaker_future => Finished::Speaker(result),
                 };
-                let (finished_result, peer_result, restart_session) = match finished {
+                match finished {
                     Finished::Stop => {
                         let _ = generation_stop_sender.send(true);
                         let _ = tokio::join!(&mut microphone_future, &mut speaker_future);
@@ -1164,44 +727,24 @@ async fn run_process_duplex(
                         return Ok(());
                     }
                     Finished::Microphone(result) => {
-                        if !should_wait_for_policy_peer(
-                            &result,
-                            AudioDirection::Speaker,
-                            policy_barrier.as_ref(),
-                        ) {
-                            let _ = generation_stop_sender.send(true);
+                        let _ = generation_stop_sender.send(true);
+                        let _ = speaker_future.await;
+                        if matches!(result, Ok(DirectionExit::Stopped)) && *stop.borrow() {
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
                         }
-                        let peer_result = speaker_future.await;
-                        match &result {
-                            Ok(DirectionExit::Stopped) if *stop.borrow() => {
-                                let _ = supervisor.shutdown().await;
-                                return Ok(());
-                            }
-                            _ => (result, peer_result, microphone_id),
-                        }
+                        microphone_id
                     }
                     Finished::Speaker(result) => {
-                        if !should_wait_for_policy_peer(
-                            &result,
-                            AudioDirection::Microphone,
-                            policy_barrier.as_ref(),
-                        ) {
-                            let _ = generation_stop_sender.send(true);
+                        let _ = generation_stop_sender.send(true);
+                        let _ = microphone_future.await;
+                        if matches!(result, Ok(DirectionExit::Stopped)) && *stop.borrow() {
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
                         }
-                        let peer_result = microphone_future.await;
-                        match &result {
-                            Ok(DirectionExit::Stopped) if *stop.borrow() => {
-                                let _ = supervisor.shutdown().await;
-                                return Ok(());
-                            }
-                            _ => (result, peer_result, speaker_id),
-                        }
+                        speaker_id
                     }
-                };
-                (
-                    classify_generation_restart(&finished_result, &peer_result),
-                    restart_session,
-                )
+                }
             }
             (Some(direction), None) | (None, Some(direction)) => {
                 let session_id = direction.session.session_id();
@@ -1210,7 +753,7 @@ async fn run_process_duplex(
                     stop.clone(),
                     generation_stop,
                     observer.clone(),
-                    policy_barrier,
+                    store.clone(),
                 );
                 tokio::pin!(direction_future);
                 enum Finished {
@@ -1221,22 +764,20 @@ async fn run_process_duplex(
                     _ = wait_for_stop(&mut stop) => Finished::Stop,
                     result = &mut direction_future => Finished::Direction(result),
                 };
-                let result = match finished {
+                match finished {
                     Finished::Stop => {
                         let _ = generation_stop_sender.send(true);
                         let _ = direction_future.await;
                         let _ = supervisor.shutdown().await;
                         return Ok(());
                     }
-                    Finished::Direction(result) => result,
-                };
-                match &result {
-                    Ok(DirectionExit::Stopped) if *stop.borrow() => {
-                        let _ = supervisor.shutdown().await;
-                        return Ok(());
+                    Finished::Direction(result) => {
+                        if matches!(result, Ok(DirectionExit::Stopped)) && *stop.borrow() {
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
+                        }
+                        session_id
                     }
-                    Ok(DirectionExit::ModeChanged) => (GenerationRestart::Policy, session_id),
-                    _ => (GenerationRestart::Fault, session_id),
                 }
             }
             (None, None) => return Err(DuplexRuntimeError::StartFailed),
@@ -1246,23 +787,7 @@ async fn run_process_duplex(
             return Ok(());
         }
 
-        if restart == GenerationRestart::Policy {
-            register_generation_restart(&mut restart_count, restart, observer.as_ref())?;
-            for session_id in [microphone_id, speaker_id].into_iter().flatten() {
-                supervisor
-                    .close_session(session_id, std::future::ready(()))
-                    .await
-                    .map_err(|_| DuplexRuntimeError::StartFailed)?;
-            }
-            refresh_launch_modes(&mut launch, observer.as_ref());
-            tracing::info!(
-                event = "duplex_generation_policy_reopen",
-                microphone_mode = ?launch.microphone.as_ref().map(|direction| direction.runtime.mode),
-                speaker_mode = ?launch.speaker.as_ref().map(|direction| direction.runtime.mode)
-            );
-            continue;
-        }
-        register_generation_restart(&mut restart_count, restart, observer.as_ref())?;
+        register_fault_restart(&mut restart_count, observer.as_ref())?;
         tracing::warn!(event = "duplex_generation_restart", attempt = restart_count);
         supervisor
             .close_session(restart_session, std::future::pending())
@@ -1283,6 +808,17 @@ async fn run_process_duplex(
     }
 }
 
+fn sync_direction_debug_text(
+    launch: Option<DirectionLaunch>,
+    store: Option<&RuntimeStore>,
+) -> Option<DirectionLaunch> {
+    let mut launch = launch?;
+    if let Some(store) = store {
+        launch.runtime.debug_text_enabled = store.snapshot().debug_text_enabled;
+    }
+    Some(launch)
+}
+
 async fn prepare_optional_direction(
     launch: Option<DirectionLaunch>,
     socket_path: &std::path::Path,
@@ -1296,14 +832,6 @@ async fn prepare_optional_direction(
     }
 }
 
-fn should_wait_for_policy_peer(
-    result: &Result<DirectionExit, DuplexRuntimeError>,
-    peer_direction: AudioDirection,
-    policy_barrier: &GenerationPolicyBarrier,
-) -> bool {
-    matches!(result, Ok(DirectionExit::ModeChanged)) && policy_barrier.is_active(peer_direction)
-}
-
 async fn prepare_direction(
     launch: DirectionLaunch,
     socket_path: &std::path::Path,
@@ -1311,7 +839,7 @@ async fn prepare_direction(
 ) -> Result<PreparedDirection, DuplexRuntimeError> {
     let direction = launch.runtime.direction;
     tracing::info!(event = "direction_prepare_started", direction = ?direction);
-    let mut session = DirectionSession::new(launch.runtime);
+    let mut session = DirectionSession::new(launch.runtime.clone());
     let mut provider = ProviderStreamClient::open(socket_path, token, session.open_request())
         .await
         .map_err(|_| direction_start_error(direction, "provider_stream_open"))?;
@@ -1335,12 +863,6 @@ async fn prepare_direction(
                     );
                     ready = ProviderState::try_from(health.state)
                         .is_ok_and(provider_state_is_operational);
-                    if ready && health.state == ProviderState::Degraded as i32 {
-                        tracing::warn!(
-                            event = "provider_operational_degraded",
-                            direction = ?launch.runtime.direction
-                        );
-                    }
                 }
                 _ => {}
             }
@@ -1357,7 +879,7 @@ async fn prepare_direction(
         launch.capture_stream_name,
     ))
     .map_err(|_| direction_start_error(direction, "capture_spawn"))?;
-    let playback = PulsePcmPlayback::spawn(&PulsePcmCommand::playback(
+    let playback = PulsePcmPlayback::spawn(&PulsePcmCommand::playback_provider_output(
         &launch.playback_device,
         launch.playback_stream_name,
     ))
@@ -1390,17 +912,13 @@ async fn run_direction(
     mut stop: watch::Receiver<bool>,
     mut generation_stop: watch::Receiver<bool>,
     observer: Arc<dyn DuplexRuntimeObserver>,
-    policy_barrier: Arc<GenerationPolicyBarrier>,
+    store: Option<RuntimeStore>,
 ) -> Result<DirectionExit, DuplexRuntimeError> {
-    let mut segmenter = SpeechSegmenter::new(
-        direction.session.stream_id(),
-        WebRtcVoiceDetector::default(),
-    );
     let mut capture_sequence = 0;
-    let mut capture_queue = BoundedPcmQueue::default();
-    let mut playback_queue = BoundedPcmQueue::default();
+    let mut speech_started_emitted = false;
+    let mut playback_queue = BoundedPcmQueue::with_capacity_ms(PLAYBACK_QUEUE_CAPACITY_MS);
     let mut playback_metadata = VecDeque::new();
-    let mut playback_audible_until_ns = 0;
+    let mut debug_text_rx = store.as_ref().map(RuntimeStore::subscribe_debug_text);
     let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1421,6 +939,17 @@ async fn run_direction(
                 )
                 .await?;
                 return Ok(DirectionExit::RestartRequired);
+            }
+            changed = wait_debug_text_change(&mut debug_text_rx) => {
+                if changed && let Some(enabled) = debug_text_rx.as_ref().map(|rx| *rx.borrow()) {
+                    let request = direction.session.update_debug_text_request(enabled);
+                    direction.provider.send(request).await.map_err(|_| {
+                        direction_runtime_error(
+                            direction.launch.runtime.direction,
+                            "debug_text_update_send",
+                        )
+                    })?;
+                }
             }
             event = direction.provider.next_event() => {
                 let event = event
@@ -1449,7 +978,6 @@ async fn run_direction(
                         );
                         DuplexRuntimeError::StartFailed
                     })?;
-                let mut mode_change_requested = false;
                 for effect in effects {
                     match effect {
                         DirectionEffect::Playback {
@@ -1463,50 +991,27 @@ async fn run_direction(
                                 provider_monotonic_ns: frame.capture_monotonic_ns(),
                                 enqueued_monotonic_ns: monotonic_ns(),
                             };
-                            playback_queue
-                                .push(frame)
-                                .map_err(|_| direction_runtime_error(
+                            push_playback_frame(&mut playback_queue, &mut playback_metadata, frame, metadata);
+                        }
+                        DirectionEffect::DebugTranscript { text, .. } => {
+                            if let Some(store) = store.as_ref() {
+                                store.record_live_debug_text(
                                     direction.launch.runtime.direction,
-                                    "playback_queue_overflow",
-                                ))?;
-                            playback_metadata.push_back(metadata);
+                                    Some(text),
+                                    None,
+                                );
+                            }
                         }
-                        DirectionEffect::TranscriptFinal { utterance_id } => {
-                            tracing::info!(
-                                event = "direction_stage_observed",
-                                direction = ?direction.launch.runtime.direction,
-                                stage = "asr_final",
-                                %utterance_id
-                            );
-                            observer.observe(DuplexRuntimeEvent::TranscriptFinal {
-                                direction: direction.launch.runtime.direction,
-                                utterance_id,
-                            });
+                        DirectionEffect::DebugTranslation { text, .. } => {
+                            if let Some(store) = store.as_ref() {
+                                store.record_live_debug_text(
+                                    direction.launch.runtime.direction,
+                                    None,
+                                    Some(text),
+                                );
+                            }
                         }
-                        DirectionEffect::TranslationFinal { utterance_id } => {
-                            tracing::info!(
-                                event = "direction_stage_observed",
-                                direction = ?direction.launch.runtime.direction,
-                                stage = "translation_final",
-                                %utterance_id
-                            );
-                            observer.observe(DuplexRuntimeEvent::TranslationFinal {
-                                direction: direction.launch.runtime.direction,
-                                utterance_id,
-                            });
-                        }
-                        DirectionEffect::Latency {
-                            utterance_id,
-                            tts_first_audio_ms,
-                            provider_total_ms,
-                        } => {
-                            observer.observe(DuplexRuntimeEvent::ProviderLatency {
-                                direction: direction.launch.runtime.direction,
-                                utterance_id,
-                                tts_first_audio_ms,
-                                provider_total_ms,
-                            });
-                        }
+                        DirectionEffect::Latency { .. } => {}
                         DirectionEffect::ProviderError {
                             utterance_id,
                             code,
@@ -1525,17 +1030,14 @@ async fn run_direction(
                                 code,
                                 retryable,
                             });
+                            if !retryable {
+                                return Ok(DirectionExit::RestartRequired);
+                            }
                         }
                         DirectionEffect::UtteranceTerminalOutcome {
                             utterance_id,
                             outcome,
                         } => {
-                            tracing::info!(
-                                event = "direction_terminal_outcome",
-                                direction = ?direction.launch.runtime.direction,
-                                %utterance_id,
-                                outcome = ?outcome
-                            );
                             observer.observe(DuplexRuntimeEvent::UtteranceTerminalOutcome {
                                 direction: direction.launch.runtime.direction,
                                 utterance_id,
@@ -1543,54 +1045,12 @@ async fn run_direction(
                             });
                         }
                         DirectionEffect::UtteranceTerminal { utterance_id } => {
-                            tracing::info!(
-                                event = "direction_stage_observed",
-                                direction = ?direction.launch.runtime.direction,
-                                stage = "utterance_terminal",
-                                %utterance_id
-                            );
-                            let event = DuplexRuntimeEvent::UtteranceTerminal {
+                            observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
                                 direction: direction.launch.runtime.direction,
                                 utterance_id,
-                            };
-                            policy_barrier
-                                .set_active(direction.launch.runtime.direction, false);
-                            observer.observe(event);
-                            if mode_change_after_event(
-                                observer.as_ref(),
-                                direction.launch.runtime.mode,
-                                event,
-                            )
-                            .is_some()
-                            {
-                                policy_barrier.request_reopen();
-                            }
-                            mode_change_requested = policy_barrier.reopen_requested();
-                        }
-                        DirectionEffect::ExpiredAudio {
-                            utterance_id,
-                            request,
-                        } => {
-                            observer.observe(DuplexRuntimeEvent::FirstAudioExpired {
-                                direction: direction.launch.runtime.direction,
-                                utterance_id,
-                                observed_monotonic_ns: monotonic_ns(),
                             });
-                            playback_queue.clear();
-                            playback_metadata.clear();
-                            if let Some(playback) = direction.playback.as_mut() {
-                                let _ = playback.stop().await;
-                            }
-                            direction.playback = None;
-                            playback_audible_until_ns = 0;
-                            direction.provider.send(request).await.map_err(|_| {
-                                direction_runtime_error(
-                                    direction.launch.runtime.direction,
-                                    "expired_audio_cancel_send",
-                                )
-                            })?;
                         }
-                        DirectionEffect::SessionClosed => {}
+                        DirectionEffect::SessionClosed => return Ok(DirectionExit::RestartRequired),
                     }
                 }
                 while let Some(frame) = playback_queue.pop() {
@@ -1599,7 +1059,7 @@ async fn run_direction(
                         .ok_or(DuplexRuntimeError::StartFailed)?;
                     if direction.playback.is_none() {
                         direction.playback = Some(
-                            PulsePcmPlayback::spawn(&PulsePcmCommand::playback(
+                            PulsePcmPlayback::spawn(&PulsePcmCommand::playback_provider_output(
                                 &direction.launch.playback_device,
                                 direction.launch.playback_stream_name,
                             ))
@@ -1615,28 +1075,17 @@ async fn run_direction(
                         .expect("playback was restored")
                         .write_frame(&frame)
                         .await;
-                    let observed_monotonic_ns = monotonic_ns();
                     observe_playback_write(
                         write_result,
                         direction.launch.runtime.direction,
                         metadata,
-                        observed_monotonic_ns,
+                        monotonic_ns(),
                         observer.as_ref(),
                     )
-                        .map_err(|_| direction_runtime_error(
-                            direction.launch.runtime.direction,
-                            "playback_write",
-                        ))?;
-                    playback_audible_until_ns = extend_playback_deadline(
-                        playback_audible_until_ns,
-                        observed_monotonic_ns,
-                        u64::from(frame.format().frame_duration_ms()),
-                    );
-                }
-                if mode_change_requested {
-                    wait_for_playback_deadline(playback_audible_until_ns).await;
-                    close_direction(&mut direction, CloseRequestReason::ProviderSwitch).await?;
-                    return Ok(DirectionExit::ModeChanged);
+                    .map_err(|_| direction_runtime_error(
+                        direction.launch.runtime.direction,
+                        "playback_write",
+                    ))?;
                 }
             }
             frame = direction.capture.read_frame(capture_sequence, monotonic_ns()) => {
@@ -1645,67 +1094,29 @@ async fn run_direction(
                     "capture_read",
                 ))?;
                 capture_sequence = capture_sequence.saturating_add(1);
-                capture_queue
-                    .push(frame)
+                if !speech_started_emitted {
+                    speech_started_emitted = true;
+                    observer.observe(DuplexRuntimeEvent::SpeechStarted {
+                        direction: direction.launch.runtime.direction,
+                        utterance_id: direction.session.utterance_id(),
+                        capture_monotonic_ns: frame.capture_monotonic_ns(),
+                    });
+                }
+                let request = direction
+                    .session
+                    .handle_capture_frame(frame)
                     .map_err(|_| direction_runtime_error(
                         direction.launch.runtime.direction,
-                        "capture_queue_overflow",
+                        "capture_session",
                     ))?;
-                while let Some(frame) = capture_queue.pop() {
-                    let events = segmenter
-                        .process(frame)
-                        .map_err(|_| direction_runtime_error(
-                            direction.launch.runtime.direction,
-                            "capture_vad",
-                        ))?;
-                    for event in events {
-                        if let CaptureEvent::Frame {
-                            utterance_id,
-                            frame,
-                            end_of_utterance: true,
-                            ..
-                        } = &event
-                        {
-                            tracing::info!(
-                                event = "direction_capture_eou",
-                                direction = ?direction.launch.runtime.direction,
-                                %utterance_id,
-                                sequence = frame.sequence()
-                            );
-                        }
-                        if let CaptureEvent::SpeechStarted {
-                            utterance_id,
-                            capture_monotonic_ns,
-                            ..
-                        } = &event
-                        {
-                            policy_barrier
-                                .set_active(direction.launch.runtime.direction, true);
-                            observer.observe(DuplexRuntimeEvent::SpeechStarted {
-                                direction: direction.launch.runtime.direction,
-                                utterance_id: *utterance_id,
-                                capture_monotonic_ns: *capture_monotonic_ns,
-                            });
-                        }
-                        if let Some(request) = direction
-                            .session
-                            .handle_capture(event)
-                            .map_err(|_| direction_runtime_error(
-                                direction.launch.runtime.direction,
-                                "capture_session",
-                            ))?
-                        {
-                            direction
-                                .provider
-                                .send(request)
-                                .await
-                                .map_err(|_| direction_runtime_error(
-                                    direction.launch.runtime.direction,
-                                    "capture_provider_send",
-                                ))?;
-                        }
-                    }
-                }
+                direction
+                    .provider
+                    .send(request)
+                    .await
+                    .map_err(|_| direction_runtime_error(
+                        direction.launch.runtime.direction,
+                        "capture_provider_send",
+                    ))?;
             }
             _ = watchdog.tick() => {
                 let effects = direction
@@ -1718,36 +1129,20 @@ async fn run_direction(
                 for effect in effects {
                     match effect {
                         DirectionWatchdogEffect::Send(request) => {
-                            tracing::warn!(
-                                event = "direction_watchdog_action",
-                                direction = ?direction.launch.runtime.direction,
-                                action = "send"
-                            );
                             direction.provider.send(request).await
                                 .map_err(|_| DuplexRuntimeError::StartFailed)?;
                         }
                         DirectionWatchdogEffect::PurgeAndSend(request) => {
-                            tracing::warn!(
-                                event = "direction_watchdog_action",
-                                direction = ?direction.launch.runtime.direction,
-                                action = "purge_and_send"
-                            );
                             playback_queue.clear();
                             playback_metadata.clear();
                             if let Some(playback) = direction.playback.as_mut() {
                                 let _ = playback.stop().await;
                             }
                             direction.playback = None;
-                            playback_audible_until_ns = 0;
                             direction.provider.send(request).await
                                 .map_err(|_| DuplexRuntimeError::StartFailed)?;
                         }
                         DirectionWatchdogEffect::RestartSidecar => {
-                            tracing::error!(
-                                event = "direction_runtime_stage_failed",
-                                direction = ?direction.launch.runtime.direction,
-                                stage = "watchdog_restart"
-                            );
                             return Ok(DirectionExit::RestartRequired);
                         }
                     }
@@ -1757,21 +1152,28 @@ async fn run_direction(
     }
 }
 
-fn extend_playback_deadline(
-    current_deadline_ns: u64,
-    observed_monotonic_ns: u64,
-    frame_duration_ms: u64,
-) -> u64 {
-    current_deadline_ns
-        .max(observed_monotonic_ns)
-        .saturating_add(frame_duration_ms.saturating_mul(1_000_000))
+fn push_playback_frame(
+    playback_queue: &mut BoundedPcmQueue,
+    playback_metadata: &mut VecDeque<QueuedPlaybackMetadata>,
+    frame: translator_audio::PcmFrame,
+    metadata: QueuedPlaybackMetadata,
+) {
+    let evicted = playback_queue.push_dropping_oldest(frame);
+    for _ in 0..evicted {
+        let _ = playback_metadata.pop_front();
+    }
+    playback_metadata.push_back(metadata);
 }
 
-async fn wait_for_playback_deadline(deadline_ns: u64) {
-    let remaining_ns = deadline_ns.saturating_sub(monotonic_ns());
-    if remaining_ns > 0 {
-        tokio::time::sleep(Duration::from_nanos(remaining_ns)).await;
+async fn wait_debug_text_change(rx: &mut Option<watch::Receiver<bool>>) -> bool {
+    match rx {
+        Some(receiver) => receiver.changed().await.is_ok(),
+        None => std::future::pending().await,
     }
+}
+
+fn duration_ms(start_ns: u64, end_ns: u64) -> u32 {
+    u32::try_from(end_ns.saturating_sub(start_ns) / 1_000_000).unwrap_or(u32::MAX)
 }
 
 fn direction_runtime_error(direction: AudioDirection, stage: &'static str) -> DuplexRuntimeError {
@@ -1839,68 +1241,20 @@ async fn close_direction(
     .map_err(|_| DuplexRuntimeError::StartFailed)?
 }
 
-fn mode_change_after_event(
-    observer: &dyn DuplexRuntimeObserver,
-    active_mode: TranslationMode,
-    event: DuplexRuntimeEvent,
-) -> Option<TranslationMode> {
-    let DuplexRuntimeEvent::UtteranceTerminal { direction, .. } = event else {
-        return None;
-    };
-    observer
-        .requested_mode(direction)
-        .filter(|requested| *requested != active_mode)
-}
-
-fn refresh_launch_modes(launch: &mut DuplexLaunch, observer: &dyn DuplexRuntimeObserver) -> bool {
-    let mut changed = false;
-    for direction in [&mut launch.microphone, &mut launch.speaker] {
-        let Some(direction) = direction.as_mut() else {
-            continue;
-        };
-        if let Some(requested) = observer.requested_mode(direction.runtime.direction)
-            && requested != direction.runtime.mode
-        {
-            direction.runtime.mode = requested;
-            changed = true;
-        }
-    }
-    changed
-}
-
-fn register_generation_restart(
+fn register_fault_restart(
     fault_restarts: &mut usize,
-    restart: GenerationRestart,
     observer: &dyn DuplexRuntimeObserver,
 ) -> Result<(), DuplexRuntimeError> {
-    if restart == GenerationRestart::Fault {
-        *fault_restarts = fault_restarts.saturating_add(1);
-        if *fault_restarts > MAX_RUNTIME_RESTARTS {
-            return Err(DuplexRuntimeError::StartFailed);
-        }
-        let attempt = NonZeroU32::new(
-            u32::try_from(*fault_restarts).map_err(|_| DuplexRuntimeError::StartFailed)?,
-        )
-        .ok_or(DuplexRuntimeError::StartFailed)?;
-        observer.observe(DuplexRuntimeEvent::GenerationRestart { attempt });
+    *fault_restarts = fault_restarts.saturating_add(1);
+    if *fault_restarts > MAX_RUNTIME_RESTARTS {
+        return Err(DuplexRuntimeError::StartFailed);
     }
+    let attempt = NonZeroU32::new(
+        u32::try_from(*fault_restarts).map_err(|_| DuplexRuntimeError::StartFailed)?,
+    )
+    .ok_or(DuplexRuntimeError::StartFailed)?;
+    observer.observe(DuplexRuntimeEvent::GenerationRestart { attempt });
     Ok(())
-}
-
-fn classify_generation_restart(
-    finished: &Result<DirectionExit, DuplexRuntimeError>,
-    peer: &Result<DirectionExit, DuplexRuntimeError>,
-) -> GenerationRestart {
-    if matches!(finished, Ok(DirectionExit::ModeChanged))
-        && matches!(
-            peer,
-            Ok(DirectionExit::RestartRequired | DirectionExit::ModeChanged)
-        )
-    {
-        GenerationRestart::Policy
-    } else {
-        GenerationRestart::Fault
-    }
 }
 
 async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
@@ -1921,8 +1275,7 @@ fn monotonic_ns() -> u64 {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use translator_audio::AudioGraphState;
-    use translator_core::{TranslationMode, VoiceEngine};
+    use translator_audio::{AudioGraphState, StreamPcmFormat};
 
     #[derive(Default)]
     struct RecordingObserver {
@@ -1947,28 +1300,6 @@ mod tests {
         }
     }
 
-    fn observe_latency_breach(
-        observer: &dyn DuplexRuntimeObserver,
-        direction: AudioDirection,
-        capture_monotonic_ns: u64,
-    ) -> uuid::Uuid {
-        let utterance_id = uuid::Uuid::new_v4();
-        observer.observe(DuplexRuntimeEvent::SpeechStarted {
-            direction,
-            utterance_id,
-            capture_monotonic_ns,
-        });
-        observer.observe(DuplexRuntimeEvent::AudioFrame {
-            direction,
-            utterance_id,
-            sequence: 0,
-            provider_monotonic_ns: capture_monotonic_ns + 4_000_000_000,
-            observed_monotonic_ns: capture_monotonic_ns + 4_000_000_000,
-            queue_lag_ms: 20,
-        });
-        utterance_id
-    }
-
     #[test]
     fn explicit_audio_targets_are_preserved_without_production_device_resolution() {
         let targets = DuplexAudioTargets {
@@ -1984,8 +1315,11 @@ mod tests {
 
         assert_eq!(microphone.capture_device, "benchmark_ru_source.monitor");
         assert_eq!(microphone.playback_device, "benchmark_mic_sink");
+        assert_eq!(microphone.runtime.target_language.as_str(), "en");
+        assert!(!microphone.runtime.echo_target_language);
         assert_eq!(speaker.capture_device, "benchmark_remote_sink.monitor");
         assert_eq!(speaker.playback_device, "benchmark_headphones");
+        assert_eq!(speaker.runtime.target_language.as_str(), "ru");
         assert!(DuplexLaunch::try_from(ready_snapshot()).is_err());
     }
 
@@ -2002,102 +1336,9 @@ mod tests {
     }
 
     #[test]
-    fn explicit_audio_targets_do_not_bypass_direction_validation() {
+    fn gemini_provider_requires_cloud_egress_visibility() {
         let mut snapshot = ready_snapshot();
-        snapshot.directions[0].target_language = snapshot.directions[0].source_language;
-        snapshot.directions[0].voice_profile.language = snapshot.directions[0].target_language;
-        let targets = DuplexAudioTargets {
-            microphone_capture: "benchmark_ru_source.monitor".to_owned(),
-            microphone_playback: MIC_OUT_SINK.to_owned(),
-            speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
-            speaker_playback: "benchmark_headphones".to_owned(),
-        };
-
-        assert!(DuplexLaunch::try_with_audio_targets(snapshot, targets).is_err());
-    }
-
-    #[test]
-    fn disabled_direction_is_not_prepared_for_launch() {
-        let mut snapshot = ready_snapshot();
-        snapshot.directions[1].enabled = false;
-        snapshot.directions[1].target_language = snapshot.directions[1].source_language;
-        snapshot.directions[1].voice_profile.language = snapshot.directions[1].target_language;
-
-        let launch = DuplexLaunch::try_with_audio_targets(
-            snapshot,
-            DuplexAudioTargets {
-                microphone_capture: "benchmark_ru_source.monitor".to_owned(),
-                microphone_playback: MIC_OUT_SINK.to_owned(),
-                speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
-                speaker_playback: "benchmark_headphones".to_owned(),
-            },
-        )
-        .unwrap();
-
-        assert!(launch.microphone.is_some());
-        assert!(launch.speaker.is_none());
-    }
-
-    #[test]
-    fn launch_allows_bypass_when_no_directions_are_enabled() {
-        let mut snapshot = ready_snapshot();
-        for direction in &mut snapshot.directions {
-            direction.enabled = false;
-        }
-
-        let launch = DuplexLaunch::try_with_audio_targets(
-            snapshot,
-            DuplexAudioTargets {
-                microphone_capture: "benchmark_ru_source.monitor".to_owned(),
-                microphone_playback: MIC_OUT_SINK.to_owned(),
-                speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
-                speaker_playback: "benchmark_headphones".to_owned(),
-            },
-        )
-        .unwrap();
-
-        assert!(launch.bypass_only());
-    }
-
-    #[test]
-    fn openai_provider_launches_after_cloud_provider_selection() {
-        let mut snapshot = ready_snapshot();
-        snapshot.provider_id = ProviderId::Openai;
-        snapshot.audio_leaves_machine = true;
-        for direction in &mut snapshot.directions {
-            direction.voice_profile.engine = VoiceEngine::Openai;
-        }
-        let launch = DuplexLaunch::try_with_audio_targets(
-            snapshot,
-            DuplexAudioTargets {
-                microphone_capture: "benchmark_ru_source.monitor".to_owned(),
-                microphone_playback: MIC_OUT_SINK.to_owned(),
-                speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
-                speaker_playback: "benchmark_headphones".to_owned(),
-            },
-        )
-        .unwrap();
-        let microphone = launch.microphone.as_ref().unwrap();
-        let speaker = launch.speaker.as_ref().unwrap();
-
-        assert_eq!(microphone.runtime.provider_id, ProviderId::Openai);
-        assert_eq!(speaker.runtime.provider_id, ProviderId::Openai);
-        assert_eq!(
-            DirectionSession::new(microphone.runtime)
-                .provider_contract()
-                .provider_id,
-            translator_ipc::provider::ProviderId::Openai
-        );
-    }
-
-    #[test]
-    fn openai_provider_launch_requires_audio_egress_visibility() {
-        let mut snapshot = ready_snapshot();
-        snapshot.provider_id = ProviderId::Openai;
         snapshot.audio_leaves_machine = false;
-        for direction in &mut snapshot.directions {
-            direction.voice_profile.engine = VoiceEngine::Openai;
-        }
 
         assert!(
             DuplexLaunch::try_with_audio_targets(
@@ -2114,293 +1355,73 @@ mod tests {
     }
 
     #[test]
-    fn audio_frame_is_observed_only_after_a_successful_playback_write() {
-        let observer = RecordingObserver::default();
-        let utterance_id = uuid::Uuid::new_v4();
-        let metadata = QueuedPlaybackMetadata {
-            utterance_id,
-            sequence: 7,
-            provider_monotonic_ns: 80_000_000,
-            enqueued_monotonic_ns: 100_000_000,
+    fn disabled_direction_and_all_disabled_launch_behave_correctly() {
+        let mut snapshot = ready_snapshot();
+        snapshot.directions[1].enabled = false;
+        let targets = DuplexAudioTargets {
+            microphone_capture: "benchmark_ru_source.monitor".to_owned(),
+            microphone_playback: MIC_OUT_SINK.to_owned(),
+            speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
+            speaker_playback: "benchmark_headphones".to_owned(),
         };
 
-        let failed = observe_playback_write(
-            Err::<(), _>("write failed"),
-            AudioDirection::Speaker,
-            metadata,
-            140_000_000,
-            &observer,
-        );
-        assert_eq!(failed, Err("write failed"));
-        assert!(observer.events.lock().unwrap().is_empty());
+        let single =
+            DuplexLaunch::try_with_audio_targets(snapshot.clone(), targets.clone()).unwrap();
+        assert!(single.microphone.is_some());
+        assert!(single.speaker.is_none());
 
-        observe_playback_write(
-            Ok::<(), &str>(()),
-            AudioDirection::Speaker,
-            metadata,
-            145_000_000,
-            &observer,
-        )
-        .unwrap();
-        assert_eq!(
-            observer.events.lock().unwrap().as_slice(),
-            &[DuplexRuntimeEvent::AudioFrame {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-                sequence: 7,
-                provider_monotonic_ns: 80_000_000,
-                observed_monotonic_ns: 145_000_000,
-                queue_lag_ms: 45,
-            }]
-        );
+        snapshot.directions[0].enabled = false;
+        let bypass = DuplexLaunch::try_with_audio_targets(snapshot, targets).unwrap();
+        assert!(bypass.bypass_only());
     }
 
     #[test]
-    fn playback_deadline_accumulates_buffered_frames_and_resets_after_idle() {
-        assert_eq!(extend_playback_deadline(0, 100_000_000, 20), 120_000_000);
-        assert_eq!(
-            extend_playback_deadline(120_000_000, 105_000_000, 20),
-            140_000_000
-        );
-        assert_eq!(
-            extend_playback_deadline(140_000_000, 200_000_000, 20),
-            220_000_000
-        );
-    }
+    fn playback_queue_eviction_keeps_metadata_aligned() {
+        let format = StreamPcmFormat::provider_output_default();
+        let mut queue = BoundedPcmQueue::with_capacity_ms(40);
+        let mut metadata = VecDeque::new();
+        let uid = uuid::Uuid::new_v4();
 
-    #[test]
-    fn policy_reopen_waits_only_for_an_active_peer() {
-        let barrier = GenerationPolicyBarrier::default();
-        let mode_changed = Ok(DirectionExit::ModeChanged);
-        barrier.set_active(AudioDirection::Speaker, true);
-
-        assert!(should_wait_for_policy_peer(
-            &mode_changed,
-            AudioDirection::Speaker,
-            &barrier,
-        ));
-        barrier.set_active(AudioDirection::Speaker, false);
-        assert!(!should_wait_for_policy_peer(
-            &mode_changed,
-            AudioDirection::Speaker,
-            &barrier,
-        ));
-        assert!(!should_wait_for_policy_peer(
-            &Err(DuplexRuntimeError::StartFailed),
-            AudioDirection::Speaker,
-            &barrier,
-        ));
-    }
-
-    #[test]
-    fn latency_policy_modes_propagate_to_the_next_provider_open() {
-        let store = RuntimeStore::default();
-        let observer = RuntimeLatencyObserver::new(store);
-        let mut launch = DuplexLaunch::try_with_audio_targets(
-            ready_snapshot(),
-            DuplexAudioTargets {
-                microphone_capture: "benchmark_ru_source.monitor".to_owned(),
-                microphone_playback: MIC_OUT_SINK.to_owned(),
-                speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
-                speaker_playback: "benchmark_headphones".to_owned(),
-            },
-        )
-        .unwrap();
-
-        for index in 0..3 {
-            let capture_ns = 1_000_000_000 + index * 10_000_000_000;
-            let utterance_id =
-                observe_latency_breach(&observer, AudioDirection::Microphone, capture_ns);
-            observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-            });
-        }
-        assert_eq!(
-            observer.requested_mode(AudioDirection::Microphone),
-            Some(TranslationMode::Balanced)
-        );
-        assert!(refresh_launch_modes(&mut launch, &observer));
-        let microphone = launch.microphone.as_ref().unwrap();
-        assert_eq!(microphone.runtime.mode, TranslationMode::Balanced);
-        assert_eq!(
-            DirectionSession::new(microphone.runtime)
-                .provider_contract()
-                .mode,
-            translator_ipc::provider::TranslationMode::Balanced
-        );
-
-        for index in 3..6 {
-            let capture_ns = 1_000_000_000 + index * 10_000_000_000;
-            let utterance_id =
-                observe_latency_breach(&observer, AudioDirection::Microphone, capture_ns);
-            observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-            });
-        }
-        assert_eq!(
-            observer.requested_mode(AudioDirection::Microphone),
-            Some(TranslationMode::StreamingFirst)
-        );
-        assert!(refresh_launch_modes(&mut launch, &observer));
-        let next_session = DirectionSession::new(launch.microphone.as_ref().unwrap().runtime);
-        assert_eq!(
-            next_session.provider_contract().mode,
-            translator_ipc::provider::TranslationMode::StreamingFirst
-        );
-    }
-
-    #[test]
-    fn expired_first_audio_contributes_a_latency_breach_at_terminal() {
-        let store = RuntimeStore::default();
-        let observer = RuntimeLatencyObserver::new(store);
-
-        for index in 0..3 {
-            let utterance_id = uuid::Uuid::new_v4();
-            let capture_ns = 1_000_000_000 + index * 10_000_000_000;
-            observer.observe(DuplexRuntimeEvent::SpeechStarted {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-                capture_monotonic_ns: capture_ns,
-            });
-            observer.observe(DuplexRuntimeEvent::FirstAudioExpired {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-                observed_monotonic_ns: capture_ns + 3_020_000_000,
-            });
-            observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-            });
-        }
-
-        assert_eq!(
-            observer.requested_mode(AudioDirection::Speaker),
-            Some(TranslationMode::Balanced)
-        );
-    }
-
-    #[test]
-    fn requested_mode_is_applied_only_at_an_utterance_terminal_boundary() {
-        let store = RuntimeStore::default();
-        let observer = RuntimeLatencyObserver::new(store.clone());
-        let utterance_id = uuid::Uuid::new_v4();
-        store.set_latency_policy(crate::LatencyPolicyPatch {
-            direction_id: AudioDirection::Microphone,
-            current_mode: TranslationMode::Balanced,
-        });
-
-        assert_eq!(
-            mode_change_after_event(
-                &observer,
-                TranslationMode::QualityFirst,
-                DuplexRuntimeEvent::TranslationFinal {
-                    direction: AudioDirection::Microphone,
-                    utterance_id,
-                },
-            ),
-            None
-        );
-        assert_eq!(
-            mode_change_after_event(
-                &observer,
-                TranslationMode::QualityFirst,
-                DuplexRuntimeEvent::UtteranceTerminal {
-                    direction: AudioDirection::Microphone,
-                    utterance_id,
-                },
-            ),
-            Some(TranslationMode::Balanced)
-        );
-    }
-
-    #[test]
-    fn generation_refreshes_both_modes_and_policy_reopen_preserves_fault_budget() {
-        let store = RuntimeStore::default();
-        store.set_latency_policy(crate::LatencyPolicyPatch {
-            direction_id: AudioDirection::Microphone,
-            current_mode: TranslationMode::Balanced,
-        });
-        store.set_latency_policy(crate::LatencyPolicyPatch {
-            direction_id: AudioDirection::Speaker,
-            current_mode: TranslationMode::StreamingFirst,
-        });
-        let observer = RuntimeLatencyObserver::new(store);
-        let mut launch = DuplexLaunch::try_with_audio_targets(
-            ready_snapshot(),
-            DuplexAudioTargets {
-                microphone_capture: "benchmark_ru_source.monitor".to_owned(),
-                microphone_playback: MIC_OUT_SINK.to_owned(),
-                speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
-                speaker_playback: "benchmark_headphones".to_owned(),
-            },
-        )
-        .unwrap();
-        let mut fault_restarts = 0;
-        let restart_observer = RecordingObserver::default();
-
-        assert_eq!(
-            classify_generation_restart(
-                &Ok(DirectionExit::ModeChanged),
-                &Ok(DirectionExit::RestartRequired),
-            ),
-            GenerationRestart::Policy
-        );
-        assert_eq!(
-            classify_generation_restart(
-                &Ok(DirectionExit::ModeChanged),
-                &Err(DuplexRuntimeError::StartFailed),
-            ),
-            GenerationRestart::Fault
-        );
-        register_generation_restart(
-            &mut fault_restarts,
-            GenerationRestart::Policy,
-            &restart_observer,
-        )
-        .unwrap();
-        assert_eq!(fault_restarts, 0);
-        assert!(restart_observer.events.lock().unwrap().is_empty());
-        assert!(refresh_launch_modes(&mut launch, &observer));
-        assert_eq!(
-            launch.microphone.as_ref().unwrap().runtime.mode,
-            TranslationMode::Balanced
-        );
-        assert_eq!(
-            launch.speaker.as_ref().unwrap().runtime.mode,
-            TranslationMode::StreamingFirst
-        );
-
-        for expected in 1..=MAX_RUNTIME_RESTARTS {
-            register_generation_restart(
-                &mut fault_restarts,
-                GenerationRestart::Fault,
-                &restart_observer,
+        for seq in 0..3_u64 {
+            let frame = translator_audio::PcmFrame::try_new(
+                seq,
+                seq * 20_000_000,
+                format,
+                vec![seq as u8; format.frame_bytes()],
             )
             .unwrap();
+            push_playback_frame(
+                &mut queue,
+                &mut metadata,
+                frame,
+                QueuedPlaybackMetadata {
+                    utterance_id: uid,
+                    sequence: seq,
+                    provider_monotonic_ns: seq * 20_000_000,
+                    enqueued_monotonic_ns: seq * 20_000_000,
+                },
+            );
+        }
+
+        assert_eq!(queue.buffered_ms(), 40);
+        assert_eq!(queue.pop().unwrap().sequence(), 1);
+        assert_eq!(metadata.pop_front().unwrap().sequence, 1);
+        assert_eq!(queue.pop().unwrap().sequence(), 2);
+        assert_eq!(metadata.pop_front().unwrap().sequence, 2);
+        assert!(queue.is_empty());
+        assert!(metadata.is_empty());
+    }
+
+    #[test]
+    fn fault_restart_budget_is_bounded_by_max_runtime_restarts() {
+        let mut fault_restarts = 0;
+        let observer = RecordingObserver::default();
+        for expected in 1..=MAX_RUNTIME_RESTARTS {
+            register_fault_restart(&mut fault_restarts, &observer).unwrap();
             assert_eq!(fault_restarts, expected);
         }
         assert_eq!(
-            restart_observer.events.lock().unwrap().as_slice(),
-            &[
-                DuplexRuntimeEvent::GenerationRestart {
-                    attempt: std::num::NonZeroU32::new(1).unwrap(),
-                },
-                DuplexRuntimeEvent::GenerationRestart {
-                    attempt: std::num::NonZeroU32::new(2).unwrap(),
-                },
-                DuplexRuntimeEvent::GenerationRestart {
-                    attempt: std::num::NonZeroU32::new(3).unwrap(),
-                },
-            ]
-        );
-        assert_eq!(
-            register_generation_restart(
-                &mut fault_restarts,
-                GenerationRestart::Fault,
-                &restart_observer,
-            ),
+            register_fault_restart(&mut fault_restarts, &observer),
             Err(DuplexRuntimeError::StartFailed)
         );
     }

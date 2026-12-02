@@ -363,3 +363,29 @@ fn pcm_frame_rejects_wrong_byte_length() {
         "PCM frame byte length does not match its format"
     );
 }
+
+#[test]
+fn provider_output_format_and_ten_second_queue_support_24khz_bursts() {
+    let output_format = StreamPcmFormat::provider_output_default();
+    assert_eq!(output_format.sample_rate_hz(), 24_000);
+    assert_eq!(output_format.frame_bytes(), 960);
+
+    let playback =
+        PulsePcmCommand::playback_provider_output("translator_mic_out", "gemini-playback");
+    assert!(playback.arguments().contains(&"--rate=24000".to_owned()));
+
+    let mut queue = BoundedPcmQueue::with_capacity_ms(10_000);
+    for seq in 0..500 {
+        queue
+            .push(PcmFrame::try_new(seq, seq * 20_000_000, output_format, vec![0; 960]).unwrap())
+            .unwrap();
+    }
+    assert_eq!(queue.buffered_ms(), 10_000);
+    let evicted = queue.push_dropping_oldest(
+        PcmFrame::try_new(500, 500 * 20_000_000, output_format, vec![1; 960]).unwrap(),
+    );
+    assert_eq!(evicted, 1);
+    assert_eq!(queue.dropped_frames(), 1);
+    assert_eq!(queue.buffered_ms(), 10_000);
+    assert_eq!(queue.pop().unwrap().sequence(), 1);
+}

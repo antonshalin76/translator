@@ -127,7 +127,6 @@ impl Shared {
             return;
         }
         if self.scenario == Scenario::AudioWithoutOutcome {
-            observer.observe(audio_frame(AudioDirection::Microphone, utterance_id, 0));
             return;
         }
         if self.scenario == Scenario::Recursion {
@@ -138,16 +137,6 @@ impl Shared {
                     capture_monotonic_ns: monotonic_ns(),
                 });
             }
-        }
-        if self.scenario != Scenario::NoDebugTextStageEvents {
-            observer.observe(DuplexRuntimeEvent::TranscriptFinal {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-            });
-            observer.observe(DuplexRuntimeEvent::TranslationFinal {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-            });
         }
         observer.observe(audio_frame(AudioDirection::Microphone, utterance_id, 0));
         observer.observe(DuplexRuntimeEvent::UtteranceTerminalOutcome {
@@ -187,16 +176,6 @@ impl Shared {
                 direction: AudioDirection::Speaker,
                 utterance_id: Uuid::new_v4(),
                 capture_monotonic_ns: monotonic_ns(),
-            });
-        }
-        if self.scenario != Scenario::NoDebugTextStageEvents {
-            observer.observe(DuplexRuntimeEvent::TranscriptFinal {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-            });
-            observer.observe(DuplexRuntimeEvent::TranslationFinal {
-                direction: AudioDirection::Speaker,
-                utterance_id,
             });
         }
         let frame = if self.scenario == Scenario::IncomingDrainWait {
@@ -520,16 +499,16 @@ fn audio_frames_advance_privacy_mode_without_text_delta_events() {
 }
 
 #[test]
-fn audio_without_a_completed_outcome_does_not_invent_final_text_stages() {
+fn waiting_for_speech_stays_idle_until_first_outgoing_audio_frame() {
     let shared = Shared::new(Scenario::AudioWithoutOutcome);
     let (store, _gate, controller) = controller(Arc::clone(&shared), Duration::from_secs(2));
 
     RoundTripController::start(&controller).unwrap();
-    wait_for_checkpoint(&store, RoundTripCheckpoint::OutgoingVad);
+    wait_for_checkpoint(&store, RoundTripCheckpoint::WaitingForSpeech);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
         store.snapshot().self_test.status.checkpoint,
-        Some(RoundTripCheckpoint::OutgoingVad)
+        Some(RoundTripCheckpoint::WaitingForSpeech)
     );
     RoundTripController::stop(&controller).unwrap();
 }

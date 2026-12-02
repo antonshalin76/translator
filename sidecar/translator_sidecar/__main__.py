@@ -1,4 +1,4 @@
-"""Executable entrypoint for the supervised provider sidecar."""
+"""Executable entrypoint for the supervised Gemini Live Translate sidecar."""
 
 from __future__ import annotations
 
@@ -9,13 +9,12 @@ import time
 from pathlib import Path
 from uuid import UUID
 
+from .gemini_provider import GeminiLiveConfig
+from .gemini_runtime import GeminiLiveProvider
 from .grpc_server import ProviderGrpcServer, SidecarServerConfig
-from .local.runtime import (
-    build_local_provider,
-    build_unavailable_local_provider,
-)
-from .openai_provider import OpenAIRealtimeConfig
-from .openai_runtime import OpenAIRealtimeProvider
+from .provider_engine import ProviderEngine
+
+_TEST_BACKEND_ENV = "TRANSLATOR_SIDECAR_TEST_BACKEND"
 
 
 def _required_environment(name: str) -> str:
@@ -26,14 +25,19 @@ def _required_environment(name: str) -> str:
 
 
 def _build_server(config: SidecarServerConfig) -> ProviderGrpcServer:
+    if os.environ.get(_TEST_BACKEND_ENV) == "mock":
+        return ProviderGrpcServer(
+            config,
+            engine=ProviderEngine(),
+            provider_ready=True,
+        )
     return ProviderGrpcServer(
         config,
-        local_provider=build_unavailable_local_provider(now_ns=config.now_ns),
-        openai_provider=OpenAIRealtimeProvider(
-            OpenAIRealtimeConfig(cloud_opt_in=True),
+        gemini_provider=GeminiLiveProvider(
+            GeminiLiveConfig(),
             now_ns=config.now_ns,
         ),
-        provider_ready=False,
+        provider_ready=True,
     )
 
 
@@ -52,18 +56,6 @@ async def _serve() -> None:
     server = _build_server(config)
     await server.start()
     try:
-        loaded_provider = await asyncio.to_thread(
-            build_local_provider,
-            now_ns=config.now_ns,
-        )
-        try:
-            await server.replace_local_provider(loaded_provider)
-        except BaseException:
-            try:
-                await loaded_provider.shutdown()
-            except Exception:
-                pass
-            raise
         await stopped.wait()
     finally:
         await server.stop()

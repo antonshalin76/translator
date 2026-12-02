@@ -1,4 +1,4 @@
-"""Deterministic provider lifecycle core used by the sidecar transport."""
+"""Deterministic provider lifecycle core used by IPC mock tests."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 from .provider_contract import (
+    DEFAULT_GEMINI_MODEL_ID,
     CancelUtterance,
     CloseProviderSession,
     ComputeDevice,
@@ -30,7 +31,6 @@ from .provider_contract import (
     ProviderUtteranceFinal,
     SafeErrorCode,
     SessionCloseReason,
-    TranslationMode,
     UpdateDebugText,
     UtteranceOutcome,
     make_provider_error,
@@ -41,11 +41,7 @@ OUTPUT_LIMIT_MS = 1200
 MAX_TERMINAL_UTTERANCES = 4096
 MAX_ACTIVE_UTTERANCES = 64
 _NANOSECONDS_PER_MILLISECOND = 1_000_000
-_MAX_AGE_MS = {
-    TranslationMode.QUALITY_FIRST: 3000,
-    TranslationMode.BALANCED: 2000,
-    TranslationMode.STREAMING_FIRST: 1000,
-}
+_MAX_AGE_MS = 3000
 
 
 class ProviderProtocolError(RuntimeError):
@@ -122,11 +118,23 @@ def _engine_events(
     return events
 
 
-def mock_transform_pcm(pcm: bytes) -> bytes:
-    """Reverse complete s16le samples while preserving the byte format."""
+def mock_synthesize_output_pcm(
+    pcm: bytes, *, input_rate_hz: int, output_rate_hz: int, duration_ms: int
+) -> bytes:
+    """Deterministic s16le transform matching requested output rate byte length."""
     if len(pcm) % 2:
         raise ValueError("s16le PCM must contain complete samples")
-    return b"".join(pcm[offset : offset + 2] for offset in range(len(pcm) - 2, -1, -2))
+    expected_out_bytes = output_rate_hz * 2 * duration_ms // 1000
+    if input_rate_hz == output_rate_hz and len(pcm) == expected_out_bytes:
+        return b"".join(pcm[offset : offset + 2] for offset in range(len(pcm) - 2, -1, -2))
+    out_samples = expected_out_bytes // 2
+    reversed_samples = [
+        pcm[offset : offset + 2] for offset in range(len(pcm) - 2, -1, -2)
+    ] or [b"\x00\x00"]
+    return b"".join(
+        reversed_samples[(idx * len(reversed_samples)) // out_samples]
+        for idx in range(out_samples)
+    )
 
 
 class ProviderEngine:
@@ -137,10 +145,8 @@ class ProviderEngine:
     def open_session(self, request: OpenProviderSession) -> ProviderSessionOpened:
         if request.session_id in self._sessions:
             raise ProviderProtocolError("duplicate_session")
-        if request.provider_id is not ProviderId.LOCAL:
+        if request.provider_id is not ProviderId.GEMINI:
             raise ProviderProtocolError("unsupported_provider")
-        if request.requested_input_format != request.requested_output_format:
-            raise ProviderProtocolError("negotiated_format_mismatch")
         session = _Session(
             request=request,
             debug_text_enabled=request.debug_text_enabled,
@@ -156,7 +162,7 @@ class ProviderEngine:
                 transcript_delta=True,
                 translation_delta=True,
                 cancellation=True,
-                cloud_egress=False,
+                cloud_egress=True,
             ),
         )
 
@@ -178,7 +184,7 @@ class ProviderEngine:
         session.stream_id = frame.stream_id
         session.utterance_streams[frame.utterance_id] = frame.stream_id
 
-        if self._expired(session, frame.capture_monotonic_ns, now_ns):
+        if self._expired(frame.capture_monotonic_ns, now_ns):
             return self._terminal(session, frame, UtteranceOutcome.DROPPED)
         if session.input_buffered_ms + frame.frame_duration_ms > INPUT_LIMIT_MS:
             return (
@@ -207,7 +213,7 @@ class ProviderEngine:
 
         queued = session.input_queue[0]
         frame = queued.frame
-        if self._expired(session, frame.capture_monotonic_ns, now_ns):
+        if self._expired(frame.capture_monotonic_ns, now_ns):
             self._pop_input(session)
             return _engine_events(
                 self._terminal(session, frame, UtteranceOutcome.DROPPED)
@@ -249,8 +255,17 @@ class ProviderEngine:
                 self._terminal(session, frame, UtteranceOutcome.DROPPED),
             )
 
+        out_fmt = session.request.requested_output_format
         session.output_queue.append(
-            _QueuedOutput(frame=frame, pcm=mock_transform_pcm(frame.pcm))
+            _QueuedOutput(
+                frame=frame,
+                pcm=mock_synthesize_output_pcm(
+                    frame.pcm,
+                    input_rate_hz=frame.sample_rate_hz,
+                    output_rate_hz=out_fmt.sample_rate_hz,
+                    duration_ms=out_fmt.frame_duration_ms,
+                ),
+            )
         )
         session.output_buffered_ms += frame.frame_duration_ms
         if not session.debug_text_enabled:
@@ -282,11 +297,12 @@ class ProviderEngine:
     ) -> tuple[ProviderEngineEvent, ...]:
         session = self._active_session(session_id)
         events: list[ProviderEngineEvent] = []
+        out_fmt = session.request.requested_output_format
         while session.output_queue:
             queued = session.output_queue.popleft()
             frame = queued.frame
             session.output_buffered_ms -= frame.frame_duration_ms
-            if self._expired(session, frame.capture_monotonic_ns, now_ns):
+            if self._expired(frame.capture_monotonic_ns, now_ns):
                 events.append(self._terminal(session, frame, UtteranceOutcome.DROPPED))
                 continue
             audio_sequence = session.next_audio_sequence.get(frame.utterance_id, 0)
@@ -299,10 +315,10 @@ class ProviderEngine:
                     sequence=audio_sequence,
                     event_sequence=session.next_event_sequence(),
                     provider_monotonic_ns=now_ns,
-                    sample_rate_hz=frame.sample_rate_hz,
-                    channels=frame.channels,
-                    sample_format=frame.sample_format,
-                    frame_duration_ms=frame.frame_duration_ms,
+                    sample_rate_hz=out_fmt.sample_rate_hz,
+                    channels=out_fmt.channels,
+                    sample_format=out_fmt.sample_format,
+                    frame_duration_ms=out_fmt.frame_duration_ms,
                     pcm=queued.pcm,
                 )
             )
@@ -393,7 +409,7 @@ class ProviderEngine:
         )
         expiry_ns = (
             queued.frame.capture_monotonic_ns
-            + _MAX_AGE_MS[session.request.mode] * _NANOSECONDS_PER_MILLISECOND
+            + _MAX_AGE_MS * _NANOSECONDS_PER_MILLISECOND
             + 1
         )
         wakeup_ns = min(ready_ns, expiry_ns)
@@ -417,15 +433,15 @@ class ProviderEngine:
             session_id=session_id,
             direction_id=session.request.direction_id,
             event_sequence=session.next_event_sequence(),
-            provider_id=ProviderId.LOCAL,
+            provider_id=ProviderId.GEMINI,
             provider_name="deterministic-mock",
             state=state,
             models=(
                 ModelHealth(
                     kind=ModelKind.SPEECH_TO_SPEECH,
-                    id="deterministic-mock",
+                    id=DEFAULT_GEMINI_MODEL_ID,
                     state=ModelState.READY,
-                    device=ComputeDevice.CPU,
+                    device=ComputeDevice.CLOUD,
                 ),
             ),
             queues=queues,
@@ -462,11 +478,7 @@ class ProviderEngine:
             or frame.frame_duration_ms != pcm_format.frame_duration_ms
         ):
             raise ProviderProtocolError("negotiated_format_mismatch")
-        if (
-            frame.source_language is not request.source_language
-            or frame.target_language is not request.target_language
-            or frame.mode is not request.mode
-        ):
+        if frame.target_language_code != request.target_language_code:
             raise ProviderProtocolError("session_contract_mismatch")
         expected_pcm_bytes = (
             frame.sample_rate_hz * frame.channels * 2 * frame.frame_duration_ms // 1000
@@ -474,11 +486,9 @@ class ProviderEngine:
         if len(frame.pcm) != expected_pcm_bytes:
             raise ProviderProtocolError("pcm_length_mismatch")
 
-    def _expired(
-        self, session: _Session, capture_monotonic_ns: int, now_ns: int
-    ) -> bool:
+    def _expired(self, capture_monotonic_ns: int, now_ns: int) -> bool:
         age_ns = max(0, now_ns - capture_monotonic_ns)
-        return age_ns > _MAX_AGE_MS[session.request.mode] * _NANOSECONDS_PER_MILLISECOND
+        return age_ns > _MAX_AGE_MS * _NANOSECONDS_PER_MILLISECOND
 
     def _pop_input(self, session: _Session) -> _QueuedInput:
         queued = session.input_queue.popleft()

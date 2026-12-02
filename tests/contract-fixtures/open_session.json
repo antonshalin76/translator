@@ -1,28 +1,22 @@
 {
   "schema_version": "translator.provider.open_session.v1",
   "session_id": "8ec8cb30-6881-4896-b413-7649b58cdfb2",
-  "provider_id": "local",
+  "provider_id": "gemini",
+  "model_id": "gemini-3.5-live-translate-preview",
   "direction_id": "microphone",
-  "source_language": "ru",
-  "target_language": "en",
-  "mode": "streaming_first",
+  "target_language_code": "en",
+  "echo_target_language": false,
   "requested_input_format": {
     "sample_rate_hz": 16000,
     "channels": 1,
     "sample_format": "s16le",
-    "frame_duration_ms": 40
+    "frame_duration_ms": 20
   },
   "requested_output_format": {
-    "sample_rate_hz": 16000,
+    "sample_rate_hz": 24000,
     "channels": 1,
     "sample_format": "s16le",
-    "frame_duration_ms": 40
-  },
-  "voice_profile": {
-    "language": "en",
-    "gender": "male",
-    "engine": "piper",
-    "model_path": "models/en_US-lessac-medium.onnx"
+    "frame_duration_ms": 20
   },
   "debug_text_enabled": false
 }

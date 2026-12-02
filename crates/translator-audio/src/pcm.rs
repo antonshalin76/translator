@@ -30,8 +30,20 @@ pub struct StreamPcmFormat {
 
 impl StreamPcmFormat {
     pub const fn provider_default() -> Self {
+        Self::provider_input_default()
+    }
+
+    pub const fn provider_input_default() -> Self {
         Self {
             sample_rate_hz: 16_000,
+            channels: 1,
+            frame_duration_ms: 20,
+        }
+    }
+
+    pub const fn provider_output_default() -> Self {
+        Self {
+            sample_rate_hz: 24_000,
             channels: 1,
             frame_duration_ms: 20,
         }
@@ -109,27 +121,63 @@ impl PcmFrame {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BoundedPcmQueue {
     frames: VecDeque<PcmFrame>,
+    max_buffered_ms: u32,
     buffered_ms: u32,
     dropped_frames: u64,
 }
 
+impl Default for BoundedPcmQueue {
+    fn default() -> Self {
+        Self::with_capacity_ms(MAX_BUFFERED_MS)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("PCM queue exceeds 400 ms")]
+#[error("PCM queue exceeds maximum capacity")]
 pub struct PcmQueueOverflow(pub PcmFrame);
 
 impl BoundedPcmQueue {
+    pub const fn with_capacity_ms(max_buffered_ms: u32) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            max_buffered_ms,
+            buffered_ms: 0,
+            dropped_frames: 0,
+        }
+    }
+
     pub fn push(&mut self, frame: PcmFrame) -> Result<(), PcmQueueOverflow> {
         let duration_ms = u32::from(frame.format.frame_duration_ms);
-        if self.buffered_ms.saturating_add(duration_ms) > MAX_BUFFERED_MS {
+        if self.buffered_ms.saturating_add(duration_ms) > self.max_buffered_ms {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
             return Err(PcmQueueOverflow(frame));
         }
         self.buffered_ms += duration_ms;
         self.frames.push_back(frame);
         Ok(())
+    }
+
+    pub fn push_dropping_oldest(&mut self, frame: PcmFrame) -> u64 {
+        let duration_ms = u32::from(frame.format.frame_duration_ms);
+        if duration_ms > self.max_buffered_ms {
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+            return 1;
+        }
+        let mut evicted = 0_u64;
+        while self.buffered_ms.saturating_add(duration_ms) > self.max_buffered_ms {
+            let Some(dropped) = self.pop() else {
+                break;
+            };
+            let _ = dropped;
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+            evicted = evicted.saturating_add(1);
+        }
+        self.buffered_ms += duration_ms;
+        self.frames.push_back(frame);
+        evicted
     }
 
     pub fn pop(&mut self) -> Option<PcmFrame> {
@@ -537,11 +585,39 @@ pub struct PulsePcmCommand {
 
 impl PulsePcmCommand {
     pub fn capture(device: &str, stream_name: &str) -> Self {
-        Self::new(PulsePcmOperation::Capture, "parec", device, stream_name)
+        Self::new(
+            PulsePcmOperation::Capture,
+            "parec",
+            device,
+            stream_name,
+            StreamPcmFormat::provider_input_default().sample_rate_hz(),
+        )
     }
 
     pub fn playback(device: &str, stream_name: &str) -> Self {
-        Self::new(PulsePcmOperation::Playback, "pacat", device, stream_name)
+        Self::playback_with_rate(
+            device,
+            stream_name,
+            StreamPcmFormat::provider_input_default().sample_rate_hz(),
+        )
+    }
+
+    pub fn playback_provider_output(device: &str, stream_name: &str) -> Self {
+        Self::playback_with_rate(
+            device,
+            stream_name,
+            StreamPcmFormat::provider_output_default().sample_rate_hz(),
+        )
+    }
+
+    pub fn playback_with_rate(device: &str, stream_name: &str, sample_rate_hz: u32) -> Self {
+        Self::new(
+            PulsePcmOperation::Playback,
+            "pacat",
+            device,
+            stream_name,
+            sample_rate_hz,
+        )
     }
 
     pub fn virtual_peer_playback(device: &str, session_id: Uuid) -> Self {
@@ -550,6 +626,7 @@ impl PulsePcmCommand {
             "pacat",
             device,
             "translator-virtual-peer",
+            StreamPcmFormat::provider_input_default().sample_rate_hz(),
         );
         command
             .arguments
@@ -571,6 +648,7 @@ impl PulsePcmCommand {
         program: &'static str,
         device: &str,
         stream_name: &str,
+        sample_rate_hz: u32,
     ) -> Self {
         let mode = match operation {
             PulsePcmOperation::Capture => "--record",
@@ -584,7 +662,7 @@ impl PulsePcmCommand {
                 format!("--device={device}"),
                 "--raw".to_owned(),
                 "--format=s16le".to_owned(),
-                "--rate=16000".to_owned(),
+                format!("--rate={sample_rate_hz}"),
                 "--channels=1".to_owned(),
                 "--channel-map=mono".to_owned(),
                 "--latency-msec=20".to_owned(),

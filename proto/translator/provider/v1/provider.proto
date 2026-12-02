@@ -13,32 +13,6 @@ enum AudioDirection {
   AUDIO_DIRECTION_SPEAKER = 2;
 }
 
-enum TranslationMode {
-  TRANSLATION_MODE_UNSPECIFIED = 0;
-  TRANSLATION_MODE_QUALITY_FIRST = 1;
-  TRANSLATION_MODE_BALANCED = 2;
-  TRANSLATION_MODE_STREAMING_FIRST = 3;
-}
-
-enum Language {
-  LANGUAGE_UNSPECIFIED = 0;
-  LANGUAGE_RU = 1;
-  LANGUAGE_EN = 2;
-}
-
-enum VoiceGender {
-  VOICE_GENDER_UNSPECIFIED = 0;
-  VOICE_GENDER_MALE = 1;
-  VOICE_GENDER_FEMALE = 2;
-}
-
-enum VoiceEngine {
-  VOICE_ENGINE_UNSPECIFIED = 0;
-  VOICE_ENGINE_PIPER = 1;
-  VOICE_ENGINE_SILERO = 2;
-  VOICE_ENGINE_OPENAI = 3;
-}
-
 enum SampleFormat {
   SAMPLE_FORMAT_UNSPECIFIED = 0;
   SAMPLE_FORMAT_S16LE = 1;
@@ -81,8 +55,7 @@ enum UtteranceOutcome {
 
 enum ProviderId {
   PROVIDER_ID_UNSPECIFIED = 0;
-  PROVIDER_ID_LOCAL = 1;
-  PROVIDER_ID_OPENAI = 2;
+  PROVIDER_ID_GEMINI = 1;
 }
 
 enum ProviderState {
@@ -98,10 +71,7 @@ enum ProviderState {
 
 enum ModelKind {
   MODEL_KIND_UNSPECIFIED = 0;
-  MODEL_KIND_ASR = 1;
-  MODEL_KIND_MT = 2;
-  MODEL_KIND_TTS = 3;
-  MODEL_KIND_SPEECH_TO_SPEECH = 4;
+  MODEL_KIND_SPEECH_TO_SPEECH = 1;
 }
 
 enum ModelState {
@@ -114,21 +84,17 @@ enum ModelState {
 
 enum ComputeDevice {
   COMPUTE_DEVICE_UNSPECIFIED = 0;
-  COMPUTE_DEVICE_CUDA = 1;
-  COMPUTE_DEVICE_CPU = 2;
-  COMPUTE_DEVICE_CLOUD = 3;
+  COMPUTE_DEVICE_CLOUD = 1;
 }
 
 enum SafeErrorCode {
   SAFE_ERROR_CODE_UNSPECIFIED = 0;
   SAFE_ERROR_CODE_PROVIDER_UNAVAILABLE = 1;
-  SAFE_ERROR_CODE_MODEL_NOT_LOADED = 2;
-  SAFE_ERROR_CODE_UNSUPPORTED_LANGUAGE_PAIR = 3;
-  SAFE_ERROR_CODE_QUEUE_OVERFLOW = 4;
-  SAFE_ERROR_CODE_CANCELLED = 5;
-  SAFE_ERROR_CODE_CLOUD_NOT_ENABLED = 6;
-  SAFE_ERROR_CODE_PROVIDER_AUTH_FAILED = 7;
-  SAFE_ERROR_CODE_NO_SPEECH = 8;
+  SAFE_ERROR_CODE_UNSUPPORTED_LANGUAGE = 2;
+  SAFE_ERROR_CODE_QUEUE_OVERFLOW = 3;
+  SAFE_ERROR_CODE_CANCELLED = 4;
+  SAFE_ERROR_CODE_PROVIDER_AUTH_FAILED = 5;
+  SAFE_ERROR_CODE_RATE_LIMITED = 6;
 }
 
 message PcmFormat {
@@ -138,26 +104,17 @@ message PcmFormat {
   uint32 frame_duration_ms = 4;
 }
 
-message VoiceProfile {
-  Language language = 1;
-  VoiceGender gender = 2;
-  VoiceEngine engine = 3;
-  optional string model_path = 4;
-  optional string provider_voice_id = 5;
-}
-
 message OpenProviderSession {
   string schema_version = 1;
   string session_id = 2;
   AudioDirection direction_id = 3;
-  Language source_language = 4;
-  Language target_language = 5;
-  TranslationMode mode = 6;
-  PcmFormat requested_input_format = 7;
-  PcmFormat requested_output_format = 8;
-  VoiceProfile voice_profile = 9;
-  bool debug_text_enabled = 10;
-  ProviderId provider_id = 11;
+  string target_language_code = 4;
+  bool echo_target_language = 5;
+  PcmFormat requested_input_format = 6;
+  PcmFormat requested_output_format = 7;
+  bool debug_text_enabled = 8;
+  ProviderId provider_id = 9;
+  string model_id = 10;
 }
 
 message ProviderCapabilities {
@@ -220,11 +177,9 @@ message ProviderInputFrame {
   uint32 channels = 9;
   SampleFormat sample_format = 10;
   uint32 frame_duration_ms = 11;
-  Language source_language = 12;
-  Language target_language = 13;
-  TranslationMode mode = 14;
-  bytes pcm = 15;
-  bool end_of_utterance = 16;
+  string target_language_code = 12;
+  bytes pcm = 13;
+  bool end_of_utterance = 14;
 }
 
 message ProviderAudioDelta {
@@ -349,21 +304,6 @@ message ProviderError {
   bool retryable = 7;
   string safe_message = 8;
   optional string utterance_id = 9;
-}
-
-message LatencyPolicyState {
-  AudioDirection direction_id = 1;
-  TranslationMode current_mode = 2;
-  uint32 rolling_window_seconds = 3;
-  uint32 minimum_samples = 4;
-  uint32 degrade_after_consecutive_windows = 5;
-  uint32 recover_after_consecutive_windows = 6;
-  uint32 cooldown_seconds_after_change = 7;
-  uint32 p95_first_audio_ms = 8;
-  uint32 p95_last_audio_ms = 9;
-  uint32 p95_queue_lag_ms = 10;
-  optional string last_mode_change_at = 11;
-  optional string reason = 12;
 }
 
 message ProviderRequest {

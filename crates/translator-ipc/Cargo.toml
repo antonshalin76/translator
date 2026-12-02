@@ -18,6 +18,7 @@ tokio-stream.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tower.workspace = true
+translator-core = { path = "../translator-core" }
 uuid.workspace = true
 
 [build-dependencies]

@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  DEFAULT_GEMINI_MODEL_ID,
+  DebugTextRing,
+  SUPPORTED_TARGET_LANGUAGES,
   audioMixPatchIntent,
   buildUiModel,
-  classifyTask7LatencyDebt,
-  cloudOptInChangeIntent,
   currentAudioMixPatchIntent,
-  DebugTextRing,
   debugToggleIntent,
+  directionEchoIntent,
+  directionTargetIntent,
   directionToggleIntent,
   lifecycleEventClearsDebugText,
-  providerPatchIntent,
   roundTripControlState,
   type RuntimeSnapshot,
 } from "./uiModel";
@@ -19,7 +20,14 @@ const snapshotWithRawDebugText: RuntimeSnapshot = {
   translation_running: false,
   debug_text_enabled: false,
   debug_capture_enabled: false,
-  provider_id: "local",
+  provider_id: "gemini",
+  model_id: DEFAULT_GEMINI_MODEL_ID,
+  audio_leaves_machine: true,
+  latest_debug_text: {
+    direction_id: "microphone",
+    transcript: "live raw phrase",
+    translation: "live translated phrase",
+  },
   self_test: {
     availability: "available",
     status: {
@@ -42,7 +50,7 @@ describe("UI privacy contracts", () => {
     expect(model.visibleDebugText).toEqual([]);
   });
 
-  test("debug text warning is independent from debug capture", () => {
+  test("debug text mode surfaces latest live and self-test debug text", () => {
     const model = buildUiModel({
       ...snapshotWithRawDebugText,
       debug_text_enabled: true,
@@ -51,6 +59,17 @@ describe("UI privacy contracts", () => {
 
     expect(model.debugTextWarning).toBe(true);
     expect(model.debugCaptureWarning).toBe(false);
+    expect(model.visibleDebugText).toEqual([
+      {
+        direction_id: "microphone",
+        transcript: "live raw phrase",
+        translation: "live translated phrase",
+      },
+      {
+        transcript: "raw source phrase",
+        translation: "raw translated phrase",
+      },
+    ]);
   });
 
   test("debug_text and debug_capture controls call separate Tauri commands", () => {
@@ -87,10 +106,9 @@ describe("UI privacy contracts", () => {
     expect(ring.storageMode).toBe("memory");
   });
 
-  test("debug text ring clears on every Task 8 lifecycle trigger", () => {
+  test("debug text ring clears on every lifecycle trigger", () => {
     for (const event of [
       "session_stop",
-      "provider_switch",
       "daemon_restart",
       "ui_close",
     ] as const) {
@@ -104,64 +122,20 @@ describe("UI privacy contracts", () => {
   });
 });
 
-describe("UI safety gates", () => {
-  test("cloud provider selection requires explicit opt-in", () => {
-    expect(providerPatchIntent("openai", false)).toMatchObject({
-      blocked: true,
-      code: "cloud_provider_opt_in_required",
-      cloudWarningVisible: true,
-    });
-    expect(providerPatchIntent("openai", true)).toMatchObject({
-      blocked: false,
-      command: "translator_set_provider",
-      cloudWarningVisible: true,
-    });
-    expect(providerPatchIntent("local", false)).toMatchObject({
-      blocked: false,
-      command: "translator_set_provider",
-      cloudWarningVisible: false,
-    });
-  });
+describe("Gemini Live UI contract", () => {
+  test("cloud egress status and Gemini model are always visible", () => {
+    const model = buildUiModel(snapshotWithRawDebugText);
 
-  test("cloud egress status is visible before a cloud session starts", () => {
-    const model = buildUiModel({
-      ...snapshotWithRawDebugText,
-      provider_id: "openai",
-      audio_leaves_machine: true,
-    });
-
-    expect(model.cloudWarningVisible).toBe(true);
     expect(model.audioLeavesMachine).toBe(true);
+    expect(model.modelId).toBe("gemini-3.5-live-translate-preview");
   });
 
-  test("revoking cloud opt-in switches an active cloud provider back to local", () => {
-    expect(cloudOptInChangeIntent("openai", false)).toEqual({
-      command: "translator_set_provider",
-      args: { providerId: "local", cloudOptIn: false },
-      revokesCloudProvider: true,
-    });
-    expect(cloudOptInChangeIntent("local", false)).toEqual({
-      command: null,
-      args: null,
-      revokesCloudProvider: false,
-    });
-  });
-
-  test("Task 7 accepted routing is still visible as latency debt", () => {
-    const debt = classifyTask7LatencyDebt({
-      checkpoint: "completed",
-      recursion_count: 0,
-      latency: {
-        physical_mic_onset_to_returned_ru_first_audible_ms: 5968,
-        outgoing_first_audio_ms: 1885,
-        incoming_first_audio_ms: 1418,
-      },
-    });
-
-    expect(debt).toEqual({
-      classification: "fails_usable_limit",
-      requiresProviderComparison: true,
-    });
+  test("target language catalog exposes all 20 supported BCP-47 languages", () => {
+    expect(SUPPORTED_TARGET_LANGUAGES.length).toBe(20);
+    const codes = SUPPORTED_TARGET_LANGUAGES.map(([code]) => code);
+    expect(codes).toContain("en");
+    expect(codes).toContain("ru");
+    expect(codes).toContain("ja");
   });
 
   test("round-trip diagnostics expose explicit start and stop states", () => {
@@ -267,6 +241,17 @@ describe("direction controls", () => {
     expect(directionToggleIntent("speaker", false)).toEqual({
       command: "translator_set_direction",
       args: { directionId: "speaker", enabled: false },
+    });
+  });
+
+  test("direction target and echo intents map to translator_set_direction", () => {
+    expect(directionTargetIntent("microphone", "de")).toEqual({
+      command: "translator_set_direction",
+      args: { directionId: "microphone", targetLanguage: "de" },
+    });
+    expect(directionEchoIntent("speaker", true)).toEqual({
+      command: "translator_set_direction",
+      args: { directionId: "speaker", echoTargetLanguage: true },
     });
   });
 });

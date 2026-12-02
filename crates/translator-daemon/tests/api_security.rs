@@ -323,13 +323,18 @@ async fn valid_bearer_reads_privacy_safe_status() {
     assert_eq!(body["translation_running"], false);
     assert_eq!(body["debug_text_enabled"], false);
     assert_eq!(body["debug_capture_enabled"], false);
-    assert_eq!(body["provider_id"], "local");
+    assert_eq!(body["provider_id"], "gemini");
+    assert_eq!(body["audio_leaves_machine"], true);
+    assert_eq!(body["model_id"], translator_core::DEFAULT_GEMINI_MODEL_ID);
     assert_eq!(body["directions"][0]["direction_id"], "microphone");
-    assert_eq!(body["directions"][0]["source_language"], "ru");
     assert_eq!(body["directions"][0]["target_language"], "en");
+    assert_eq!(body["directions"][0]["echo_target_language"], false);
     assert_eq!(body["directions"][0]["enabled"], true);
+    assert_eq!(body["directions"][1]["direction_id"], "speaker");
+    assert_eq!(body["directions"][1]["target_language"], "ru");
+    assert_eq!(body["directions"][1]["echo_target_language"], false);
     assert_eq!(body["directions"][1]["enabled"], true);
-    assert_eq!(body["latency_policy"][0]["current_mode"], "quality_first");
+    assert!(body.get("latency_policy").is_none());
     assert_eq!(body["audio_mix"]["microphone_original_percent"], 0);
     assert_eq!(body["audio_mix"]["microphone_translation_percent"], 100);
     assert_eq!(body["audio_mix"]["speaker_original_percent"], 0);
@@ -491,53 +496,6 @@ async fn self_test_controller_text_obeys_global_debug_text_lifecycle() {
         .unwrap();
     assert!(json_body(visible_start).await.to_string().contains(marker));
 
-    let provider_switched = router
-        .clone()
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/provider",
-            Some(TOKEN),
-            Body::from(r#"{"provider_id":"openai","cloud_opt_in":true}"#),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(provider_switched.status(), StatusCode::OK);
-    assert!(
-        !json_body(provider_switched)
-            .await
-            .to_string()
-            .contains(marker)
-    );
-    let after_provider_switch = router
-        .clone()
-        .oneshot(request(
-            Method::GET,
-            "/v1/self-test/round-trip",
-            Some(TOKEN),
-            Body::empty(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(after_provider_switch.status(), StatusCode::OK);
-    assert!(
-        !json_body(after_provider_switch)
-            .await
-            .to_string()
-            .contains(marker)
-    );
-
-    let visible_start = router
-        .clone()
-        .oneshot(request(
-            Method::POST,
-            "/v1/self-test/round-trip/start",
-            Some(TOKEN),
-            Body::from("{}"),
-        ))
-        .await
-        .unwrap();
-    assert!(json_body(visible_start).await.to_string().contains(marker));
-
     store.set_debug_text_enabled(false);
     store.set_debug_text_enabled(true);
     let after_reenable = router
@@ -554,7 +512,7 @@ async fn self_test_controller_text_obeys_global_debug_text_lifecycle() {
 }
 
 #[tokio::test]
-async fn typed_control_patches_update_only_the_selected_runtime_contract() {
+async fn typed_control_patches_and_removed_legacy_routes_behave_correctly() {
     let router = app();
     let direction = router
         .clone()
@@ -563,16 +521,16 @@ async fn typed_control_patches_update_only_the_selected_runtime_contract() {
             "/v1/directions",
             Some(TOKEN),
             Body::from(
-                r#"{"direction_id":"microphone","source_language":"en","target_language":"ru"}"#,
+                r#"{"direction_id":"microphone","target_language":"de","echo_target_language":true}"#,
             ),
         ))
         .await
         .unwrap();
     let direction = json_body(direction).await;
-    assert_eq!(direction["directions"][0]["source_language"], "en");
-    assert_eq!(direction["directions"][0]["target_language"], "ru");
+    assert_eq!(direction["directions"][0]["target_language"], "de");
+    assert_eq!(direction["directions"][0]["echo_target_language"], true);
     assert_eq!(direction["directions"][0]["enabled"], true);
-    assert_eq!(direction["directions"][1]["source_language"], "en");
+    assert_eq!(direction["directions"][1]["target_language"], "ru");
 
     let disabled = router
         .clone()
@@ -586,60 +544,25 @@ async fn typed_control_patches_update_only_the_selected_runtime_contract() {
         .unwrap();
     let disabled = json_body(disabled).await;
     assert_eq!(disabled["directions"][0]["enabled"], true);
-    assert_eq!(disabled["directions"][0]["source_language"], "en");
+    assert_eq!(disabled["directions"][0]["target_language"], "de");
     assert_eq!(disabled["directions"][1]["enabled"], false);
-    assert_eq!(disabled["directions"][1]["source_language"], "en");
+    assert_eq!(disabled["directions"][1]["target_language"], "ru");
 
-    let blocked_provider = router
-        .clone()
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/provider",
-            Some(TOKEN),
-            Body::from(r#"{"provider_id":"openai"}"#),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(blocked_provider.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(blocked_provider).await["type"],
-        "urn:translator:error:cloud_provider_opt_in_required"
-    );
-
-    let provider = router
-        .clone()
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/provider",
-            Some(TOKEN),
-            Body::from(r#"{"provider_id":"openai","cloud_opt_in":true}"#),
-        ))
-        .await
-        .unwrap();
-    let provider = json_body(provider).await;
-    assert_eq!(provider["provider_id"], "openai");
-    assert_eq!(provider["audio_leaves_machine"], true);
-
-    let latency = router
-        .clone()
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/latency-policy",
-            Some(TOKEN),
-            Body::from(r#"{"direction_id":"speaker","current_mode":"balanced"}"#),
-        ))
-        .await
-        .unwrap();
-    let latency = json_body(latency).await;
-    assert_eq!(
-        latency["latency_policy"][0]["current_mode"],
-        "quality_first"
-    );
-    assert_eq!(latency["latency_policy"][1]["current_mode"], "balanced");
-    assert_eq!(latency["audio_mix"]["speaker_original_percent"], 0);
+    for removed_route in ["/v1/provider", "/v1/latency-policy", "/v1/voice-profiles"] {
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::PATCH,
+                removed_route,
+                Some(TOKEN),
+                Body::from("{}"),
+            ))
+            .await
+            .unwrap();
+        assert_problem(response, StatusCode::NOT_FOUND, "Not Found", "not_found").await;
+    }
 
     let audio_mix = router
-        .clone()
         .oneshot(request(
             Method::PATCH,
             "/v1/audio-mix",
@@ -653,63 +576,29 @@ async fn typed_control_patches_update_only_the_selected_runtime_contract() {
     assert_eq!(audio_mix["audio_mix"]["microphone_translation_percent"], 72);
     assert_eq!(audio_mix["audio_mix"]["microphone_original_percent"], 0);
     assert_eq!(audio_mix["audio_mix"]["speaker_translation_percent"], 100);
-
-    let voice = router
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/voice-profiles",
-            Some(TOKEN),
-            Body::from(
-                r#"{"direction_id":"speaker","voice_profile":{"language":"ru","gender":"female","engine":"piper"}}"#,
-            ),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        json_body(voice).await["directions"][1]["voice_profile"]["gender"],
-        "female"
-    );
 }
 
 #[tokio::test]
-async fn invalid_direction_and_voice_language_are_typed_problem_details() {
-    let invalid_pair = app()
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/directions",
-            Some(TOKEN),
-            Body::from(
-                r#"{"direction_id":"microphone","source_language":"ru","target_language":"ru"}"#,
-            ),
-        ))
-        .await
-        .unwrap();
-    assert_problem(
-        invalid_pair,
-        StatusCode::BAD_REQUEST,
-        "Bad Request",
-        "invalid_language_pair",
-    )
-    .await;
-
-    let voice_mismatch = app()
-        .oneshot(request(
-            Method::PATCH,
-            "/v1/voice-profiles",
-            Some(TOKEN),
-            Body::from(
-                r#"{"direction_id":"speaker","voice_profile":{"language":"en","gender":"female","engine":"piper"}}"#,
-            ),
-        ))
-        .await
-        .unwrap();
-    assert_problem(
-        voice_mismatch,
-        StatusCode::BAD_REQUEST,
-        "Bad Request",
-        "voice_language_mismatch",
-    )
-    .await;
+async fn invalid_target_language_is_typed_problem_details() {
+    for bad in ["", "russian", "123", "en_US", "en-us"] {
+        let body = format!(r#"{{"direction_id":"microphone","target_language":"{bad}"}}"#);
+        let invalid = app()
+            .oneshot(request(
+                Method::PATCH,
+                "/v1/directions",
+                Some(TOKEN),
+                Body::from(body),
+            ))
+            .await
+            .unwrap();
+        assert_problem(
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            "invalid_target_language",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -1371,7 +1260,7 @@ async fn direction_patch_reconfigures_active_translation_for_channel_bypass() {
 }
 
 #[tokio::test]
-async fn voice_profile_patch_reconfigures_active_translation() {
+async fn target_language_patch_reconfigures_active_translation() {
     let store = RuntimeStore::default();
     let controller = Arc::new(FakeTranslationController {
         starts: AtomicUsize::new(0),
@@ -1403,33 +1292,22 @@ async fn voice_profile_patch_reconfigures_active_translation() {
     let patched = router
         .oneshot(request(
             Method::PATCH,
-            "/v1/voice-profiles",
+            "/v1/directions",
             Some(TOKEN),
-            Body::from(
-                r#"{"direction_id":"speaker","voice_profile":{"language":"ru","gender":"female","engine":"piper"}}"#,
-            ),
+            Body::from(r#"{"direction_id":"speaker","target_language":"ja"}"#),
         ))
         .await
         .unwrap();
     let patched = json_body(patched).await;
 
     assert_eq!(patched["translation_running"], true);
-    assert_eq!(
-        patched["directions"][1]["voice_profile"]["gender"],
-        "female"
-    );
+    assert_eq!(patched["directions"][1]["target_language"], "ja");
     assert_eq!(controller.starts.load(Ordering::SeqCst), 2);
     assert_eq!(controller.stops.load(Ordering::SeqCst), 1);
     let snapshots = controller.snapshots.lock().unwrap();
     assert_eq!(snapshots.len(), 2);
-    assert_eq!(
-        snapshots[0].directions[1].voice_profile.gender,
-        translator_core::VoiceGender::Male
-    );
-    assert_eq!(
-        snapshots[1].directions[1].voice_profile.gender,
-        translator_core::VoiceGender::Female
-    );
+    assert_eq!(snapshots[0].directions[1].target_language.as_str(), "ru");
+    assert_eq!(snapshots[1].directions[1].target_language.as_str(), "ja");
 }
 
 #[tokio::test]

@@ -33,10 +33,7 @@ enum DaemonCommand {
     PatchDebugText,
     PatchDebugCapture,
     PatchDirection,
-    PatchProvider,
     PatchAudioMix,
-    PatchLatencyPolicy,
-    PatchVoiceProfile,
     ManualRouteOverride,
     RoundTripStatus,
     StartRoundTrip,
@@ -87,10 +84,7 @@ fn main() {
             translator_set_debug_text,
             translator_set_debug_capture,
             translator_set_direction,
-            translator_set_provider,
             translator_set_audio_mix,
-            translator_set_latency_mode,
-            translator_set_voice_profile,
             translator_select_route,
             translator_round_trip_status,
             translator_start_round_trip,
@@ -137,8 +131,8 @@ fn translator_set_debug_capture(app: AppHandle, enabled: bool) -> Result<Value, 
 fn translator_set_direction(
     app: AppHandle,
     direction_id: String,
-    source_language: Option<String>,
     target_language: Option<String>,
+    echo_target_language: Option<bool>,
     enabled: Option<bool>,
 ) -> Result<Value, UiError> {
     daemon_request_from_webview(
@@ -146,35 +140,10 @@ fn translator_set_direction(
         DaemonCommand::PatchDirection,
         Some(json!({
             "direction_id": direction_id,
-            "source_language": source_language,
             "target_language": target_language,
+            "echo_target_language": echo_target_language,
             "enabled": enabled,
         })),
-    )
-}
-
-#[tauri::command]
-fn translator_set_provider(
-    app: AppHandle,
-    provider_id: String,
-    cloud_opt_in: bool,
-) -> Result<Value, UiError> {
-    if provider_requires_cloud_opt_in(&provider_id) && !cloud_opt_in {
-        return Err(UiError::new(
-            "cloud_provider_opt_in_required",
-            "cloud provider requires explicit opt-in",
-        ));
-    }
-    if !matches!(provider_id.as_str(), "local" | "openai") {
-        return Err(UiError::new(
-            "invalid_provider",
-            "provider is not supported",
-        ));
-    }
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchProvider,
-        Some(json!({ "provider_id": provider_id, "cloud_opt_in": cloud_opt_in })),
     )
 }
 
@@ -210,44 +179,6 @@ fn translator_set_audio_mix(
             "microphone_translation_percent": microphone_translation_percent,
             "speaker_original_percent": speaker_original_percent,
             "speaker_translation_percent": speaker_translation_percent,
-        })),
-    )
-}
-
-#[tauri::command]
-fn translator_set_latency_mode(
-    app: AppHandle,
-    direction_id: String,
-    current_mode: String,
-) -> Result<Value, UiError> {
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchLatencyPolicy,
-        Some(json!({
-            "direction_id": direction_id,
-            "current_mode": current_mode,
-        })),
-    )
-}
-
-#[tauri::command]
-fn translator_set_voice_profile(
-    app: AppHandle,
-    direction_id: String,
-    language: String,
-    gender: String,
-    engine: String,
-) -> Result<Value, UiError> {
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchVoiceProfile,
-        Some(json!({
-            "direction_id": direction_id,
-            "voice_profile": {
-                "language": language,
-                "gender": gender,
-                "engine": engine,
-            }
         })),
     )
 }
@@ -293,7 +224,6 @@ impl TrayItemState {
 #[derive(Debug, Clone)]
 struct TrayDirectionState {
     enabled: bool,
-    source_language: String,
     target_language: String,
 }
 
@@ -301,12 +231,10 @@ struct TrayDirectionState {
 struct TrayMenuState {
     translation_running: bool,
     round_trip_active: bool,
-    provider_id: String,
     debug_text_enabled: bool,
     debug_capture_enabled: bool,
     microphone: TrayDirectionState,
     speaker: TrayDirectionState,
-    common_mode: Option<String>,
 }
 
 impl TrayMenuState {
@@ -315,12 +243,10 @@ impl TrayMenuState {
         Self {
             translation_running: bool_field(snapshot, "translation_running", false),
             round_trip_active: round_trip_active(snapshot),
-            provider_id: string_field(snapshot, "provider_id", "local"),
             debug_text_enabled: bool_field(snapshot, "debug_text_enabled", false),
             debug_capture_enabled: bool_field(snapshot, "debug_capture_enabled", false),
-            microphone: direction_state(snapshot, "microphone", "ru", "en"),
-            speaker: direction_state(snapshot, "speaker", "en", "ru"),
-            common_mode: common_latency_mode(snapshot),
+            microphone: direction_state(snapshot, "microphone", "en"),
+            speaker: direction_state(snapshot, "speaker", "ru"),
         }
     }
 
@@ -336,52 +262,34 @@ impl TrayMenuState {
                 TrayItemState::new(!self.translation_running && !self.round_trip_active, false)
             }
             "self_test_stop" => TrayItemState::new(self.round_trip_active, false),
-            "provider_local" => TrayItemState::new(
-                self.provider_id == "local" || channel_controls_enabled,
-                self.provider_id == "local",
-            ),
-            "provider_openai" => TrayItemState::new(
-                self.provider_id == "openai" || channel_controls_enabled,
-                self.provider_id == "openai",
-            ),
             "debug_text_toggle" => TrayItemState::new(true, self.debug_text_enabled),
             "debug_capture_toggle" => TrayItemState::new(true, self.debug_capture_enabled),
             "mic_enabled_toggle" => TrayItemState::new(true, self.microphone.enabled),
             "speaker_enabled_toggle" => TrayItemState::new(true, self.speaker.enabled),
-            "mic_ru_en" => {
-                self.direction_pair_item(&self.microphone, channel_controls_enabled, "ru", "en")
+            "mic_target_en" => {
+                self.direction_target_item(&self.microphone, channel_controls_enabled, "en")
             }
-            "mic_en_ru" => {
-                self.direction_pair_item(&self.microphone, channel_controls_enabled, "en", "ru")
+            "mic_target_ru" => {
+                self.direction_target_item(&self.microphone, channel_controls_enabled, "ru")
             }
-            "speaker_en_ru" => {
-                self.direction_pair_item(&self.speaker, channel_controls_enabled, "en", "ru")
+            "speaker_target_ru" => {
+                self.direction_target_item(&self.speaker, channel_controls_enabled, "ru")
             }
-            "speaker_ru_en" => {
-                self.direction_pair_item(&self.speaker, channel_controls_enabled, "ru", "en")
+            "speaker_target_en" => {
+                self.direction_target_item(&self.speaker, channel_controls_enabled, "en")
             }
-            "mode_quality_first" => self.mode_item("quality_first"),
-            "mode_balanced" => self.mode_item("balanced"),
-            "mode_streaming_first" => self.mode_item("streaming_first"),
             _ => TrayItemState::new(true, false),
         }
     }
 
-    fn direction_pair_item(
+    fn direction_target_item(
         &self,
         direction: &TrayDirectionState,
         controls_enabled: bool,
-        source_language: &str,
         target_language: &str,
     ) -> TrayItemState {
-        let checked = direction.source_language == source_language
-            && direction.target_language == target_language;
+        let checked = direction.target_language == target_language;
         TrayItemState::new(checked || controls_enabled, checked)
-    }
-
-    fn mode_item(&self, mode: &str) -> TrayItemState {
-        let checked = self.common_mode.as_deref() == Some(mode);
-        TrayItemState::new(true, checked)
     }
 }
 
@@ -436,18 +344,6 @@ where
         "Stop Round-Trip Self-Test",
         state.item("self_test_stop"),
     )?;
-    let provider_local = tray_check_item(
-        manager,
-        "provider_local",
-        "Local Provider",
-        state.item("provider_local"),
-    )?;
-    let provider_openai = tray_check_item(
-        manager,
-        "provider_openai",
-        "OpenAI Provider (cloud opt-in)",
-        state.item("provider_openai"),
-    )?;
     let debug_text = tray_check_item(
         manager,
         "debug_text_toggle",
@@ -472,54 +368,34 @@ where
         "Speaker Channel",
         state.item("speaker_enabled_toggle"),
     )?;
-    let mic_ru_en = tray_check_item(
+    let mic_target_en = tray_check_item(
         manager,
-        "mic_ru_en",
-        "Mic RU -> EN",
-        state.item("mic_ru_en"),
+        "mic_target_en",
+        "Mic -> EN",
+        state.item("mic_target_en"),
     )?;
-    let mic_en_ru = tray_check_item(
+    let mic_target_ru = tray_check_item(
         manager,
-        "mic_en_ru",
-        "Mic EN -> RU",
-        state.item("mic_en_ru"),
+        "mic_target_ru",
+        "Mic -> RU",
+        state.item("mic_target_ru"),
     )?;
-    let speaker_en_ru = tray_check_item(
+    let speaker_target_ru = tray_check_item(
         manager,
-        "speaker_en_ru",
-        "Speaker EN -> RU",
-        state.item("speaker_en_ru"),
+        "speaker_target_ru",
+        "Speaker -> RU",
+        state.item("speaker_target_ru"),
     )?;
-    let speaker_ru_en = tray_check_item(
+    let speaker_target_en = tray_check_item(
         manager,
-        "speaker_ru_en",
-        "Speaker RU -> EN",
-        state.item("speaker_ru_en"),
-    )?;
-    let mode_quality = tray_check_item(
-        manager,
-        "mode_quality_first",
-        "Mode Quality First",
-        state.item("mode_quality_first"),
-    )?;
-    let mode_balanced = tray_check_item(
-        manager,
-        "mode_balanced",
-        "Mode Balanced",
-        state.item("mode_balanced"),
-    )?;
-    let mode_streaming = tray_check_item(
-        manager,
-        "mode_streaming_first",
-        "Mode Streaming First",
-        state.item("mode_streaming_first"),
+        "speaker_target_en",
+        "Speaker -> EN",
+        state.item("speaker_target_en"),
     )?;
     let quit = MenuItem::with_id(manager, "quit", "Quit", true, None::<&str>)?;
     let sep_runtime = PredefinedMenuItem::separator(manager)?;
-    let sep_provider = PredefinedMenuItem::separator(manager)?;
     let sep_debug = PredefinedMenuItem::separator(manager)?;
     let sep_channels = PredefinedMenuItem::separator(manager)?;
-    let sep_modes = PredefinedMenuItem::separator(manager)?;
     let sep_quit = PredefinedMenuItem::separator(manager)?;
 
     Menu::with_items(
@@ -531,23 +407,16 @@ where
             &stop,
             &self_test_start,
             &self_test_stop,
-            &sep_provider,
-            &provider_local,
-            &provider_openai,
             &sep_debug,
             &debug_text,
             &debug_capture,
             &sep_channels,
             &mic_enabled,
             &speaker_enabled,
-            &mic_ru_en,
-            &mic_en_ru,
-            &speaker_en_ru,
-            &speaker_ru_en,
-            &sep_modes,
-            &mode_quality,
-            &mode_balanced,
-            &mode_streaming,
+            &mic_target_en,
+            &mic_target_ru,
+            &speaker_target_ru,
+            &speaker_target_en,
             &sep_quit,
             &quit,
         ],
@@ -597,8 +466,6 @@ fn handle_tray_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         "stop" => daemon_request(DaemonCommand::StopTranslation, None),
         "self_test_start" => daemon_request(DaemonCommand::StartRoundTrip, None),
         "self_test_stop" => daemon_request(DaemonCommand::StopRoundTrip, None),
-        "provider_local" => set_provider_from_tray("local", false),
-        "provider_openai" => set_provider_from_tray("openai", true),
         "debug_text_toggle" => {
             toggle_debug_flag("debug_text_enabled", DaemonCommand::PatchDebugText)
         }
@@ -607,17 +474,10 @@ fn handle_tray_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         }
         "mic_enabled_toggle" => toggle_direction_enabled_from_tray("microphone"),
         "speaker_enabled_toggle" => toggle_direction_enabled_from_tray("speaker"),
-        "mic_ru_en" => set_direction_from_tray("microphone", "ru", "en"),
-        "mic_en_ru" => set_direction_from_tray("microphone", "en", "ru"),
-        "speaker_en_ru" => set_direction_from_tray("speaker", "en", "ru"),
-        "speaker_ru_en" => set_direction_from_tray("speaker", "ru", "en"),
-        "mode_quality_first" => {
-            set_both_latency_modes_from_tray("quality_first").map(|()| Value::Null)
-        }
-        "mode_balanced" => set_both_latency_modes_from_tray("balanced").map(|()| Value::Null),
-        "mode_streaming_first" => {
-            set_both_latency_modes_from_tray("streaming_first").map(|()| Value::Null)
-        }
+        "mic_target_en" => set_direction_target_from_tray("microphone", "en"),
+        "mic_target_ru" => set_direction_target_from_tray("microphone", "ru"),
+        "speaker_target_ru" => set_direction_target_from_tray("speaker", "ru"),
+        "speaker_target_en" => set_direction_target_from_tray("speaker", "en"),
         "quit" => {
             let _ = daemon_request(
                 DaemonCommand::PatchDebugText,
@@ -662,8 +522,6 @@ fn webview_command_refreshes_tray(command: DaemonCommand) -> bool {
             | DaemonCommand::PatchDebugText
             | DaemonCommand::PatchDebugCapture
             | DaemonCommand::PatchDirection
-            | DaemonCommand::PatchProvider
-            | DaemonCommand::PatchLatencyPolicy
             | DaemonCommand::StartRoundTrip
             | DaemonCommand::StopRoundTrip
     )
@@ -694,18 +552,9 @@ fn bool_field(snapshot: &Value, field: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-fn string_field(snapshot: &Value, field: &str, default: &str) -> String {
-    snapshot
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or(default)
-        .to_owned()
-}
-
 fn direction_state(
     snapshot: &Value,
     direction_id: &str,
-    default_source: &str,
     default_target: &str,
 ) -> TrayDirectionState {
     let direction = snapshot
@@ -721,30 +570,11 @@ fn direction_state(
             .and_then(|direction| direction.get("enabled"))
             .and_then(Value::as_bool)
             .unwrap_or(true),
-        source_language: direction
-            .and_then(|direction| direction.get("source_language"))
-            .and_then(Value::as_str)
-            .unwrap_or(default_source)
-            .to_owned(),
         target_language: direction
             .and_then(|direction| direction.get("target_language"))
             .and_then(Value::as_str)
             .unwrap_or(default_target)
             .to_owned(),
-    }
-}
-
-fn common_latency_mode(snapshot: &Value) -> Option<String> {
-    let mut modes = snapshot
-        .get("latency_policy")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(|policy| policy.get("current_mode").and_then(Value::as_str));
-    let first = modes.next()?.to_owned();
-    if modes.all(|mode| mode == first) {
-        Some(first)
-    } else {
-        None
     }
 }
 
@@ -763,29 +593,14 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-fn set_provider_from_tray(provider_id: &str, cloud_opt_in: bool) -> Result<Value, UiError> {
-    if provider_requires_cloud_opt_in(provider_id) && !cloud_opt_in {
-        return Err(UiError::new(
-            "cloud_provider_opt_in_required",
-            "cloud provider requires explicit opt-in",
-        ));
-    }
-    daemon_request(
-        DaemonCommand::PatchProvider,
-        Some(json!({ "provider_id": provider_id, "cloud_opt_in": cloud_opt_in })),
-    )
-}
-
-fn set_direction_from_tray(
+fn set_direction_target_from_tray(
     direction_id: &str,
-    source_language: &str,
     target_language: &str,
 ) -> Result<Value, UiError> {
     daemon_request(
         DaemonCommand::PatchDirection,
         Some(json!({
             "direction_id": direction_id,
-            "source_language": source_language,
             "target_language": target_language,
         })),
     )
@@ -796,7 +611,6 @@ fn toggle_direction_enabled_from_tray(direction_id: &str) -> Result<Value, UiErr
     let direction = direction_state(
         &snapshot,
         direction_id,
-        default_source_language(direction_id),
         default_target_language(direction_id),
     );
     daemon_request(
@@ -808,33 +622,12 @@ fn toggle_direction_enabled_from_tray(direction_id: &str) -> Result<Value, UiErr
     )
 }
 
-fn default_source_language(direction_id: &str) -> &'static str {
-    if direction_id == "speaker" {
-        "en"
-    } else {
-        "ru"
-    }
-}
-
 fn default_target_language(direction_id: &str) -> &'static str {
     if direction_id == "speaker" {
         "ru"
     } else {
         "en"
     }
-}
-
-fn set_both_latency_modes_from_tray(current_mode: &str) -> Result<(), UiError> {
-    for direction_id in ["microphone", "speaker"] {
-        daemon_request(
-            DaemonCommand::PatchLatencyPolicy,
-            Some(json!({
-                "direction_id": direction_id,
-                "current_mode": current_mode,
-            })),
-        )?;
-    }
-    Ok(())
 }
 
 fn toggle_debug_flag(field_name: &str, command: DaemonCommand) -> Result<Value, UiError> {
@@ -896,10 +689,7 @@ fn daemon_endpoint(command: DaemonCommand) -> (HttpMethod, &'static str) {
         DaemonCommand::PatchDebugText => (HttpMethod::Patch, "/v1/debug-text"),
         DaemonCommand::PatchDebugCapture => (HttpMethod::Patch, "/v1/debug-capture"),
         DaemonCommand::PatchDirection => (HttpMethod::Patch, "/v1/directions"),
-        DaemonCommand::PatchProvider => (HttpMethod::Patch, "/v1/provider"),
         DaemonCommand::PatchAudioMix => (HttpMethod::Patch, "/v1/audio-mix"),
-        DaemonCommand::PatchLatencyPolicy => (HttpMethod::Patch, "/v1/latency-policy"),
-        DaemonCommand::PatchVoiceProfile => (HttpMethod::Patch, "/v1/voice-profiles"),
         DaemonCommand::ManualRouteOverride => (HttpMethod::Post, "/v1/routes/manual-override"),
         DaemonCommand::RoundTripStatus => (HttpMethod::Get, "/v1/self-test/round-trip"),
         DaemonCommand::StartRoundTrip => (HttpMethod::Post, "/v1/self-test/round-trip/start"),
@@ -982,10 +772,6 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-fn provider_requires_cloud_opt_in(provider_id: &str) -> bool {
-    provider_id == "openai"
-}
-
 fn problem_code(body: &str) -> Option<&'static str> {
     let value = serde_json::from_str::<Value>(body).ok()?;
     match value.get("code")?.as_str()? {
@@ -1003,8 +789,7 @@ fn problem_code(body: &str) -> Option<&'static str> {
         "self_test_controller_failed" => Some("self_test_controller_failed"),
         "debug_capture_unavailable" => Some("debug_capture_unavailable"),
         "debug_capture_stopped" => Some("debug_capture_stopped"),
-        "invalid_language_pair" => Some("invalid_language_pair"),
-        "voice_language_mismatch" => Some("voice_language_mismatch"),
+        "invalid_target_language" => Some("invalid_target_language"),
         "body_too_large" => Some("body_too_large"),
         "invalid_json" => Some("invalid_json"),
         "not_found" => Some("not_found"),
@@ -1051,24 +836,22 @@ mod tests {
             "translation_running": true,
             "debug_text_enabled": true,
             "debug_capture_enabled": false,
-            "provider_id": "local",
+            "provider_id": "gemini",
+            "model_id": "gemini-3.5-live-translate-preview",
+            "audio_leaves_machine": true,
             "directions": [
                 {
                     "direction_id": "microphone",
-                    "source_language": "ru",
                     "target_language": "en",
+                    "echo_target_language": false,
                     "enabled": true
                 },
                 {
                     "direction_id": "speaker",
-                    "source_language": "en",
                     "target_language": "ru",
+                    "echo_target_language": false,
                     "enabled": false
                 }
-            ],
-            "latency_policy": [
-                { "direction_id": "microphone", "current_mode": "balanced" },
-                { "direction_id": "speaker", "current_mode": "balanced" }
             ],
             "self_test": {
                 "status": {
@@ -1081,11 +864,6 @@ mod tests {
 
         assert_eq!(state.item("start"), TrayItemState::new(false, false));
         assert_eq!(state.item("stop"), TrayItemState::new(true, false));
-        assert_eq!(state.item("provider_local"), TrayItemState::new(true, true));
-        assert_eq!(
-            state.item("provider_openai"),
-            TrayItemState::new(false, false)
-        );
         assert_eq!(
             state.item("debug_text_toggle"),
             TrayItemState::new(true, true)
@@ -1102,13 +880,18 @@ mod tests {
             state.item("speaker_enabled_toggle"),
             TrayItemState::new(true, false)
         );
-        assert_eq!(state.item("mic_ru_en"), TrayItemState::new(true, true));
-        assert_eq!(state.item("mic_en_ru"), TrayItemState::new(false, false));
-        assert_eq!(state.item("speaker_en_ru"), TrayItemState::new(true, true));
-        assert_eq!(state.item("mode_balanced"), TrayItemState::new(true, true));
+        assert_eq!(state.item("mic_target_en"), TrayItemState::new(true, true));
         assert_eq!(
-            state.item("mode_quality_first"),
-            TrayItemState::new(true, false)
+            state.item("mic_target_ru"),
+            TrayItemState::new(false, false)
+        );
+        assert_eq!(
+            state.item("speaker_target_ru"),
+            TrayItemState::new(true, true)
+        );
+        assert_eq!(
+            state.item("speaker_target_en"),
+            TrayItemState::new(false, false)
         );
     }
 
@@ -1120,8 +903,6 @@ mod tests {
             DaemonCommand::PatchDebugText,
             DaemonCommand::PatchDebugCapture,
             DaemonCommand::PatchDirection,
-            DaemonCommand::PatchProvider,
-            DaemonCommand::PatchLatencyPolicy,
             DaemonCommand::StartRoundTrip,
             DaemonCommand::StopRoundTrip,
         ] {
@@ -1131,7 +912,6 @@ mod tests {
         for command in [
             DaemonCommand::Status,
             DaemonCommand::PatchAudioMix,
-            DaemonCommand::PatchVoiceProfile,
             DaemonCommand::ManualRouteOverride,
             DaemonCommand::RoundTripStatus,
         ] {
@@ -1176,12 +956,6 @@ mod tests {
         assert!(parse_daemon_base_url("http://192.168.1.10:47681").is_err());
         assert!(parse_daemon_base_url("http://127.0.0.1:47681/path").is_err());
         assert!(parse_daemon_base_url("http://user@127.0.0.1:47681").is_err());
-    }
-
-    #[test]
-    fn cloud_provider_requires_explicit_opt_in() {
-        assert!(!provider_requires_cloud_opt_in("local"));
-        assert!(provider_requires_cloud_opt_in("openai"));
     }
 
     #[test]

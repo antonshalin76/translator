@@ -2,6 +2,31 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-3.5-live-translate-preview";
+
+pub const SUPPORTED_TARGET_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("ru", "Русский"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("it", "Italiano"),
+    ("pt", "Português"),
+    ("pl", "Polski"),
+    ("uk", "Українська"),
+    ("tr", "Türkçe"),
+    ("zh", "中文"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("ar", "العربية"),
+    ("hi", "हिन्दी"),
+    ("nl", "Nederlands"),
+    ("sv", "Svenska"),
+    ("cs", "Čeština"),
+    ("he", "עברית"),
+    ("vi", "Tiếng Việt"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioDirection {
     #[serde(rename = "microphone")]
@@ -10,48 +35,53 @@ pub enum AudioDirection {
     Speaker,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TranslationMode {
-    #[serde(rename = "quality_first")]
-    QualityFirst,
-    #[serde(rename = "balanced")]
-    Balanced,
-    #[serde(rename = "streaming_first")]
-    StreamingFirst,
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("invalid BCP-47 target language code")]
+pub struct TargetLanguageError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TargetLanguageCode(String);
+
+impl TargetLanguageCode {
+    pub fn try_new(code: impl Into<String>) -> Result<Self, TargetLanguageError> {
+        let code = code.into();
+        if !is_valid_bcp47_target_code(&code) {
+            return Err(TargetLanguageError);
+        }
+        Ok(Self(code))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Language {
-    Ru,
-    En,
+impl<'de> Deserialize<'de> for TargetLanguageCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VoiceGender {
-    Male,
-    Female,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VoiceEngine {
-    Piper,
-    Silero,
-    Openai,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VoiceProfile {
-    pub language: Language,
-    pub gender: VoiceGender,
-    pub engine: VoiceEngine,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_voice_id: Option<String>,
+pub fn is_valid_bcp47_target_code(code: &str) -> bool {
+    let mut parts = code.split('-');
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(region), None) => {
+            region.len() == 2 && region.bytes().all(|byte| byte.is_ascii_uppercase())
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,13 +239,12 @@ pub struct OpenProviderSession {
     pub schema_version: OpenSessionVersion,
     pub session_id: Uuid,
     pub provider_id: ProviderId,
+    pub model_id: String,
     pub direction_id: AudioDirection,
-    pub source_language: Language,
-    pub target_language: Language,
-    pub mode: TranslationMode,
+    pub target_language_code: TargetLanguageCode,
+    pub echo_target_language: bool,
     pub requested_input_format: PcmFormat,
     pub requested_output_format: PcmFormat,
-    pub voice_profile: VoiceProfile,
     pub debug_text_enabled: bool,
 }
 
@@ -348,9 +377,7 @@ pub struct ProviderInputFrame {
     pub capture_monotonic_ns: u64,
     #[serde(flatten)]
     pub format: PcmFormat,
-    pub source_language: Language,
-    pub target_language: Language,
-    pub mode: TranslationMode,
+    pub target_language_code: TargetLanguageCode,
     pub pcm: Vec<u8>,
     pub end_of_utterance: bool,
 }
@@ -432,8 +459,7 @@ pub struct ProviderSessionClosed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
-    Local,
-    Openai,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,11 +475,8 @@ pub enum ProviderState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ModelKind {
-    Asr,
-    Mt,
-    Tts,
+    #[serde(rename = "speech_to_speech")]
     SpeechToSpeech,
 }
 
@@ -469,8 +492,6 @@ pub enum ModelState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComputeDevice {
-    Cuda,
-    Cpu,
     Cloud,
 }
 
@@ -548,102 +569,4 @@ pub struct ProviderLatency {
     pub tts_first_audio_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_total_ms: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct LatencyPolicyState {
-    pub direction_id: AudioDirection,
-    pub current_mode: TranslationMode,
-    rolling_window_seconds: u32,
-    minimum_samples: u32,
-    degrade_after_consecutive_windows: u32,
-    recover_after_consecutive_windows: u32,
-    cooldown_seconds_after_change: u32,
-    pub p95_first_audio_ms: u32,
-    pub p95_last_audio_ms: u32,
-    pub p95_queue_lag_ms: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_mode_change_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl LatencyPolicyState {
-    pub fn new(
-        direction_id: AudioDirection,
-        current_mode: TranslationMode,
-        p95_first_audio_ms: u32,
-        p95_last_audio_ms: u32,
-        p95_queue_lag_ms: u32,
-        last_mode_change_at: Option<String>,
-        reason: Option<String>,
-    ) -> Self {
-        Self {
-            direction_id,
-            current_mode,
-            rolling_window_seconds: 60,
-            minimum_samples: 20,
-            degrade_after_consecutive_windows: 2,
-            recover_after_consecutive_windows: 5,
-            cooldown_seconds_after_change: 120,
-            p95_first_audio_ms,
-            p95_last_audio_ms,
-            p95_queue_lag_ms,
-            last_mode_change_at,
-            reason,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedLatencyPolicyState {
-    direction_id: AudioDirection,
-    current_mode: TranslationMode,
-    rolling_window_seconds: u32,
-    minimum_samples: u32,
-    degrade_after_consecutive_windows: u32,
-    recover_after_consecutive_windows: u32,
-    cooldown_seconds_after_change: u32,
-    p95_first_audio_ms: u32,
-    p95_last_audio_ms: u32,
-    p95_queue_lag_ms: u32,
-    last_mode_change_at: Option<String>,
-    reason: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for LatencyPolicyState {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let unchecked = UncheckedLatencyPolicyState::deserialize(deserializer)?;
-        if (
-            unchecked.rolling_window_seconds,
-            unchecked.minimum_samples,
-            unchecked.degrade_after_consecutive_windows,
-            unchecked.recover_after_consecutive_windows,
-            unchecked.cooldown_seconds_after_change,
-        ) != (60, 20, 2, 5, 120)
-        {
-            return Err(serde::de::Error::custom(
-                "latency policy constants do not match the contract",
-            ));
-        }
-        Ok(Self {
-            direction_id: unchecked.direction_id,
-            current_mode: unchecked.current_mode,
-            rolling_window_seconds: unchecked.rolling_window_seconds,
-            minimum_samples: unchecked.minimum_samples,
-            degrade_after_consecutive_windows: unchecked.degrade_after_consecutive_windows,
-            recover_after_consecutive_windows: unchecked.recover_after_consecutive_windows,
-            cooldown_seconds_after_change: unchecked.cooldown_seconds_after_change,
-            p95_first_audio_ms: unchecked.p95_first_audio_ms,
-            p95_last_audio_ms: unchecked.p95_last_audio_ms,
-            p95_queue_lag_ms: unchecked.p95_queue_lag_ms,
-            last_mode_change_at: unchecked.last_mode_change_at,
-            reason: unchecked.reason,
-        })
-    }
 }

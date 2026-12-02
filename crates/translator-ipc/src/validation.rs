@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
+use translator_core::{SafeErrorCode as CoreSafeErrorCode, TargetLanguageCode};
 use uuid::Uuid;
 
 use crate::provider::{
     AudioDirection, PcmFormat, ProviderAudioDelta, ProviderEvent, ProviderId, SafeErrorCode,
-    TranslationMode, UtteranceOutcome, provider_event,
+    UtteranceOutcome, provider_event,
 };
 
-const NS_PER_MS: u64 = 1_000_000;
 pub const MAX_ACTIVE_UTTERANCES: usize = 64;
 pub const MAX_TERMINAL_UTTERANCES: usize = 4096;
 
@@ -18,9 +18,9 @@ pub struct ProviderSessionContract {
     pub stream_id: Uuid,
     pub provider_id: ProviderId,
     pub direction_id: AudioDirection,
-    pub source_language: crate::provider::Language,
-    pub target_language: crate::provider::Language,
-    pub mode: TranslationMode,
+    pub target_language_code: TargetLanguageCode,
+    pub echo_target_language: bool,
+    pub model_id: Option<String>,
     pub input_format: PcmFormat,
     pub output_format: PcmFormat,
     pub debug_text_enabled: bool,
@@ -80,18 +80,12 @@ pub enum ProviderValidationError {
     DebugTextDisabled,
     #[error("provider error message is unsafe")]
     UnsafeErrorMessage,
-    #[error("provider audio is expired")]
-    ExpiredAudio,
     #[error("provider audio arrived after cancellation")]
     CancelledAudio,
     #[error("provider final audio sequence mismatch")]
     FinalAudioSequenceMismatch,
     #[error("provider overflow terminal is missing or mismatched")]
     ExpectedOverflowTerminal,
-    #[error("provider no-speech terminal is missing or mismatched")]
-    ExpectedNoSpeechTerminal,
-    #[error("provider no-speech ASR latency is missing or mismatched")]
-    ExpectedNoSpeechLatency,
     #[error("provider cancelled terminal is missing or mismatched")]
     ExpectedCancelledTerminal,
     #[error("provider utterance outcome is invalid")]
@@ -104,13 +98,10 @@ pub struct ProviderEventValidator {
     closed: bool,
     last_event_sequence: Option<u64>,
     input_capture_ns: HashMap<Uuid, u64>,
-    input_complete_ns: HashMap<Uuid, u64>,
     last_wire_audio_sequence: HashMap<Uuid, u64>,
     last_playable_audio_sequence: HashMap<Uuid, u64>,
     terminal_utterances: HashSet<Uuid>,
     pending_overflow_terminal: Option<Uuid>,
-    pending_no_speech_terminal: Option<Uuid>,
-    pending_no_speech_latency: Option<Uuid>,
     cancel_pending: HashSet<Uuid>,
     debug_text_enabled: bool,
 }
@@ -124,13 +115,10 @@ impl ProviderEventValidator {
             closed: false,
             last_event_sequence: None,
             input_capture_ns: HashMap::new(),
-            input_complete_ns: HashMap::new(),
             last_wire_audio_sequence: HashMap::new(),
             last_playable_audio_sequence: HashMap::new(),
             terminal_utterances: HashSet::new(),
             pending_overflow_terminal: None,
-            pending_no_speech_terminal: None,
-            pending_no_speech_latency: None,
             cancel_pending: HashSet::new(),
             debug_text_enabled,
         }
@@ -158,28 +146,6 @@ impl ProviderEventValidator {
         self.input_capture_ns
             .entry(utterance_id)
             .or_insert(capture_monotonic_ns);
-        self.input_complete_ns
-            .entry(utterance_id)
-            .or_insert(capture_monotonic_ns);
-        Ok(())
-    }
-
-    pub fn record_end_of_utterance(
-        &mut self,
-        utterance_id: Uuid,
-        capture_monotonic_ns: u64,
-    ) -> Result<(), ProviderValidationError> {
-        if !self.opened {
-            return Err(ProviderValidationError::OpenRequired);
-        }
-        if self.closed {
-            return Err(ProviderValidationError::SessionTerminal);
-        }
-        let input_complete_ns = self
-            .input_complete_ns
-            .get_mut(&utterance_id)
-            .ok_or(ProviderValidationError::UnknownUtterance)?;
-        *input_complete_ns = capture_monotonic_ns;
         Ok(())
     }
 
@@ -222,7 +188,7 @@ impl ProviderEventValidator {
     pub fn validate(
         &mut self,
         event: &ProviderEvent,
-        now_ns: u64,
+        _now_ns: u64,
     ) -> Result<(), ProviderValidationError> {
         let event = event
             .event
@@ -253,13 +219,8 @@ impl ProviderEventValidator {
         self.validate_stream(event)?;
         self.validate_sequence(common.event_sequence)?;
 
-        let result = self.validate_kind(event, now_ns);
-        if result.is_ok()
-            || matches!(
-                result,
-                Err(ProviderValidationError::ExpiredAudio | ProviderValidationError::CancelledAudio)
-            )
-        {
+        let result = self.validate_kind(event);
+        if result.is_ok() || matches!(result, Err(ProviderValidationError::CancelledAudio)) {
             self.last_event_sequence = Some(common.event_sequence);
         }
         result
@@ -280,7 +241,6 @@ impl ProviderEventValidator {
     fn validate_kind(
         &mut self,
         event: &provider_event::Event,
-        now_ns: u64,
     ) -> Result<(), ProviderValidationError> {
         if let Some(utterance_id) = event_utterance_id(event)?
             && self.cancel_pending.contains(&utterance_id)
@@ -293,17 +253,6 @@ impl ProviderEventValidator {
         }
         if let Some(expected) = self.pending_overflow_terminal {
             return self.validate_overflow_terminal(event, expected);
-        }
-        if let Some(expected) = self.pending_no_speech_terminal {
-            return self.validate_no_speech_terminal(event, expected);
-        }
-        let is_no_speech_error = matches!(
-            event,
-            provider_event::Event::Error(value)
-                if value.code == SafeErrorCode::NoSpeech as i32
-        );
-        if !matches!(event, provider_event::Event::Latency(_)) && !is_no_speech_error {
-            self.pending_no_speech_latency = None;
         }
         match event {
             provider_event::Event::SessionOpened(value) => {
@@ -322,11 +271,9 @@ impl ProviderEventValidator {
                 if input != &self.contract.input_format || output != &self.contract.output_format {
                     return Err(ProviderValidationError::NegotiatedFormatMismatch);
                 }
-                if !capabilities.audio_output || !capabilities.cancellation {
-                    return Err(ProviderValidationError::NegotiatedFormatMismatch);
-                }
-                if capabilities.cloud_egress
-                    != matches!(self.contract.provider_id, ProviderId::Openai)
+                if !capabilities.audio_output
+                    || !capabilities.cancellation
+                    || !capabilities.cloud_egress
                 {
                     return Err(ProviderValidationError::NegotiatedFormatMismatch);
                 }
@@ -336,15 +283,6 @@ impl ProviderEventValidator {
             provider_event::Event::AudioDelta(value) => {
                 let utterance_id = self.active_utterance(&value.utterance_id)?;
                 self.validate_wire_audio(value, utterance_id)?;
-                let is_first_playable = !self
-                    .last_playable_audio_sequence
-                    .contains_key(&utterance_id);
-                let capture_ns = self.input_complete_ns[&utterance_id];
-                if is_first_playable
-                    && now_ns.saturating_sub(capture_ns) > self.max_age_ms() * NS_PER_MS
-                {
-                    return Err(ProviderValidationError::ExpiredAudio);
-                }
                 self.last_playable_audio_sequence
                     .insert(utterance_id, value.sequence);
                 Ok(())
@@ -356,17 +294,9 @@ impl ProviderEventValidator {
                 self.validate_text_event(&value.utterance_id)
             }
             provider_event::Event::Latency(value) => {
-                let utterance_id = value
-                    .utterance_id
-                    .as_deref()
-                    .map(|id| self.active_utterance(id))
-                    .transpose()?;
-                self.pending_no_speech_latency = utterance_id.filter(|_| {
-                    value.asr_first_text_ms.is_some()
-                        && value.asr_final_text_ms.is_some()
-                        && value.mt_first_text_ms.is_none()
-                        && value.tts_first_audio_ms.is_none()
-                });
+                if let Some(id) = value.utterance_id.as_deref() {
+                    self.active_utterance(id)?;
+                }
                 Ok(())
             }
             provider_event::Event::Health(value) => {
@@ -386,9 +316,7 @@ impl ProviderEventValidator {
             provider_event::Event::Error(value) => {
                 let code = SafeErrorCode::try_from(value.code)
                     .map_err(|_| ProviderValidationError::UnsafeErrorMessage)?;
-                if code == SafeErrorCode::Unspecified
-                    || value.safe_message != safe_error_message(code)
-                {
+                if Some(value.safe_message.as_str()) != safe_error_message(code) {
                     return Err(ProviderValidationError::UnsafeErrorMessage);
                 }
                 let utterance_id = value
@@ -400,15 +328,6 @@ impl ProviderEventValidator {
                     let utterance_id =
                         utterance_id.ok_or(ProviderValidationError::ExpectedOverflowTerminal)?;
                     self.pending_overflow_terminal = Some(utterance_id);
-                }
-                if code == SafeErrorCode::NoSpeech {
-                    let utterance_id =
-                        utterance_id.ok_or(ProviderValidationError::ExpectedNoSpeechTerminal)?;
-                    if self.pending_no_speech_latency != Some(utterance_id) {
-                        return Err(ProviderValidationError::ExpectedNoSpeechLatency);
-                    }
-                    self.pending_no_speech_latency = None;
-                    self.pending_no_speech_terminal = Some(utterance_id);
                 }
                 Ok(())
             }
@@ -556,25 +475,6 @@ impl ProviderEventValidator {
         self.terminalize(utterance_id)
     }
 
-    fn validate_no_speech_terminal(
-        &mut self,
-        event: &provider_event::Event,
-        expected: Uuid,
-    ) -> Result<(), ProviderValidationError> {
-        let provider_event::Event::UtteranceFinal(value) = event else {
-            return Err(ProviderValidationError::ExpectedNoSpeechTerminal);
-        };
-        let utterance_id = parse_uuid(&value.utterance_id)?;
-        if utterance_id != expected
-            || value.outcome != UtteranceOutcome::Dropped as i32
-            || value.final_audio_sequence.is_some()
-        {
-            return Err(ProviderValidationError::ExpectedNoSpeechTerminal);
-        }
-        self.pending_no_speech_terminal = None;
-        self.terminalize(utterance_id)
-    }
-
     fn validate_cancelled_terminal(
         &mut self,
         event: &provider_event::Event,
@@ -600,20 +500,10 @@ impl ProviderEventValidator {
         }
         self.terminal_utterances.insert(utterance_id);
         self.input_capture_ns.remove(&utterance_id);
-        self.input_complete_ns.remove(&utterance_id);
         self.last_wire_audio_sequence.remove(&utterance_id);
         self.last_playable_audio_sequence.remove(&utterance_id);
         self.cancel_pending.remove(&utterance_id);
         Ok(())
-    }
-
-    fn max_age_ms(&self) -> u64 {
-        match self.contract.mode {
-            TranslationMode::QualityFirst => 3000,
-            TranslationMode::Balanced => 2000,
-            TranslationMode::StreamingFirst => 1000,
-            TranslationMode::Unspecified => 0,
-        }
     }
 }
 
@@ -681,30 +571,30 @@ fn parse_uuid(value: &str) -> Result<Uuid, ProviderValidationError> {
     Uuid::parse_str(value).map_err(|_| ProviderValidationError::InvalidIdentifier)
 }
 
-fn safe_error_message(code: SafeErrorCode) -> &'static str {
+fn safe_error_message(code: SafeErrorCode) -> Option<&'static str> {
     match code {
-        SafeErrorCode::ProviderUnavailable => "Provider is unavailable",
-        SafeErrorCode::ModelNotLoaded => "Required model is not loaded",
-        SafeErrorCode::UnsupportedLanguagePair => "Language pair is not supported",
-        SafeErrorCode::QueueOverflow => "Provider queue limit was reached",
-        SafeErrorCode::Cancelled => "Provider operation was cancelled",
-        SafeErrorCode::NoSpeech => "No speech was detected",
-        SafeErrorCode::CloudNotEnabled => "Cloud provider is not enabled",
-        SafeErrorCode::ProviderAuthFailed => "Provider authentication failed",
-        SafeErrorCode::Unspecified => "",
+        SafeErrorCode::ProviderUnavailable => {
+            Some(CoreSafeErrorCode::ProviderUnavailable.message())
+        }
+        SafeErrorCode::UnsupportedLanguage => {
+            Some(CoreSafeErrorCode::UnsupportedLanguage.message())
+        }
+        SafeErrorCode::QueueOverflow => Some(CoreSafeErrorCode::QueueOverflow.message()),
+        SafeErrorCode::Cancelled => Some(CoreSafeErrorCode::Cancelled.message()),
+        SafeErrorCode::ProviderAuthFailed => Some(CoreSafeErrorCode::ProviderAuthFailed.message()),
+        SafeErrorCode::RateLimited => Some(CoreSafeErrorCode::RateLimited.message()),
+        SafeErrorCode::Unspecified => None,
     }
 }
 
 fn safe_health_message(code: &str) -> Option<&'static str> {
     match code {
-        "provider_unavailable" => Some("Provider is unavailable"),
-        "model_not_loaded" => Some("Required model is not loaded"),
-        "unsupported_language_pair" => Some("Language pair is not supported"),
-        "queue_overflow" => Some("Provider queue limit was reached"),
-        "cancelled" => Some("Provider operation was cancelled"),
-        "no_speech" => Some("No speech was detected"),
-        "cloud_not_enabled" => Some("Cloud provider is not enabled"),
-        "provider_auth_failed" => Some("Provider authentication failed"),
+        "provider_unavailable" => Some(CoreSafeErrorCode::ProviderUnavailable.message()),
+        "unsupported_language" => Some(CoreSafeErrorCode::UnsupportedLanguage.message()),
+        "queue_overflow" => Some(CoreSafeErrorCode::QueueOverflow.message()),
+        "cancelled" => Some(CoreSafeErrorCode::Cancelled.message()),
+        "provider_auth_failed" => Some(CoreSafeErrorCode::ProviderAuthFailed.message()),
+        "rate_limited" => Some(CoreSafeErrorCode::RateLimited.message()),
         _ => None,
     }
 }

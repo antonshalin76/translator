@@ -149,13 +149,8 @@ pub struct RoundTripPreconditions {
 #[serde(rename_all = "snake_case")]
 pub enum RoundTripCheckpoint {
     WaitingForSpeech,
-    OutgoingVad,
-    OutgoingAsrFinal,
-    OutgoingTranslationFinal,
     EnglishFirstAudio,
     VirtualPeerReinjecting,
-    IncomingAsrFinal,
-    IncomingTranslationFinal,
     RussianFirstAudio,
     Completed,
     Failed,
@@ -169,14 +164,9 @@ impl RoundTripCheckpoint {
 
     const fn next(self) -> Option<Self> {
         match self {
-            Self::WaitingForSpeech => Some(Self::OutgoingVad),
-            Self::OutgoingVad => Some(Self::OutgoingAsrFinal),
-            Self::OutgoingAsrFinal => Some(Self::OutgoingTranslationFinal),
-            Self::OutgoingTranslationFinal => Some(Self::EnglishFirstAudio),
+            Self::WaitingForSpeech => Some(Self::EnglishFirstAudio),
             Self::EnglishFirstAudio => Some(Self::VirtualPeerReinjecting),
-            Self::VirtualPeerReinjecting => Some(Self::IncomingAsrFinal),
-            Self::IncomingAsrFinal => Some(Self::IncomingTranslationFinal),
-            Self::IncomingTranslationFinal => Some(Self::RussianFirstAudio),
+            Self::VirtualPeerReinjecting => Some(Self::RussianFirstAudio),
             Self::RussianFirstAudio => Some(Self::Completed),
             Self::Completed | Self::Failed | Self::Stopped => None,
         }

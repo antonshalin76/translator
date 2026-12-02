@@ -9,26 +9,22 @@ use crate::{AudioDirection, ProviderErrorVersion};
 #[serde(rename_all = "snake_case")]
 pub enum SafeErrorCode {
     ProviderUnavailable,
-    ModelNotLoaded,
-    UnsupportedLanguagePair,
+    UnsupportedLanguage,
     QueueOverflow,
     Cancelled,
-    NoSpeech,
-    CloudNotEnabled,
     ProviderAuthFailed,
+    RateLimited,
 }
 
 impl SafeErrorCode {
     pub const fn message(self) -> &'static str {
         match self {
             Self::ProviderUnavailable => "Provider is unavailable",
-            Self::ModelNotLoaded => "Required model is not loaded",
-            Self::UnsupportedLanguagePair => "Language pair is not supported",
+            Self::UnsupportedLanguage => "Target language is not supported",
             Self::QueueOverflow => "Provider queue limit was reached",
             Self::Cancelled => "Provider operation was cancelled",
-            Self::NoSpeech => "No speech was detected",
-            Self::CloudNotEnabled => "Cloud provider is not enabled",
             Self::ProviderAuthFailed => "Provider authentication failed",
+            Self::RateLimited => "Provider rate limit was reached",
         }
     }
 }
@@ -51,13 +47,11 @@ impl<'de> Deserialize<'de> for SafeMessage {
         let candidate = String::deserialize(deserializer)?;
         let is_allowed = [
             SafeErrorCode::ProviderUnavailable,
-            SafeErrorCode::ModelNotLoaded,
-            SafeErrorCode::UnsupportedLanguagePair,
+            SafeErrorCode::UnsupportedLanguage,
             SafeErrorCode::QueueOverflow,
             SafeErrorCode::Cancelled,
-            SafeErrorCode::NoSpeech,
-            SafeErrorCode::CloudNotEnabled,
             SafeErrorCode::ProviderAuthFailed,
+            SafeErrorCode::RateLimited,
         ]
         .into_iter()
         .any(|code| code.message() == candidate);

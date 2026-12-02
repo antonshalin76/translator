@@ -1,0 +1,545 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from translator_sidecar.gemini_provider import (
+    GEMINI_INPUT_FRAME_BYTES,
+    GEMINI_LIVE_TRANSLATE_MODEL,
+    GEMINI_OUTPUT_FRAME_BYTES,
+    GeminiLiveConfig,
+)
+from translator_sidecar.gemini_runtime import GeminiLiveProvider, GeminiProviderProtocolError
+from translator_sidecar.provider_contract import (
+    AudioDirection,
+    CloseProviderSession,
+    CloseRequestReason,
+    OpenProviderSession,
+    PcmFormat,
+    PrivacySafeProviderError,
+    ProviderAudioDelta,
+    ProviderHealth,
+    ProviderId,
+    ProviderInputFrame,
+    ProviderSessionClosed,
+    ProviderState,
+    ProviderTranscriptDelta,
+    ProviderTranslationDelta,
+    SafeErrorCode,
+    SampleFormat,
+    SessionCloseReason,
+    UpdateDebugText,
+)
+
+
+class FakeLiveSession:
+    def __init__(self, incoming: list[object], *, send_error: Exception | None = None) -> None:
+        self.sent_audio: list[tuple[bytes, str]] = []
+        self._incoming = asyncio.Queue()
+        for item in incoming:
+            self._incoming.put_nowait(item)
+        self._send_error = send_error
+        self.closed = False
+
+    def push(self, item: object) -> None:
+        self._incoming.put_nowait(item)
+
+    async def send_realtime_input(self, *, audio) -> None:
+        if self._send_error is not None:
+            raise self._send_error
+        self.sent_audio.append((audio.data, audio.mime_type))
+
+    async def receive(self) -> AsyncIterator[object]:
+        while not self.closed:
+            item = await self._incoming.get()
+            if item is _STOP:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+
+_STOP = object()
+
+
+def make_open_request(
+    *,
+    target_language_code: str = "en",
+    debug_text_enabled: bool = False,
+) -> OpenProviderSession:
+    return OpenProviderSession(
+        session_id=uuid4(),
+        provider_id=ProviderId.GEMINI,
+        model_id=GEMINI_LIVE_TRANSLATE_MODEL,
+        direction_id=AudioDirection.MICROPHONE,
+        target_language_code=target_language_code,
+        echo_target_language=False,
+        requested_input_format=PcmFormat(
+            sample_rate_hz=16_000,
+            channels=1,
+            sample_format=SampleFormat.S16LE,
+            frame_duration_ms=20,
+        ),
+        requested_output_format=PcmFormat(
+            sample_rate_hz=24_000,
+            channels=1,
+            sample_format=SampleFormat.S16LE,
+            frame_duration_ms=20,
+        ),
+        debug_text_enabled=debug_text_enabled,
+    )
+
+
+def make_input_frame(
+    req: OpenProviderSession,
+    stream_id,
+    utterance_id,
+    seq: int,
+    *,
+    end_of_utterance: bool = False,
+) -> ProviderInputFrame:
+    return ProviderInputFrame(
+        session_id=req.session_id,
+        direction_id=req.direction_id,
+        stream_id=stream_id,
+        utterance_id=utterance_id,
+        sequence=seq,
+        capture_monotonic_ns=1_000 + seq * 20_000_000,
+        sample_rate_hz=16_000,
+        channels=1,
+        sample_format=SampleFormat.S16LE,
+        frame_duration_ms=20,
+        target_language_code=req.target_language_code,
+        pcm=b"\x01\x02" * (GEMINI_INPUT_FRAME_BYTES // 2),
+        end_of_utterance=end_of_utterance,
+    )
+
+
+def test_missing_api_key_fails_closed_without_leaking_secrets() -> None:
+    async def run() -> None:
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "   "},
+        )
+        req = make_open_request()
+        published: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            published.append(batch)
+            commit()
+
+        with pytest.raises(GeminiProviderProtocolError, match="provider_auth_failed"):
+            await provider.open_session(req, publish)
+        assert published == []
+
+    asyncio.run(run())
+
+
+def test_continuous_streaming_batches_input_and_chunks_large_output_bursts() -> None:
+    async def run() -> None:
+        # 40 output frames in one burst -> must be published in <= 16-frame chunks!
+        burst_bytes = b"\x33" * (GEMINI_OUTPUT_FRAME_BYTES * 40)
+        fake_session = FakeLiveSession(
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=burst_bytes))]
+                        ),
+                        input_transcription=SimpleNamespace(text="should be hidden"),
+                        output_transcription=SimpleNamespace(text="should be hidden"),
+                    )
+                )
+            ]
+        )
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            assert api_key == "AIzaFakeSecretNeverLogged"
+            yield fake_session
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=100, publish_batch_frames=16),
+            environ={"GEMINI_API_KEY": "AIzaFakeSecretNeverLogged"},
+            session_factory=factory,
+        )
+        req = make_open_request(debug_text_enabled=False)
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        opened, health = await provider.open_session(req, publish)
+        assert opened.capabilities.cloud_egress is True
+        assert health.state is ProviderState.READY
+
+        stream_id = uuid4()
+        utterance_id = uuid4()
+        # Submit 5 frames = 100ms -> triggers 1 batched send_realtime_input
+        for seq in range(5):
+            await provider.submit_frame(make_input_frame(req, stream_id, utterance_id, seq))
+
+        await asyncio.sleep(0.05)
+        assert len(fake_session.sent_audio) == 1
+        assert len(fake_session.sent_audio[0][0]) == GEMINI_INPUT_FRAME_BYTES * 5
+        assert fake_session.sent_audio[0][1] == "audio/pcm;rate=16000"
+
+        # Wait for output burst to publish in chunks <= 16 frames
+        for _ in range(20):
+            audio_batches = [b for b in batches if any(isinstance(e, ProviderAudioDelta) for e in b)]
+            if sum(len(b) for b in audio_batches) == 40:
+                break
+            await asyncio.sleep(0.02)
+
+        audio_batches = [b for b in batches if any(isinstance(e, ProviderAudioDelta) for e in b)]
+        assert sum(len(b) for b in audio_batches) == 40
+        assert all(len(b) <= 16 for b in audio_batches)
+        assert not any(
+            isinstance(e, (ProviderTranscriptDelta, ProviderTranslationDelta))
+            for b in batches
+            for e in b
+        )
+
+        # Toggle debug_text mid-session and push transcription
+        await provider.update_debug_text(UpdateDebugText(session_id=req.session_id, enabled=True))
+        fake_session.push(
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    input_transcription=SimpleNamespace(text="Привет"),
+                    output_transcription=SimpleNamespace(text="Hello"),
+                )
+            )
+        )
+        await asyncio.sleep(0.05)
+        text_events = [
+            e
+            for b in batches
+            for e in b
+            if isinstance(e, (ProviderTranscriptDelta, ProviderTranslationDelta))
+        ]
+        assert [e.text for e in text_events] == ["Привет", "Hello"]
+
+        fake_session.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+        closed_events = [
+            e for b in batches for e in b if isinstance(e, ProviderSessionClosed)
+        ]
+        assert len(closed_events) == 1
+        assert closed_events[0].reason is SessionCloseReason.USER_STOP
+        # Secret never leaks into any published event
+        assert "AIzaFakeSecretNeverLogged" not in repr(batches)
+
+    asyncio.run(run())
+
+
+def test_go_away_reconnects_with_resumption_handle_and_falls_back_cold() -> None:
+    async def run() -> None:
+        connect_handles: list[str | None] = []
+        session1 = FakeLiveSession(
+            [
+                SimpleNamespace(
+                    session_resumption_update=SimpleNamespace(
+                        new_handle="resume-token-1", resumable=True
+                    )
+                ),
+                SimpleNamespace(go_away=SimpleNamespace(time_left="1s")),
+                _STOP,
+            ]
+        )
+        session3 = FakeLiveSession(
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(
+                                    inline_data=SimpleNamespace(
+                                        data=b"\x55" * GEMINI_OUTPUT_FRAME_BYTES
+                                    )
+                                )
+                            ]
+                        )
+                    )
+                )
+            ]
+        )
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            connect_handles.append(resumption_handle)
+            if len(connect_handles) == 1:
+                yield session1
+            elif len(connect_handles) == 2:
+                # Resumption connect fails -> must immediately fall back to cold handle=None
+                raise RuntimeError("stale resumption handle")
+            else:
+                yield session3
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(reconnect_backoff_base_s=0.01),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request()
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        await provider.open_session(req, publish)
+        for _ in range(30):
+            if any(isinstance(e, ProviderAudioDelta) for b in batches for e in b):
+                break
+            await asyncio.sleep(0.02)
+
+        assert connect_handles == [None, "resume-token-1", None]
+        health_states = [
+            e.state for b in batches for e in b if isinstance(e, ProviderHealth)
+        ]
+        assert ProviderState.RESTARTING in health_states
+        assert ProviderState.READY in health_states
+
+        session3.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_auth_error_during_stream_is_terminal_and_not_retried() -> None:
+    async def run() -> None:
+        attempts = 0
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            nonlocal attempts
+            attempts += 1
+            yield FakeLiveSession([RuntimeError("401 UNAUTHENTICATED")])
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(reconnect_backoff_base_s=0.01),
+            environ={"GEMINI_API_KEY": "AIzaBadKey"},
+            session_factory=factory,
+        )
+        req = make_open_request()
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        await provider.open_session(req, publish)
+        for _ in range(30):
+            if any(isinstance(e, ProviderSessionClosed) for b in batches for e in b):
+                break
+            await asyncio.sleep(0.02)
+
+        assert attempts == 1
+        errors = [e for b in batches for e in b if isinstance(e, PrivacySafeProviderError)]
+        assert len(errors) == 1
+        assert errors[0].code is SafeErrorCode.PROVIDER_AUTH_FAILED
+        closed = [e for b in batches for e in b if isinstance(e, ProviderSessionClosed)]
+        assert closed[0].reason is SessionCloseReason.PROVIDER_FAILURE
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_initial_connect_failure_fails_open_session_closed_and_cleans_up() -> None:
+    async def run() -> None:
+        @asynccontextmanager
+        async def failing_factory(req, api_key, resumption_handle):
+            raise RuntimeError("401 UNAUTHENTICATED bad key")
+            yield  # pragma: no cover
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaBad"},
+            session_factory=failing_factory,
+        )
+        req = make_open_request()
+        published: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            published.append(batch)
+            commit()
+
+        with pytest.raises(GeminiProviderProtocolError, match="provider_auth_failed"):
+            await provider.open_session(req, publish)
+        assert published == []
+        assert req.session_id not in provider._sessions
+
+    asyncio.run(run())
+
+
+def test_dynamic_stream_and_utterance_ids_follow_submitted_frame() -> None:
+    async def run() -> None:
+        fake_session = FakeLiveSession([])
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            yield fake_session
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request(debug_text_enabled=True)
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        await provider.open_session(req, publish)
+        real_stream_id = uuid4()
+        real_utterance_id = uuid4()
+        assert real_stream_id != req.session_id
+        assert real_utterance_id != req.session_id
+
+        await provider.submit_frame(make_input_frame(req, real_stream_id, real_utterance_id, 0))
+        fake_session.push(
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(
+                                inline_data=SimpleNamespace(data=b"\x44" * GEMINI_OUTPUT_FRAME_BYTES)
+                            )
+                        ]
+                    ),
+                    input_transcription=SimpleNamespace(text="тест"),
+                    output_transcription=SimpleNamespace(text="test"),
+                )
+            )
+        )
+        for _ in range(30):
+            if any(isinstance(e, ProviderAudioDelta) for b in batches for e in b):
+                break
+            await asyncio.sleep(0.02)
+
+        emitted = [e for b in batches for e in b]
+        audio = [e for e in emitted if isinstance(e, ProviderAudioDelta)]
+        transcripts = [e for e in emitted if isinstance(e, ProviderTranscriptDelta)]
+        translations = [e for e in emitted if isinstance(e, ProviderTranslationDelta)]
+        assert len(audio) == 1
+        assert audio[0].stream_id == real_stream_id
+        assert audio[0].utterance_id == real_utterance_id
+        assert transcripts[0].stream_id == real_stream_id
+        assert transcripts[0].utterance_id == real_utterance_id
+        assert translations[0].stream_id == real_stream_id
+        assert translations[0].utterance_id == real_utterance_id
+
+        fake_session.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_receiver_continues_across_multiple_turn_complete_cycles_without_reconnecting() -> None:
+    async def run() -> None:
+        connect_count = 0
+
+        class MultiTurnLiveSession:
+            def __init__(self) -> None:
+                self._turns = [
+                    [
+                        SimpleNamespace(
+                            server_content=SimpleNamespace(
+                                model_turn=SimpleNamespace(
+                                    parts=[
+                                        SimpleNamespace(
+                                            inline_data=SimpleNamespace(
+                                                data=b"\x11" * GEMINI_OUTPUT_FRAME_BYTES
+                                            )
+                                        )
+                                    ]
+                                ),
+                                turn_complete=True,
+                            )
+                        )
+                    ],
+                    [
+                        SimpleNamespace(
+                            server_content=SimpleNamespace(
+                                model_turn=SimpleNamespace(
+                                    parts=[
+                                        SimpleNamespace(
+                                            inline_data=SimpleNamespace(
+                                                data=b"\x22" * GEMINI_OUTPUT_FRAME_BYTES
+                                            )
+                                        )
+                                    ]
+                                ),
+                                turn_complete=True,
+                            )
+                        )
+                    ],
+                ]
+                self._gate = asyncio.Event()
+
+            async def send_realtime_input(self, *, audio) -> None:
+                return None
+
+            async def receive(self):
+                if self._turns:
+                    for item in self._turns.pop(0):
+                        yield item
+                    return
+                await self._gate.wait()
+
+            def release(self) -> None:
+                self._gate.set()
+
+        live = MultiTurnLiveSession()
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            nonlocal connect_count
+            connect_count += 1
+            yield live
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request()
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        await provider.open_session(req, publish)
+        for _ in range(30):
+            if sum(1 for b in batches for e in b if isinstance(e, ProviderAudioDelta)) == 2:
+                break
+            await asyncio.sleep(0.02)
+
+        audio = [e for b in batches for e in b if isinstance(e, ProviderAudioDelta)]
+        assert len(audio) == 2
+        assert connect_count == 1
+
+        live.release()
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())

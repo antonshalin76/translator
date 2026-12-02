@@ -20,8 +20,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 use translator_audio::{GraphHealth, RoutingSafeError, RoutingState};
 
 use crate::{
-    AudioMixPatch, AudioMixState, ControlToken, DirectionPatch, LatencyPolicyPatch, ProviderPatch,
-    RuntimeEvent, RuntimeMutationError, RuntimeSnapshot, RuntimeStore, VoiceProfilePatch,
+    AudioMixPatch, AudioMixState, ControlToken, DirectionPatch, RuntimeEvent, RuntimeMutationError,
+    RuntimeSnapshot, RuntimeStore,
 };
 
 const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -198,10 +198,7 @@ pub fn build_router_with_controllers(
         .route("/v1/translation/start", post(start_translation))
         .route("/v1/translation/stop", post(stop_translation))
         .route("/v1/directions", patch(patch_direction))
-        .route("/v1/provider", patch(patch_provider))
         .route("/v1/audio-mix", patch(patch_audio_mix))
-        .route("/v1/latency-policy", patch(patch_latency_policy))
-        .route("/v1/voice-profiles", patch(patch_voice_profile))
         .route("/v1/debug-capture", patch(patch_debug_capture))
         .route("/v1/debug-text", patch(patch_debug_text))
         .route("/v1/routes/manual-override", post(manual_route_override))
@@ -380,33 +377,32 @@ async fn patch_debug_text(
     Json(state.store.snapshot())
 }
 
+fn mutation_error_response(error: RuntimeMutationError) -> axum::response::Response {
+    match error {
+        RuntimeMutationError::InvalidTargetLanguage => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_target_language").into_response()
+        }
+        RuntimeMutationError::DebugCaptureUnavailable => {
+            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_unavailable")
+                .into_response()
+        }
+        RuntimeMutationError::DebugCaptureStopped(_) => {
+            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_stopped")
+                .into_response()
+        }
+        RuntimeMutationError::InvalidAudioMixVolume => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume").into_response()
+        }
+    }
+}
+
 async fn patch_debug_capture(
     State(state): State<ApiState>,
     Json(patch): Json<EnabledPatch>,
 ) -> axum::response::Response {
     match state.store.set_debug_capture_enabled(patch.enabled) {
         Ok(()) => Json(state.store.snapshot()).into_response(),
-        Err(RuntimeMutationError::DebugCaptureUnavailable) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_unavailable")
-                .into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureStopped(_)) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_stopped")
-                .into_response()
-        }
-        Err(RuntimeMutationError::InvalidLanguagePair) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_language_pair").into_response()
-        }
-        Err(RuntimeMutationError::VoiceLanguageMismatch) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "voice_language_mismatch").into_response()
-        }
-        Err(RuntimeMutationError::CloudProviderOptInRequired) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "cloud_provider_opt_in_required")
-                .into_response()
-        }
-        Err(RuntimeMutationError::InvalidAudioMixVolume) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume").into_response()
-        }
+        Err(error) => mutation_error_response(error),
     }
 }
 
@@ -444,57 +440,7 @@ async fn patch_direction(
             }
             Json(state.store.snapshot()).into_response()
         }
-        Err(RuntimeMutationError::InvalidLanguagePair) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_language_pair").into_response()
-        }
-        Err(RuntimeMutationError::VoiceLanguageMismatch) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "voice_language_mismatch").into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureUnavailable) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_unavailable")
-                .into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureStopped(_)) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_stopped")
-                .into_response()
-        }
-        Err(RuntimeMutationError::CloudProviderOptInRequired) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "cloud_provider_opt_in_required")
-                .into_response()
-        }
-        Err(RuntimeMutationError::InvalidAudioMixVolume) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume").into_response()
-        }
-    }
-}
-
-async fn patch_provider(
-    State(state): State<ApiState>,
-    Json(patch): Json<ProviderPatch>,
-) -> axum::response::Response {
-    match state.store.set_provider(patch) {
-        Ok(()) => Json(state.store.snapshot()).into_response(),
-        Err(RuntimeMutationError::CloudProviderOptInRequired) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "cloud_provider_opt_in_required")
-                .into_response()
-        }
-        Err(RuntimeMutationError::InvalidLanguagePair) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_language_pair").into_response()
-        }
-        Err(RuntimeMutationError::VoiceLanguageMismatch) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "voice_language_mismatch").into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureUnavailable) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_unavailable")
-                .into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureStopped(_)) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_stopped")
-                .into_response()
-        }
-        Err(RuntimeMutationError::InvalidAudioMixVolume) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume").into_response()
-        }
+        Err(error) => mutation_error_response(error),
     }
 }
 
@@ -504,33 +450,7 @@ async fn patch_audio_mix(
 ) -> axum::response::Response {
     let volumes = match state.store.set_audio_mix(patch) {
         Ok(volumes) => volumes,
-        Err(RuntimeMutationError::InvalidAudioMixVolume) => {
-            return ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume")
-                .into_response();
-        }
-        Err(RuntimeMutationError::InvalidLanguagePair) => {
-            return ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_language_pair")
-                .into_response();
-        }
-        Err(RuntimeMutationError::VoiceLanguageMismatch) => {
-            return ProblemDetails::new(StatusCode::BAD_REQUEST, "voice_language_mismatch")
-                .into_response();
-        }
-        Err(RuntimeMutationError::CloudProviderOptInRequired) => {
-            return ProblemDetails::new(StatusCode::BAD_REQUEST, "cloud_provider_opt_in_required")
-                .into_response();
-        }
-        Err(RuntimeMutationError::DebugCaptureUnavailable) => {
-            return ProblemDetails::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "debug_capture_unavailable",
-            )
-            .into_response();
-        }
-        Err(RuntimeMutationError::DebugCaptureStopped(_)) => {
-            return ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_stopped")
-                .into_response();
-        }
+        Err(error) => return mutation_error_response(error),
     };
     if let Some(controller) = state.audio_mix {
         match tokio::task::spawn_blocking(move || controller.apply(volumes)).await {
@@ -548,72 +468,6 @@ async fn patch_audio_mix(
         }
     }
     Json(state.store.snapshot()).into_response()
-}
-
-async fn patch_latency_policy(
-    State(state): State<ApiState>,
-    Json(patch): Json<LatencyPolicyPatch>,
-) -> Json<RuntimeSnapshot> {
-    state.store.set_latency_policy(patch);
-    Json(state.store.snapshot())
-}
-
-async fn patch_voice_profile(
-    State(state): State<ApiState>,
-    Json(patch): Json<VoiceProfilePatch>,
-) -> axum::response::Response {
-    let was_running = state.store.snapshot().translation_running;
-    match state.store.set_voice_profile(patch) {
-        Ok(()) => {
-            if was_running {
-                let Some(controller) = state.translation else {
-                    return ProblemDetails::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "translation_controller_unavailable",
-                    )
-                    .into_response();
-                };
-                let snapshot = state.store.snapshot();
-                match tokio::task::spawn_blocking(move || controller.reconfigure(snapshot)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        state.store.set_translation_running(false);
-                        return ProblemDetails::new(error.status, error.code).into_response();
-                    }
-                    Err(_) => {
-                        state.store.set_translation_running(false);
-                        return ProblemDetails::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "translation_controller_failed",
-                        )
-                        .into_response();
-                    }
-                }
-            }
-            Json(state.store.snapshot()).into_response()
-        }
-        Err(RuntimeMutationError::VoiceLanguageMismatch) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "voice_language_mismatch").into_response()
-        }
-        Err(RuntimeMutationError::InvalidLanguagePair) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_language_pair").into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureUnavailable) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_unavailable")
-                .into_response()
-        }
-        Err(RuntimeMutationError::DebugCaptureStopped(_)) => {
-            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_stopped")
-                .into_response()
-        }
-        Err(RuntimeMutationError::CloudProviderOptInRequired) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "cloud_provider_opt_in_required")
-                .into_response()
-        }
-        Err(RuntimeMutationError::InvalidAudioMixVolume) => {
-            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume").into_response()
-        }
-    }
 }
 
 async fn manual_route_override(

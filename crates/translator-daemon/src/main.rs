@@ -20,9 +20,8 @@ use translator_daemon::{
     ApiControllers, ApiLimits, AudioMixController, AudioMixState, AudioOperationGate,
     AudioOperationState, ControlToken, DebugCaptureLimits, DebugCaptureStore, DuplexRuntimeHandle,
     ManualRouteController, ProcessDuplexConfig, ProcessDuplexRunner, RoundTripController,
-    RoundTripProcessRunner, RoundTripRuntimeHandle, RuntimeLatencyObserver, RuntimeLease,
-    RuntimeSnapshot, RuntimeStore, TranslationController, build_router_with_controllers,
-    validate_listen_address,
+    RoundTripProcessRunner, RoundTripRuntimeHandle, RuntimeLease, RuntimeSnapshot, RuntimeStore,
+    TranslationController, build_router_with_controllers, validate_listen_address,
 };
 
 const SPEAKER_ORIGINAL_LOOPBACK: &str = "loopback-speaker-original";
@@ -752,10 +751,7 @@ async fn main() -> ExitCode {
     let duplex_config = build_duplex_config(lease.token_path());
     let translation = duplex_config.clone().map(|config| {
         Arc::new(DuplexRuntimeHandle::with_runner_and_gate(
-            Arc::new(ProcessDuplexRunner::with_observer(
-                config,
-                Arc::new(RuntimeLatencyObserver::new(store.clone())),
-            )),
+            Arc::new(ProcessDuplexRunner::with_store(config, store.clone())),
             operation_gate.clone(),
         ))
     });
@@ -819,13 +815,8 @@ async fn main() -> ExitCode {
         store.snapshot().self_test.status.checkpoint,
         Some(
             translator_daemon::RoundTripCheckpoint::WaitingForSpeech
-                | translator_daemon::RoundTripCheckpoint::OutgoingVad
-                | translator_daemon::RoundTripCheckpoint::OutgoingAsrFinal
-                | translator_daemon::RoundTripCheckpoint::OutgoingTranslationFinal
                 | translator_daemon::RoundTripCheckpoint::EnglishFirstAudio
                 | translator_daemon::RoundTripCheckpoint::VirtualPeerReinjecting
-                | translator_daemon::RoundTripCheckpoint::IncomingAsrFinal
-                | translator_daemon::RoundTripCheckpoint::IncomingTranslationFinal
                 | translator_daemon::RoundTripCheckpoint::RussianFirstAudio
         )
     ) && let Some(controller) = round_trip.as_ref()
@@ -998,7 +989,6 @@ async fn watcher_loop(
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_latency_epoch = 0;
     loop {
         interval.tick().await;
         let controller = controller.clone();
@@ -1016,13 +1006,6 @@ async fn watcher_loop(
         .is_err()
         {
             tracing::error!(event = "watcher_task_failed", code = "join_failed");
-        }
-        let now_ms = store.monotonic_ms();
-        let epoch_end = (now_ms / 60_000) * 60_000;
-        if epoch_end > last_latency_epoch {
-            store.evaluate_latency_epoch(translator_core::AudioDirection::Microphone, epoch_end);
-            store.evaluate_latency_epoch(translator_core::AudioDirection::Speaker, epoch_end);
-            last_latency_epoch = epoch_end;
         }
     }
 }

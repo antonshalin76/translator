@@ -1,12 +1,4 @@
-use std::{
-    collections::HashSet,
-    env,
-    ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
-    process::Stdio,
-    thread,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, thread, time::Duration};
 
 use rustix::{
     io::Errno,
@@ -26,10 +18,6 @@ const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const START_RETRY_BASE: Duration = Duration::from_millis(50);
 pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
-const CUDA_COMPAT_LIBRARY_DIRS: [&str; 2] = [
-    "/usr/local/lib/ollama/cuda_v12",
-    "/home/anton/Source/uncle-freud-bot/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib",
-];
 
 pub struct ProcessSidecarRuntime {
     python: PathBuf,
@@ -91,9 +79,6 @@ impl ProcessSidecarRuntime {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        if let Some(library_path) = sidecar_library_path() {
-            command.env("LD_LIBRARY_PATH", library_path);
-        }
         let child = command.spawn().map_err(|_| SupervisorError::StartFailed)?;
         self.process_group_id = child.id();
         self.child = Some(child);
@@ -144,38 +129,6 @@ impl ProcessSidecarRuntime {
         self.process_group_id = None;
         Ok(ChildState::Reaped)
     }
-}
-
-fn sidecar_library_path() -> Option<OsString> {
-    merge_library_paths(
-        env::var_os("LD_LIBRARY_PATH").as_deref(),
-        CUDA_COMPAT_LIBRARY_DIRS
-            .iter()
-            .map(Path::new)
-            .filter(|path| path.is_dir()),
-    )
-}
-
-fn merge_library_paths<'a>(
-    existing: Option<&OsStr>,
-    prepended: impl IntoIterator<Item = &'a Path>,
-) -> Option<OsString> {
-    let mut seen = HashSet::new();
-    let mut paths = Vec::new();
-    for path in prepended {
-        let owned = path.to_path_buf();
-        if seen.insert(owned.clone()) {
-            paths.push(owned);
-        }
-    }
-    for path in existing.into_iter().flat_map(env::split_paths) {
-        if seen.insert(path.clone()) {
-            paths.push(path);
-        }
-    }
-    (!paths.is_empty())
-        .then(|| env::join_paths(paths).ok())
-        .flatten()
 }
 
 impl SidecarRuntime for ProcessSidecarRuntime {
@@ -352,21 +305,5 @@ async fn wait_for_group_disappearance(
             return Ok(false);
         }
         tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cuda_compat_paths_precede_and_deduplicate_existing_library_path() {
-        let value = merge_library_paths(
-            Some(OsStr::new("/usr/lib:/cuda")),
-            [Path::new("/cuda"), Path::new("/cudnn")],
-        )
-        .expect("merged library path");
-
-        assert_eq!(value, OsStr::new("/cuda:/cudnn:/usr/lib"));
     }
 }

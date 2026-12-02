@@ -2,11 +2,49 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
-from typing import Literal, TypedDict
+from typing import Annotated, Literal, TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+DEFAULT_GEMINI_MODEL_ID = "gemini-3.5-live-translate-preview"
+
+_BCP47_TARGET_PATTERN = re.compile(r"^[a-z]{2,3}(?:-[A-Z]{2})?$")
+
+SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
+    "en",
+    "ru",
+    "de",
+    "es",
+    "fr",
+    "it",
+    "pt",
+    "pl",
+    "uk",
+    "tr",
+    "zh",
+    "ja",
+    "ko",
+    "ar",
+    "hi",
+    "nl",
+    "sv",
+    "cs",
+    "he",
+    "vi",
+)
+
+
+def validate_target_language_code(value: str) -> str:
+    """Validate canonical BCP-47 target language code (e.g. 'en', 'ru', 'pt-BR')."""
+    if not isinstance(value, str) or _BCP47_TARGET_PATTERN.fullmatch(value) is None:
+        raise ValueError("invalid BCP-47 target language code")
+    return value
+
+
+TargetLanguageCode = Annotated[str, AfterValidator(validate_target_language_code)]
 
 
 class ContractModel(BaseModel):
@@ -18,66 +56,31 @@ class AudioDirection(str, Enum):
     SPEAKER = "speaker"
 
 
-class TranslationMode(str, Enum):
-    QUALITY_FIRST = "quality_first"
-    BALANCED = "balanced"
-    STREAMING_FIRST = "streaming_first"
-
-
-class Language(str, Enum):
-    RU = "ru"
-    EN = "en"
-
-
-class VoiceGender(str, Enum):
-    MALE = "male"
-    FEMALE = "female"
-
-
-class VoiceEngine(str, Enum):
-    PIPER = "piper"
-    SILERO = "silero"
-    OPENAI = "openai"
-
-
 class SampleFormat(str, Enum):
     S16LE = "s16le"
 
 
 class ProviderId(str, Enum):
-    LOCAL = "local"
-    OPENAI = "openai"
+    GEMINI = "gemini"
 
 
 class SafeErrorCode(str, Enum):
     PROVIDER_UNAVAILABLE = "provider_unavailable"
-    MODEL_NOT_LOADED = "model_not_loaded"
-    UNSUPPORTED_LANGUAGE_PAIR = "unsupported_language_pair"
+    UNSUPPORTED_LANGUAGE = "unsupported_language"
     QUEUE_OVERFLOW = "queue_overflow"
     CANCELLED = "cancelled"
-    NO_SPEECH = "no_speech"
-    CLOUD_NOT_ENABLED = "cloud_not_enabled"
     PROVIDER_AUTH_FAILED = "provider_auth_failed"
+    RATE_LIMITED = "rate_limited"
 
 
 SAFE_ERROR_MESSAGES: dict[SafeErrorCode, str] = {
     SafeErrorCode.PROVIDER_UNAVAILABLE: "Provider is unavailable",
-    SafeErrorCode.MODEL_NOT_LOADED: "Required model is not loaded",
-    SafeErrorCode.UNSUPPORTED_LANGUAGE_PAIR: "Language pair is not supported",
+    SafeErrorCode.UNSUPPORTED_LANGUAGE: "Target language is not supported",
     SafeErrorCode.QUEUE_OVERFLOW: "Provider queue limit was reached",
     SafeErrorCode.CANCELLED: "Provider operation was cancelled",
-    SafeErrorCode.NO_SPEECH: "No speech was detected",
-    SafeErrorCode.CLOUD_NOT_ENABLED: "Cloud provider is not enabled",
     SafeErrorCode.PROVIDER_AUTH_FAILED: "Provider authentication failed",
+    SafeErrorCode.RATE_LIMITED: "Provider rate limit was reached",
 }
-
-
-class VoiceProfile(ContractModel):
-    language: Language
-    gender: VoiceGender
-    engine: VoiceEngine
-    model_path: str | None = None
-    provider_voice_id: str | None = None
 
 
 class PcmFormat(ContractModel):
@@ -93,13 +96,12 @@ class OpenProviderSession(ContractModel):
     )
     session_id: UUID
     provider_id: ProviderId
+    model_id: str = DEFAULT_GEMINI_MODEL_ID
     direction_id: AudioDirection
-    source_language: Language
-    target_language: Language
-    mode: TranslationMode
+    target_language_code: TargetLanguageCode
+    echo_target_language: bool = False
     requested_input_format: PcmFormat
     requested_output_format: PcmFormat
-    voice_profile: VoiceProfile
     debug_text_enabled: bool = False
 
 
@@ -201,11 +203,9 @@ class ProviderInputFrame(ContractModel):
     channels: Literal[1, 2]
     sample_format: Literal[SampleFormat.S16LE]
     frame_duration_ms: Literal[20, 40, 60, 80, 100]
-    source_language: Language
-    target_language: Language
-    mode: TranslationMode
+    target_language_code: TargetLanguageCode
     pcm: bytes
-    end_of_utterance: bool
+    end_of_utterance: bool = False
 
 
 class ProviderAudioDelta(ContractModel):
@@ -293,9 +293,6 @@ class ProviderState(str, Enum):
 
 
 class ModelKind(str, Enum):
-    ASR = "asr"
-    MT = "mt"
-    TTS = "tts"
     SPEECH_TO_SPEECH = "speech_to_speech"
 
 
@@ -307,8 +304,6 @@ class ModelState(str, Enum):
 
 
 class ComputeDevice(str, Enum):
-    CUDA = "cuda"
-    CPU = "cpu"
     CLOUD = "cloud"
 
 
@@ -374,21 +369,6 @@ class ProviderLatency(ContractModel):
     mt_first_text_ms: int | None = Field(default=None, ge=0)
     tts_first_audio_ms: int | None = Field(default=None, ge=0)
     provider_total_ms: int | None = Field(default=None, ge=0)
-
-
-class LatencyPolicyState(ContractModel):
-    direction_id: AudioDirection
-    current_mode: TranslationMode
-    rolling_window_seconds: Literal[60] = 60
-    minimum_samples: Literal[20] = 20
-    degrade_after_consecutive_windows: Literal[2] = 2
-    recover_after_consecutive_windows: Literal[5] = 5
-    cooldown_seconds_after_change: Literal[120] = 120
-    p95_first_audio_ms: int = Field(ge=0)
-    p95_last_audio_ms: int = Field(ge=0)
-    p95_queue_lag_ms: int = Field(ge=0)
-    last_mode_change_at: str | None = None
-    reason: str | None = None
 
 
 class PrivacySafeProviderError(ContractModel):

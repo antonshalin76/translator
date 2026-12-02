@@ -4,7 +4,6 @@ mod api;
 mod audio_operation_gate;
 mod debug;
 mod direction_session;
-mod latency;
 mod process_sidecar;
 mod provider_audio_watchdog;
 mod queues;
@@ -33,10 +32,9 @@ pub use direction_session::{
     DirectionEffect, DirectionRuntimeConfig, DirectionSession, DirectionSessionError,
     DirectionWatchdogEffect, SafeProviderErrorCode, TerminalOutcome,
 };
-pub use latency::{DuplexLatencyPolicy, LatencySample, LatencyTransition, LatencyTransitionReason};
 pub use process_sidecar::{GRACEFUL_SHUTDOWN_TIMEOUT, ProcessSidecarRuntime};
 pub use provider_audio_watchdog::{
-    CANCEL_FINAL_TIMEOUT, INTER_AUDIO_DELTA_TIMEOUT, ProviderAudioWatchdog,
+    CANCEL_FINAL_TIMEOUT, MAX_RECEIVE_BUFFERED_MS, ProviderAudioWatchdog,
     ProviderStreamCoordinator, ProviderStreamCoordinatorError, WatchdogAction, WatchdogError,
 };
 pub use queues::{DaemonQueues, QueueConsumeResult, QueueKind, QueuePushResult, QueueState};
@@ -56,9 +54,8 @@ pub use round_trip_runtime::{
 };
 pub(crate) use runtime_state::RuntimeEvent;
 pub use runtime_state::{
-    AudioMixPatch, AudioMixState, DirectionPatch, DirectionState, LatencyPolicyPatch,
-    ProviderPatch, RoundTripSelfTestState, RuntimeMutationError, RuntimeSnapshot, RuntimeStore,
-    VoiceProfilePatch,
+    AudioMixPatch, AudioMixState, DebugTextSnapshot, DirectionPatch, DirectionState,
+    RoundTripSelfTestState, RuntimeMutationError, RuntimeSnapshot, RuntimeStore,
 };
 pub use secure_state::{ControlToken, RuntimeLease, SecureRuntimeError, SecureRuntimeErrorCode};
 pub use sidecar_runtime::{
@@ -71,6 +68,5 @@ pub use sidecar_supervisor::{
 pub use translation_runtime::{
     ActiveDuplexRuntime, DuplexAudioTargets, DuplexRunner, DuplexRuntimeError, DuplexRuntimeEvent,
     DuplexRuntimeHandle, DuplexRuntimeObserver, ProcessDuplexConfig, ProcessDuplexRunner,
-    RuntimeLatencyObserver, TASK7_BRIDGE_SCHEMA_VERSION, Task7BridgeEvent, Task7BridgeFailureStage,
     resolve_duplex_audio_targets,
 };

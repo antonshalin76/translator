@@ -636,15 +636,9 @@ struct ObserverState {
     incoming_utterance: Option<Uuid>,
     outgoing_onset_ns: Option<u64>,
     incoming_onset_ns: Option<u64>,
-    outgoing_transcript_final: bool,
-    outgoing_translation_final: bool,
     outgoing_first_audio: bool,
-    outgoing_completed: bool,
     incoming_enabled: bool,
-    incoming_transcript_final: bool,
-    incoming_translation_final: bool,
     incoming_first_audio: bool,
-    incoming_completed: bool,
     incoming_terminal: bool,
     incoming_playback_audible_until_ns: u64,
 }
@@ -672,15 +666,9 @@ impl ProgressObserver {
                 incoming_utterance: None,
                 outgoing_onset_ns: None,
                 incoming_onset_ns: None,
-                outgoing_transcript_final: false,
-                outgoing_translation_final: false,
                 outgoing_first_audio: false,
-                outgoing_completed: false,
                 incoming_enabled: false,
-                incoming_transcript_final: false,
-                incoming_translation_final: false,
                 incoming_first_audio: false,
-                incoming_completed: false,
                 incoming_terminal: false,
                 incoming_playback_audible_until_ns: 0,
             }),
@@ -759,6 +747,7 @@ impl ProgressObserver {
         &self,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), RoundTripProcessError> {
+        const INCOMING_SILENCE_SETTLE: Duration = Duration::from_millis(800);
         let mut receiver = self.incoming_terminal_receiver();
         loop {
             if *receiver.borrow() {
@@ -770,11 +759,32 @@ impl ProgressObserver {
             ) {
                 return Err(RoundTripProcessError::Progress);
             }
+            let deadline_ns = {
+                let state = lock_recovering(&self.state);
+                state.incoming_playback_audible_until_ns
+            };
+            let wait_idle = async {
+                let target_ns =
+                    deadline_ns.saturating_add(INCOMING_SILENCE_SETTLE.as_nanos() as u64);
+                let remaining_ns = target_ns.saturating_sub(monotonic_ns());
+                tokio::time::sleep(Duration::from_nanos(remaining_ns)).await;
+            };
             tokio::select! {
                 _ = wait_for_stop(stop) => return Err(RoundTripProcessError::Stopped),
                 changed = receiver.changed() => {
                     if changed.is_err() {
                         return Err(RoundTripProcessError::Progress);
+                    }
+                }
+                _ = wait_idle => {
+                    let mut state = lock_recovering(&self.state);
+                    let target_ns = state
+                        .incoming_playback_audible_until_ns
+                        .saturating_add(INCOMING_SILENCE_SETTLE.as_nanos() as u64);
+                    if state.incoming_first_audio && monotonic_ns() >= target_ns {
+                        state.incoming_terminal = true;
+                        self.incoming_terminal_sender.send_replace(true);
+                        return Ok(());
                     }
                 }
             }
@@ -813,41 +823,17 @@ impl ProgressObserver {
     fn drain_locked(&self, state: &mut ObserverState) {
         loop {
             let transition = match state.checkpoint {
-                RoundTripCheckpoint::OutgoingVad if state.outgoing_transcript_final => Some((
-                    RoundTripCheckpoint::OutgoingAsrFinal,
-                    RoundTripLatency::default(),
+                RoundTripCheckpoint::WaitingForSpeech if state.outgoing_first_audio => Some((
+                    RoundTripCheckpoint::EnglishFirstAudio,
+                    RoundTripLatency {
+                        outgoing_first_audio_ms: Some(elapsed_ms(
+                            state.outgoing_onset_ns,
+                            monotonic_ns(),
+                        )),
+                        ..RoundTripLatency::default()
+                    },
                 )),
-                RoundTripCheckpoint::OutgoingAsrFinal if state.outgoing_translation_final => {
-                    Some((
-                        RoundTripCheckpoint::OutgoingTranslationFinal,
-                        RoundTripLatency::default(),
-                    ))
-                }
-                RoundTripCheckpoint::OutgoingTranslationFinal if state.outgoing_first_audio => {
-                    Some((
-                        RoundTripCheckpoint::EnglishFirstAudio,
-                        RoundTripLatency {
-                            outgoing_first_audio_ms: Some(elapsed_ms(
-                                state.outgoing_onset_ns,
-                                monotonic_ns(),
-                            )),
-                            ..RoundTripLatency::default()
-                        },
-                    ))
-                }
-                RoundTripCheckpoint::VirtualPeerReinjecting if state.incoming_transcript_final => {
-                    Some((
-                        RoundTripCheckpoint::IncomingAsrFinal,
-                        RoundTripLatency::default(),
-                    ))
-                }
-                RoundTripCheckpoint::IncomingAsrFinal if state.incoming_translation_final => {
-                    Some((
-                        RoundTripCheckpoint::IncomingTranslationFinal,
-                        RoundTripLatency::default(),
-                    ))
-                }
-                RoundTripCheckpoint::IncomingTranslationFinal if state.incoming_first_audio => {
+                RoundTripCheckpoint::VirtualPeerReinjecting if state.incoming_first_audio => {
                     Some((
                         RoundTripCheckpoint::RussianFirstAudio,
                         RoundTripLatency {
@@ -897,6 +883,7 @@ impl ProgressObserver {
             self.checkpoint_sender
                 .send_replace(RoundTripCheckpoint::Failed);
             self.outgoing_terminal_sender.send_replace(true);
+            self.incoming_terminal_sender.send_replace(true);
         }
     }
 }
@@ -912,13 +899,6 @@ impl DuplexRuntimeObserver for ProgressObserver {
             } if state.outgoing_utterance.is_none() => {
                 state.outgoing_utterance = Some(utterance_id);
                 state.outgoing_onset_ns = Some(capture_monotonic_ns);
-                if state.checkpoint == RoundTripCheckpoint::WaitingForSpeech {
-                    let _ = self.advance_locked(
-                        &mut state,
-                        RoundTripCheckpoint::OutgoingVad,
-                        RoundTripLatency::default(),
-                    );
-                }
             }
             DuplexRuntimeEvent::SpeechStarted {
                 direction: AudioDirection::Microphone,
@@ -926,39 +906,18 @@ impl DuplexRuntimeObserver for ProgressObserver {
             } => {
                 let _ = self.progress.record_recursion_trigger(self.session_id);
             }
-            DuplexRuntimeEvent::TranscriptFinal {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-            } if state.outgoing_utterance == Some(utterance_id) => {
-                state.outgoing_transcript_final = true;
-            }
-            DuplexRuntimeEvent::TranslationFinal {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-            } if state.outgoing_utterance == Some(utterance_id) => {
-                state.outgoing_translation_final = true;
-            }
             DuplexRuntimeEvent::AudioFrame {
                 direction: AudioDirection::Microphone,
                 utterance_id,
                 ..
             } if state.outgoing_utterance == Some(utterance_id) => {
                 state.outgoing_first_audio = true;
-                if state.outgoing_completed {
-                    state.outgoing_transcript_final = true;
-                    state.outgoing_translation_final = true;
-                }
+                self.outgoing_terminal_sender.send_replace(true);
             }
-            DuplexRuntimeEvent::UtteranceTerminalOutcome {
-                direction: AudioDirection::Microphone,
-                utterance_id,
-                outcome: TerminalOutcome::Completed,
-            } if state.outgoing_utterance == Some(utterance_id) => {
-                state.outgoing_completed = true;
-                if state.outgoing_first_audio {
-                    state.outgoing_transcript_final = true;
-                    state.outgoing_translation_final = true;
-                }
+            DuplexRuntimeEvent::ProviderError {
+                retryable: false, ..
+            } => {
+                self.fail_locked(&mut state);
             }
             DuplexRuntimeEvent::UtteranceTerminalOutcome {
                 direction: AudioDirection::Microphone,
@@ -989,18 +948,6 @@ impl DuplexRuntimeObserver for ProgressObserver {
             } if state.incoming_enabled => {
                 let _ = self.progress.record_recursion_trigger(self.session_id);
             }
-            DuplexRuntimeEvent::TranscriptFinal {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-            } if state.incoming_enabled && state.incoming_utterance == Some(utterance_id) => {
-                state.incoming_transcript_final = true;
-            }
-            DuplexRuntimeEvent::TranslationFinal {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-            } if state.incoming_enabled && state.incoming_utterance == Some(utterance_id) => {
-                state.incoming_translation_final = true;
-            }
             DuplexRuntimeEvent::AudioFrame {
                 direction: AudioDirection::Speaker,
                 utterance_id,
@@ -1012,21 +959,6 @@ impl DuplexRuntimeObserver for ProgressObserver {
                     .incoming_playback_audible_until_ns
                     .max(observed_monotonic_ns)
                     .saturating_add(INCOMING_PLAYBACK_FRAME_NS);
-                if state.incoming_completed {
-                    state.incoming_transcript_final = true;
-                    state.incoming_translation_final = true;
-                }
-            }
-            DuplexRuntimeEvent::UtteranceTerminalOutcome {
-                direction: AudioDirection::Speaker,
-                utterance_id,
-                outcome: TerminalOutcome::Completed,
-            } if state.incoming_enabled && state.incoming_utterance == Some(utterance_id) => {
-                state.incoming_completed = true;
-                if state.incoming_first_audio {
-                    state.incoming_transcript_final = true;
-                    state.incoming_translation_final = true;
-                }
             }
             DuplexRuntimeEvent::UtteranceTerminalOutcome {
                 direction: AudioDirection::Speaker,
@@ -1115,13 +1047,16 @@ impl EnglishTapCollector {
     }
 
     fn record_drain_frame(&mut self) {
-        if self.terminal_observed {
+        if self.terminal_observed && !self.frames.is_empty() {
             self.drain_frames = self.drain_frames.saturating_add(1);
         }
     }
 
     fn is_complete(&self) -> bool {
-        self.terminal_observed && self.drain_frames >= TAP_DRAIN_FRAMES && !self.segment_active
+        self.terminal_observed
+            && !self.frames.is_empty()
+            && self.drain_frames >= TAP_DRAIN_FRAMES
+            && !self.segment_active
     }
 
     #[cfg(test)]

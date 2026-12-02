@@ -1,5 +1,5 @@
 [Unit]
-Description=Local full-duplex translation daemon
+Description=Full-duplex Gemini Live translation daemon
 Documentation=file:%h/.local/share/doc/translator/
 After=pipewire.service wireplumber.service
 PartOf=graphical-session.target
@@ -9,7 +9,6 @@ StartLimitBurst=3
 [Service]
 Type=simple
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
-Environment="LD_LIBRARY_PATH=/usr/local/lib/ollama/cuda_v12:%h/Source/uncle-freud-bot/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib"
 EnvironmentFile=-%h/Source/translator/.env
 ExecStart=/usr/bin/env translator-daemon
 Restart=on-failure

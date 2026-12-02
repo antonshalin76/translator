@@ -76,16 +76,13 @@ fn exact_pcm_evidence_fails_closed_on_sequence_or_payload_mismatch() {
 }
 
 fn advance_to_english_audio(self_test: &mut RoundTripSelfTest, session_id: uuid::Uuid) {
-    for checkpoint in [
-        RoundTripCheckpoint::OutgoingVad,
-        RoundTripCheckpoint::OutgoingAsrFinal,
-        RoundTripCheckpoint::OutgoingTranslationFinal,
-        RoundTripCheckpoint::EnglishFirstAudio,
-    ] {
-        self_test
-            .advance(session_id, checkpoint, RoundTripLatency::default())
-            .unwrap();
-    }
+    self_test
+        .advance(
+            session_id,
+            RoundTripCheckpoint::EnglishFirstAudio,
+            RoundTripLatency::default(),
+        )
+        .unwrap();
 }
 
 #[test]
@@ -172,15 +169,6 @@ fn checkpoints_and_latency_are_typed_but_capability_and_text_are_hidden() {
     let marker = "private-round-trip-text";
     let mut self_test = RoundTripSelfTest::default();
     let session_id = self_test.start(ready(), 0).unwrap();
-    for checkpoint in [
-        RoundTripCheckpoint::OutgoingVad,
-        RoundTripCheckpoint::OutgoingAsrFinal,
-        RoundTripCheckpoint::OutgoingTranslationFinal,
-    ] {
-        self_test
-            .advance(session_id, checkpoint, RoundTripLatency::default())
-            .unwrap();
-    }
     self_test
         .advance(
             session_id,
@@ -255,7 +243,7 @@ fn checkpoints_are_linear_and_terminal_state_is_immutable() {
         self_test
             .advance(
                 session_id,
-                RoundTripCheckpoint::OutgoingAsrFinal,
+                RoundTripCheckpoint::VirtualPeerReinjecting,
                 RoundTripLatency::default()
             )
             .unwrap_err(),
@@ -276,8 +264,6 @@ fn checkpoints_are_linear_and_terminal_state_is_immutable() {
         )
         .unwrap();
     for checkpoint in [
-        RoundTripCheckpoint::IncomingAsrFinal,
-        RoundTripCheckpoint::IncomingTranslationFinal,
         RoundTripCheckpoint::RussianFirstAudio,
         RoundTripCheckpoint::Completed,
     ] {
@@ -289,7 +275,7 @@ fn checkpoints_are_linear_and_terminal_state_is_immutable() {
         self_test
             .advance(
                 session_id,
-                RoundTripCheckpoint::IncomingAsrFinal,
+                RoundTripCheckpoint::RussianFirstAudio,
                 RoundTripLatency::default()
             )
             .unwrap_err(),
@@ -322,7 +308,7 @@ fn stale_session_cannot_mutate_new_session_and_timeout_clears_debug_text() {
         self_test
             .advance(
                 old_session,
-                RoundTripCheckpoint::OutgoingVad,
+                RoundTripCheckpoint::EnglishFirstAudio,
                 RoundTripLatency::default()
             )
             .unwrap_err(),

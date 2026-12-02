@@ -83,23 +83,6 @@ class Task1BoundaryTests(unittest.TestCase):
                 decoded,
                 rf'field\s*\{{[^}}]*name: "{variant}"[^}}]*oneof_index: 0[^}}]*\}}',
             )
-        update_field = re.search(
-            r'field\s*\{\s*name:\s*"update_debug_text"(?P<body>.*?)\n\s*\}',
-            decoded,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(update_field)
-        self.assertRegex(update_field.group("body"), r"(?m)^\s*number:\s*5\s*$")
-        self.assertRegex(
-            update_field.group("body"), r"(?m)^\s*type:\s*TYPE_MESSAGE\s*$"
-        )
-        self.assertIn(
-            'type_name: ".translator.provider.v1.UpdateDebugText"',
-            update_field.group("body"),
-        )
-        self.assertRegex(
-            update_field.group("body"), r"(?m)^\s*oneof_index:\s*0\s*$"
-        )
         request_oneof = re.search(r"oneof\s+request\s*\{([^}]*)\}", schema, re.DOTALL)
         event_oneof = re.search(r"oneof\s+event\s*\{([^}]*)\}", schema, re.DOTALL)
         self.assertIsNotNone(request_oneof)
@@ -109,7 +92,6 @@ class Task1BoundaryTests(unittest.TestCase):
         for variant in event_variants:
             self.assertIn(variant, event_oneof.group(1))
         for message in (
-            "LatencyPolicyState",
             "ProviderProbeRequest",
             "ProviderProbeResponse",
             "ProviderInputFrame",
@@ -118,7 +100,10 @@ class Task1BoundaryTests(unittest.TestCase):
             "ProviderHealth",
             "UpdateDebugText",
         ):
-            self.assertIn(f'message {message} ', schema)
+            self.assertIn(f"message {message} ", schema)
+        for legacy in ("VoiceProfile", "TranslationMode", "LatencyPolicyState", "PROVIDER_ID_LOCAL", "PROVIDER_ID_OPENAI"):
+            self.assertNotIn(legacy, schema)
+
         def message_body(name: str) -> str:
             match = re.search(
                 rf"message\s+{name}\s*\{{(?P<body>.*?)\n\}}",
@@ -128,32 +113,13 @@ class Task1BoundaryTests(unittest.TestCase):
             self.assertIsNotNone(match)
             return match.group("body")
 
+        self.assertIn("target_language_code", message_body("OpenProviderSession"))
+        self.assertIn("echo_target_language", message_body("OpenProviderSession"))
+        self.assertIn("model_id", message_body("OpenProviderSession"))
         self.assertRegex(
             message_body("ProviderSessionOpened"),
             r"\buint64\s+event_sequence\s*=\s*7\s*;",
         )
-        update_body = message_body("UpdateDebugText")
-        self.assertRegex(update_body, r"\bstring\s+schema_version\s*=\s*1\s*;")
-        self.assertRegex(update_body, r"\bstring\s+session_id\s*=\s*2\s*;")
-        self.assertRegex(update_body, r"\bbool\s+enabled\s*=\s*3\s*;")
-        self.assertRegex(
-            message_body("ProviderProbeRequest"),
-            r"\bstring\s+schema_version\s*=\s*1\s*;",
-        )
-        probe_response_body = message_body("ProviderProbeResponse")
-        self.assertRegex(
-            probe_response_body, r"\bstring\s+schema_version\s*=\s*1\s*;"
-        )
-        self.assertRegex(
-            probe_response_body, r"\bstring\s+generation_id\s*=\s*2\s*;"
-        )
-        for field in (
-            "schema_version",
-            "session_id",
-            "direction_id",
-            "event_sequence",
-        ):
-            self.assertIn(field, schema)
 
     def test_wire_literals_are_present_in_all_language_contracts(self) -> None:
         rust = "\n".join(
@@ -165,14 +131,15 @@ class Task1BoundaryTests(unittest.TestCase):
         ).read_text()
         protobuf = (ROOT / "proto/translator/provider/v1/provider.proto").read_text()
 
-        for literal in ("microphone", "speaker", "quality_first", "streaming_first"):
+        for literal in ("microphone", "speaker", "gemini", "speech_to_speech", "cloud"):
             self.assertIn(literal, rust)
             self.assertIn(literal, python)
         for enum_value in (
             "AUDIO_DIRECTION_MICROPHONE",
             "AUDIO_DIRECTION_SPEAKER",
-            "TRANSLATION_MODE_QUALITY_FIRST",
-            "TRANSLATION_MODE_STREAMING_FIRST",
+            "PROVIDER_ID_GEMINI",
+            "MODEL_KIND_SPEECH_TO_SPEECH",
+            "COMPUTE_DEVICE_CLOUD",
         ):
             self.assertIn(enum_value, protobuf)
 

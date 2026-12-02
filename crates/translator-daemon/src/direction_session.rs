@@ -1,19 +1,15 @@
-use std::collections::HashSet;
+use std::fmt;
 
 use serde::Serialize;
 use thiserror::Error;
-use translator_audio::{CaptureEvent, PcmFrame, PcmFrameError, StreamPcmFormat};
-use translator_core::{
-    AudioDirection, Language, ProviderId, TranslationMode, VoiceEngine, VoiceGender,
-};
+use translator_audio::{PcmFrame, PcmFrameError, StreamPcmFormat};
+use translator_core::{AudioDirection, TargetLanguageCode};
 use translator_ipc::{
     ProviderSessionContract, ProviderValidationError,
     provider::{
-        AudioDirection as ProviderDirection, CancelReason, CancelUtterance, CloseProviderSession,
-        CloseRequestReason, Language as ProviderLanguage, OpenProviderSession, PcmFormat,
-        ProviderId as ProviderProviderId, ProviderRequest, SafeErrorCode, SampleFormat,
-        TranslationMode as ProviderTranslationMode, UtteranceOutcome as ProviderUtteranceOutcome,
-        VoiceEngine as ProviderVoiceEngine, VoiceGender as ProviderVoiceGender, VoiceProfile,
+        AudioDirection as ProviderDirection, CloseProviderSession, CloseRequestReason,
+        OpenProviderSession, PcmFormat, ProviderId as ProviderProviderId, ProviderRequest,
+        SafeErrorCode, SampleFormat, UpdateDebugText, UtteranceOutcome as ProviderUtteranceOutcome,
         provider_event, provider_request,
     },
 };
@@ -23,32 +19,27 @@ use crate::{ProviderStreamCoordinator, ProviderStreamCoordinatorError, WatchdogA
 
 const OPEN_SCHEMA: &str = "translator.provider.open_session.v1";
 const INPUT_SCHEMA: &str = "translator.provider.input.v1";
-const CANCEL_SCHEMA: &str = "translator.provider.cancel_utterance.v1";
 const CLOSE_SCHEMA: &str = "translator.provider.close_session.v1";
+const DEBUG_SCHEMA: &str = "translator.provider.update_debug_text.v1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectionRuntimeConfig {
-    pub provider_id: ProviderId,
     pub direction: AudioDirection,
-    pub source_language: Language,
-    pub target_language: Language,
-    pub mode: TranslationMode,
-    pub voice_gender: VoiceGender,
-    pub voice_engine: VoiceEngine,
+    pub target_language: TargetLanguageCode,
+    pub echo_target_language: bool,
     pub debug_text_enabled: bool,
+    pub model_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafeProviderErrorCode {
     ProviderUnavailable,
-    ModelNotLoaded,
-    UnsupportedLanguagePair,
+    UnsupportedLanguage,
     QueueOverflow,
     Cancelled,
-    CloudNotEnabled,
     ProviderAuthFailed,
-    NoSpeech,
+    RateLimited,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -59,18 +50,22 @@ pub enum TerminalOutcome {
     Dropped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DirectionEffect {
     Playback {
         stream_id: Uuid,
         utterance_id: Uuid,
         frame: PcmFrame,
     },
-    TranscriptFinal {
+    DebugTranscript {
         utterance_id: Uuid,
+        text: String,
+        is_final: bool,
     },
-    TranslationFinal {
+    DebugTranslation {
         utterance_id: Uuid,
+        text: String,
+        is_final: bool,
     },
     Latency {
         utterance_id: Option<Uuid>,
@@ -89,11 +84,77 @@ pub enum DirectionEffect {
     UtteranceTerminal {
         utterance_id: Uuid,
     },
-    ExpiredAudio {
-        utterance_id: Uuid,
-        request: ProviderRequest,
-    },
     SessionClosed,
+}
+
+impl fmt::Debug for DirectionEffect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Playback {
+                stream_id,
+                utterance_id,
+                frame,
+            } => formatter
+                .debug_struct("Playback")
+                .field("stream_id", stream_id)
+                .field("utterance_id", utterance_id)
+                .field("sequence", &frame.sequence())
+                .finish(),
+            Self::DebugTranscript {
+                utterance_id,
+                is_final,
+                ..
+            } => formatter
+                .debug_struct("DebugTranscript")
+                .field("utterance_id", utterance_id)
+                .field("text", &"[REDACTED]")
+                .field("is_final", is_final)
+                .finish(),
+            Self::DebugTranslation {
+                utterance_id,
+                is_final,
+                ..
+            } => formatter
+                .debug_struct("DebugTranslation")
+                .field("utterance_id", utterance_id)
+                .field("text", &"[REDACTED]")
+                .field("is_final", is_final)
+                .finish(),
+            Self::Latency {
+                utterance_id,
+                tts_first_audio_ms,
+                provider_total_ms,
+            } => formatter
+                .debug_struct("Latency")
+                .field("utterance_id", utterance_id)
+                .field("tts_first_audio_ms", tts_first_audio_ms)
+                .field("provider_total_ms", provider_total_ms)
+                .finish(),
+            Self::ProviderError {
+                utterance_id,
+                code,
+                retryable,
+            } => formatter
+                .debug_struct("ProviderError")
+                .field("utterance_id", utterance_id)
+                .field("code", code)
+                .field("retryable", retryable)
+                .finish(),
+            Self::UtteranceTerminalOutcome {
+                utterance_id,
+                outcome,
+            } => formatter
+                .debug_struct("UtteranceTerminalOutcome")
+                .field("utterance_id", utterance_id)
+                .field("outcome", outcome)
+                .finish(),
+            Self::UtteranceTerminal { utterance_id } => formatter
+                .debug_struct("UtteranceTerminal")
+                .field("utterance_id", utterance_id)
+                .finish(),
+            Self::SessionClosed => formatter.write_str("SessionClosed"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,10 +166,8 @@ pub enum DirectionWatchdogEffect {
 
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum DirectionSessionError {
-    #[error("capture stream does not match provider stream")]
-    StreamMismatch,
-    #[error("capture utterance state is invalid")]
-    InvalidCaptureState,
+    #[error("capture frame format does not match provider input contract")]
+    InvalidInputFormat,
     #[error("provider audio frame is invalid")]
     InvalidProviderAudio,
     #[error("provider metadata is invalid")]
@@ -127,26 +186,26 @@ pub struct DirectionSession {
     config: DirectionRuntimeConfig,
     contract: ProviderSessionContract,
     coordinator: ProviderStreamCoordinator,
+    utterance_id: Uuid,
     next_input_sequence: u64,
-    collecting_utterance: Option<Uuid>,
-    active_utterances: HashSet<Uuid>,
+    stream_registered: bool,
 }
 
 impl DirectionSession {
     pub fn new(config: DirectionRuntimeConfig) -> Self {
         let session_id = Uuid::new_v4();
         let stream_id = Uuid::new_v4();
-        let format = provider_pcm_format();
+        let utterance_id = Uuid::new_v4();
         let contract = ProviderSessionContract {
             session_id,
             stream_id,
-            provider_id: provider_id(config.provider_id),
+            provider_id: ProviderProviderId::Gemini,
             direction_id: provider_direction(config.direction),
-            source_language: provider_language(config.source_language),
-            target_language: provider_language(config.target_language),
-            mode: provider_mode(config.mode),
-            input_format: format,
-            output_format: format,
+            target_language_code: config.target_language.clone(),
+            echo_target_language: config.echo_target_language,
+            model_id: Some(config.model_id.clone()),
+            input_format: provider_input_pcm_format(),
+            output_format: provider_output_pcm_format(),
             debug_text_enabled: config.debug_text_enabled,
         };
         let coordinator = ProviderStreamCoordinator::new(contract.clone());
@@ -154,9 +213,9 @@ impl DirectionSession {
             config,
             contract,
             coordinator,
+            utterance_id,
             next_input_sequence: 0,
-            collecting_utterance: None,
-            active_utterances: HashSet::new(),
+            stream_registered: false,
         }
     }
 
@@ -166,6 +225,10 @@ impl DirectionSession {
 
     pub const fn stream_id(&self) -> Uuid {
         self.contract.stream_id
+    }
+
+    pub const fn utterance_id(&self) -> Uuid {
+        self.utterance_id
     }
 
     pub const fn provider_contract(&self) -> &ProviderSessionContract {
@@ -179,90 +242,62 @@ impl DirectionSession {
                     schema_version: OPEN_SCHEMA.into(),
                     session_id: self.session_id().to_string(),
                     provider_id: self.contract.provider_id.into(),
+                    model_id: self.config.model_id.clone(),
                     direction_id: self.contract.direction_id.into(),
-                    source_language: self.contract.source_language.into(),
-                    target_language: self.contract.target_language.into(),
-                    mode: self.contract.mode.into(),
+                    target_language_code: self.contract.target_language_code.as_str().to_owned(),
+                    echo_target_language: self.config.echo_target_language,
                     requested_input_format: Some(self.contract.input_format),
                     requested_output_format: Some(self.contract.output_format),
-                    voice_profile: Some(VoiceProfile {
-                        language: self.contract.target_language.into(),
-                        gender: provider_voice_gender(self.config.voice_gender).into(),
-                        engine: provider_voice_engine(self.config.voice_engine).into(),
-                        model_path: None,
-                        provider_voice_id: None,
-                    }),
                     debug_text_enabled: self.config.debug_text_enabled,
                 },
             )),
         }
     }
 
-    pub fn handle_capture(
+    pub fn handle_capture_frame(
         &mut self,
-        event: CaptureEvent,
-    ) -> Result<Option<ProviderRequest>, DirectionSessionError> {
-        match event {
-            CaptureEvent::SpeechStarted {
-                stream_id,
-                utterance_id,
-                capture_monotonic_ns,
-            } => {
-                self.require_stream(stream_id)?;
-                if self.collecting_utterance.is_some()
-                    || !self.active_utterances.insert(utterance_id)
-                {
-                    return Err(DirectionSessionError::InvalidCaptureState);
-                }
-                self.coordinator
-                    .start_utterance(stream_id, utterance_id, capture_monotonic_ns)?;
-                self.collecting_utterance = Some(utterance_id);
-                Ok(None)
-            }
-            CaptureEvent::Frame {
-                stream_id,
-                utterance_id,
-                frame,
-                end_of_utterance,
-            } => {
-                self.require_stream(stream_id)?;
-                if self.collecting_utterance != Some(utterance_id) {
-                    return Err(DirectionSessionError::InvalidCaptureState);
-                }
-                let capture_monotonic_ns = frame.capture_monotonic_ns();
-                let request = ProviderRequest {
-                    request: Some(provider_request::Request::InputFrame(
-                        translator_ipc::provider::ProviderInputFrame {
-                            schema_version: INPUT_SCHEMA.into(),
-                            session_id: self.session_id().to_string(),
-                            direction_id: self.contract.direction_id.into(),
-                            stream_id: stream_id.to_string(),
-                            utterance_id: utterance_id.to_string(),
-                            sequence: self.next_input_sequence,
-                            capture_monotonic_ns,
-                            sample_rate_hz: frame.format().sample_rate_hz(),
-                            channels: u32::from(frame.format().channels()),
-                            sample_format: SampleFormat::S16le.into(),
-                            frame_duration_ms: u32::from(frame.format().frame_duration_ms()),
-                            source_language: self.contract.source_language.into(),
-                            target_language: self.contract.target_language.into(),
-                            mode: self.contract.mode.into(),
-                            pcm: frame.into_pcm(),
-                            end_of_utterance,
-                        },
-                    )),
-                };
-                if end_of_utterance {
-                    self.coordinator.record_end_of_utterance(
-                        stream_id,
-                        utterance_id,
-                        capture_monotonic_ns,
-                    )?;
-                    self.collecting_utterance = None;
-                }
-                self.next_input_sequence = self.next_input_sequence.saturating_add(1);
-                Ok(Some(request))
-            }
+        frame: PcmFrame,
+    ) -> Result<ProviderRequest, DirectionSessionError> {
+        if frame.format() != StreamPcmFormat::provider_input_default() {
+            return Err(DirectionSessionError::InvalidInputFormat);
+        }
+        let capture_monotonic_ns = frame.capture_monotonic_ns();
+        self.ensure_stream_registered(capture_monotonic_ns)?;
+        let request = ProviderRequest {
+            request: Some(provider_request::Request::InputFrame(
+                translator_ipc::provider::ProviderInputFrame {
+                    schema_version: INPUT_SCHEMA.into(),
+                    session_id: self.session_id().to_string(),
+                    direction_id: self.contract.direction_id.into(),
+                    stream_id: self.stream_id().to_string(),
+                    utterance_id: self.utterance_id.to_string(),
+                    sequence: self.next_input_sequence,
+                    capture_monotonic_ns,
+                    sample_rate_hz: frame.format().sample_rate_hz(),
+                    channels: u32::from(frame.format().channels()),
+                    sample_format: SampleFormat::S16le.into(),
+                    frame_duration_ms: u32::from(frame.format().frame_duration_ms()),
+                    target_language_code: self.contract.target_language_code.as_str().to_owned(),
+                    pcm: frame.into_pcm(),
+                    end_of_utterance: false,
+                },
+            )),
+        };
+        self.next_input_sequence = self.next_input_sequence.saturating_add(1);
+        Ok(request)
+    }
+
+    pub fn update_debug_text_request(&mut self, enabled: bool) -> ProviderRequest {
+        self.config.debug_text_enabled = enabled;
+        self.coordinator.set_debug_text_enabled(enabled);
+        ProviderRequest {
+            request: Some(provider_request::Request::UpdateDebugText(
+                UpdateDebugText {
+                    schema_version: DEBUG_SCHEMA.into(),
+                    session_id: self.session_id().to_string(),
+                    enabled,
+                },
+            )),
         }
     }
 
@@ -279,27 +314,16 @@ impl DirectionSession {
             {
                 return Ok(Vec::new());
             }
-            if error
-                == ProviderStreamCoordinatorError::Validation(ProviderValidationError::ExpiredAudio)
-                && let Some(provider_event::Event::AudioDelta(value)) = event.event.as_ref()
-            {
-                let stream_id =
-                    Uuid::parse_str(&value.stream_id).map_err(|_| Self::invalid_audio())?;
-                let utterance_id =
-                    Uuid::parse_str(&value.utterance_id).map_err(|_| Self::invalid_audio())?;
-                self.coordinator
-                    .cancel_expired_utterance(stream_id, utterance_id, now_ns)?;
-                return Ok(vec![DirectionEffect::ExpiredAudio {
-                    utterance_id,
-                    request: self.cancel_request(utterance_id),
-                }]);
-            }
             return Err(error.into());
         }
         let Some(kind) = event.event.as_ref() else {
             return Ok(Vec::new());
         };
         match kind {
+            provider_event::Event::SessionOpened(_) => {
+                self.ensure_stream_registered(now_ns)?;
+                Ok(Vec::new())
+            }
             provider_event::Event::AudioDelta(value) => {
                 let stream_id =
                     Uuid::parse_str(&value.stream_id).map_err(|_| Self::invalid_audio())?;
@@ -311,7 +335,7 @@ impl DirectionSession {
                 let frame = PcmFrame::try_new(
                     value.sequence,
                     value.provider_monotonic_ns,
-                    StreamPcmFormat::provider_default(),
+                    StreamPcmFormat::provider_output_default(),
                     pcm,
                 )?;
                 Ok(vec![DirectionEffect::Playback {
@@ -320,14 +344,18 @@ impl DirectionSession {
                     frame,
                 }])
             }
-            provider_event::Event::TranscriptDelta(value) if value.is_final => {
-                Ok(vec![DirectionEffect::TranscriptFinal {
+            provider_event::Event::TranscriptDelta(value) => {
+                Ok(vec![DirectionEffect::DebugTranscript {
                     utterance_id: parse_utterance(&value.utterance_id)?,
+                    text: value.text.clone(),
+                    is_final: value.is_final,
                 }])
             }
-            provider_event::Event::TranslationDelta(value) if value.is_final => {
-                Ok(vec![DirectionEffect::TranslationFinal {
+            provider_event::Event::TranslationDelta(value) => {
+                Ok(vec![DirectionEffect::DebugTranslation {
                     utterance_id: parse_utterance(&value.utterance_id)?,
+                    text: value.text.clone(),
+                    is_final: value.is_final,
                 }])
             }
             provider_event::Event::Latency(value) => Ok(vec![DirectionEffect::Latency {
@@ -351,7 +379,6 @@ impl DirectionSession {
             provider_event::Event::UtteranceFinal(value) => {
                 let utterance_id = parse_utterance(&value.utterance_id)?;
                 let outcome = terminal_outcome(value.outcome)?;
-                self.active_utterances.remove(&utterance_id);
                 Ok(vec![
                     DirectionEffect::UtteranceTerminalOutcome {
                         utterance_id,
@@ -360,12 +387,8 @@ impl DirectionSession {
                     DirectionEffect::UtteranceTerminal { utterance_id },
                 ])
             }
-            provider_event::Event::SessionClosed(_) => {
-                self.active_utterances.clear();
-                self.collecting_utterance = None;
-                Ok(vec![DirectionEffect::SessionClosed])
-            }
-            _ => Ok(Vec::new()),
+            provider_event::Event::SessionClosed(_) => Ok(vec![DirectionEffect::SessionClosed]),
+            provider_event::Event::Health(_) => Ok(Vec::new()),
         }
     }
 
@@ -374,42 +397,21 @@ impl DirectionSession {
         now_ns: u64,
     ) -> Result<Vec<DirectionWatchdogEffect>, DirectionSessionError> {
         let actions = self.coordinator.poll(now_ns)?;
-        for action in &actions {
-            if let WatchdogAction::CancelUtterance { utterance_id, .. } = action
-                && self.collecting_utterance == Some(*utterance_id)
-            {
-                self.collecting_utterance = None;
-            }
-        }
         let effects = actions
             .into_iter()
-            .map(|action| match action {
-                WatchdogAction::CancelUtterance { utterance_id, .. } => {
-                    DirectionWatchdogEffect::PurgeAndSend(self.cancel_request(utterance_id))
-                }
+            .filter_map(|action| match action {
                 WatchdogAction::CloseProviderSession { .. } => {
-                    DirectionWatchdogEffect::PurgeAndSend(
+                    Some(DirectionWatchdogEffect::PurgeAndSend(
                         self.close_request(CloseRequestReason::ProviderSwitch),
-                    )
+                    ))
                 }
-                WatchdogAction::RestartSidecar { .. } => DirectionWatchdogEffect::RestartSidecar,
+                WatchdogAction::RestartSidecar { .. } => {
+                    Some(DirectionWatchdogEffect::RestartSidecar)
+                }
+                WatchdogAction::CancelUtterance { .. } => None,
             })
             .collect();
         Ok(effects)
-    }
-
-    fn cancel_request(&self, utterance_id: Uuid) -> ProviderRequest {
-        ProviderRequest {
-            request: Some(provider_request::Request::CancelUtterance(
-                CancelUtterance {
-                    schema_version: CANCEL_SCHEMA.into(),
-                    session_id: self.session_id().to_string(),
-                    direction_id: self.contract.direction_id.into(),
-                    utterance_id: utterance_id.to_string(),
-                    reason: CancelReason::LatencyPolicy.into(),
-                },
-            )),
-        }
     }
 
     pub fn close_request(&self, reason: CloseRequestReason) -> ProviderRequest {
@@ -424,12 +426,13 @@ impl DirectionSession {
         }
     }
 
-    fn require_stream(&self, stream_id: Uuid) -> Result<(), DirectionSessionError> {
-        if stream_id == self.stream_id() {
-            Ok(())
-        } else {
-            Err(DirectionSessionError::StreamMismatch)
+    fn ensure_stream_registered(&mut self, now_ns: u64) -> Result<(), DirectionSessionError> {
+        if !self.stream_registered {
+            self.coordinator
+                .start_utterance(self.stream_id(), self.utterance_id, now_ns)?;
+            self.stream_registered = true;
         }
+        Ok(())
     }
 
     const fn invalid_audio() -> DirectionSessionError {
@@ -446,15 +449,11 @@ fn safe_provider_error_code(value: i32) -> Result<SafeProviderErrorCode, Directi
         .map_err(|_| DirectionSessionError::InvalidProviderMetadata)?
     {
         SafeErrorCode::ProviderUnavailable => Ok(SafeProviderErrorCode::ProviderUnavailable),
-        SafeErrorCode::ModelNotLoaded => Ok(SafeProviderErrorCode::ModelNotLoaded),
-        SafeErrorCode::UnsupportedLanguagePair => {
-            Ok(SafeProviderErrorCode::UnsupportedLanguagePair)
-        }
+        SafeErrorCode::UnsupportedLanguage => Ok(SafeProviderErrorCode::UnsupportedLanguage),
         SafeErrorCode::QueueOverflow => Ok(SafeProviderErrorCode::QueueOverflow),
         SafeErrorCode::Cancelled => Ok(SafeProviderErrorCode::Cancelled),
-        SafeErrorCode::CloudNotEnabled => Ok(SafeProviderErrorCode::CloudNotEnabled),
         SafeErrorCode::ProviderAuthFailed => Ok(SafeProviderErrorCode::ProviderAuthFailed),
-        SafeErrorCode::NoSpeech => Ok(SafeProviderErrorCode::NoSpeech),
+        SafeErrorCode::RateLimited => Ok(SafeProviderErrorCode::RateLimited),
         SafeErrorCode::Unspecified => Err(DirectionSessionError::InvalidProviderMetadata),
     }
 }
@@ -472,12 +471,23 @@ fn terminal_outcome(value: i32) -> Result<TerminalOutcome, DirectionSessionError
     }
 }
 
-const fn provider_pcm_format() -> PcmFormat {
+const fn provider_input_pcm_format() -> PcmFormat {
+    let input = StreamPcmFormat::provider_input_default();
     PcmFormat {
-        sample_rate_hz: 16_000,
-        channels: 1,
+        sample_rate_hz: input.sample_rate_hz(),
+        channels: input.channels() as u32,
         sample_format: SampleFormat::S16le as i32,
-        frame_duration_ms: 20,
+        frame_duration_ms: input.frame_duration_ms() as u32,
+    }
+}
+
+const fn provider_output_pcm_format() -> PcmFormat {
+    let output = StreamPcmFormat::provider_output_default();
+    PcmFormat {
+        sample_rate_hz: output.sample_rate_hz(),
+        channels: output.channels() as u32,
+        sample_format: SampleFormat::S16le as i32,
+        frame_duration_ms: output.frame_duration_ms() as u32,
     }
 }
 
@@ -485,42 +495,5 @@ const fn provider_direction(value: AudioDirection) -> ProviderDirection {
     match value {
         AudioDirection::Microphone => ProviderDirection::Microphone,
         AudioDirection::Speaker => ProviderDirection::Speaker,
-    }
-}
-
-const fn provider_id(value: ProviderId) -> ProviderProviderId {
-    match value {
-        ProviderId::Local => ProviderProviderId::Local,
-        ProviderId::Openai => ProviderProviderId::Openai,
-    }
-}
-
-const fn provider_language(value: Language) -> ProviderLanguage {
-    match value {
-        Language::Ru => ProviderLanguage::Ru,
-        Language::En => ProviderLanguage::En,
-    }
-}
-
-const fn provider_mode(value: TranslationMode) -> ProviderTranslationMode {
-    match value {
-        TranslationMode::QualityFirst => ProviderTranslationMode::QualityFirst,
-        TranslationMode::Balanced => ProviderTranslationMode::Balanced,
-        TranslationMode::StreamingFirst => ProviderTranslationMode::StreamingFirst,
-    }
-}
-
-const fn provider_voice_gender(value: VoiceGender) -> ProviderVoiceGender {
-    match value {
-        VoiceGender::Male => ProviderVoiceGender::Male,
-        VoiceGender::Female => ProviderVoiceGender::Female,
-    }
-}
-
-const fn provider_voice_engine(value: VoiceEngine) -> ProviderVoiceEngine {
-    match value {
-        VoiceEngine::Piper => ProviderVoiceEngine::Piper,
-        VoiceEngine::Silero => ProviderVoiceEngine::Silero,
-        VoiceEngine::Openai => ProviderVoiceEngine::Openai,
     }
 }

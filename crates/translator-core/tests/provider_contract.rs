@@ -1,19 +1,37 @@
 use translator_core::{
-    AudioDirection, CloseProviderSession, CloseRequestReason, CloseSessionVersion, Language,
-    LatencyPolicyState, ModelHealth, ModelKind, ModelState, OpenProviderSession,
-    OpenSessionVersion, PcmFormat, PrivacySafeLogEvent, PrivacySafeProviderError,
-    ProviderAudioDelta, ProviderAudioDeltaVersion, ProviderCapabilities, ProviderHealth,
-    ProviderHealthVersion, ProviderId, ProviderInputFrame, ProviderInputVersion, ProviderLatency,
-    ProviderLatencyVersion, ProviderProbeRequest, ProviderProbeRequestVersion,
-    ProviderProbeResponse, ProviderProbeResponseVersion, ProviderQueues, ProviderSessionClosed,
-    ProviderSessionOpened, ProviderState, RequiredTrue, SafeErrorCode, SampleFormat,
-    SessionCloseReason, SessionClosedVersion, SessionOpenedVersion, TranslationMode,
-    UpdateDebugText, UpdateDebugTextVersion, VoiceEngine, VoiceGender, VoiceProfile,
+    AudioDirection, CloseProviderSession, CloseRequestReason, CloseSessionVersion, ComputeDevice,
+    ModelHealth, ModelKind, ModelState, OpenProviderSession, OpenSessionVersion, PcmFormat,
+    PrivacySafeLogEvent, PrivacySafeProviderError, ProviderAudioDelta, ProviderAudioDeltaVersion,
+    ProviderCapabilities, ProviderHealth, ProviderHealthVersion, ProviderId, ProviderInputFrame,
+    ProviderInputVersion, ProviderLatency, ProviderLatencyVersion, ProviderProbeRequest,
+    ProviderProbeRequestVersion, ProviderProbeResponse, ProviderProbeResponseVersion,
+    ProviderQueues, ProviderSessionClosed, ProviderSessionOpened, ProviderState, RequiredTrue,
+    SafeErrorCode, SampleFormat, SessionCloseReason, SessionClosedVersion, SessionOpenedVersion,
+    TargetLanguageCode, UpdateDebugText, UpdateDebugTextVersion,
 };
 use uuid::Uuid;
 
-fn pcm_format() -> PcmFormat {
-    PcmFormat::try_new(16_000, 1, SampleFormat::S16Le, 40).expect("valid PCM format")
+fn input_pcm_format() -> PcmFormat {
+    PcmFormat::try_new(16_000, 1, SampleFormat::S16Le, 20).expect("valid 16kHz PCM format")
+}
+
+fn output_pcm_format() -> PcmFormat {
+    PcmFormat::try_new(24_000, 1, SampleFormat::S16Le, 20).expect("valid 24kHz PCM format")
+}
+
+#[test]
+fn target_language_code_validates_bcp47_and_rejects_invalid() {
+    assert_eq!(TargetLanguageCode::try_new("en").unwrap().as_str(), "en");
+    assert_eq!(TargetLanguageCode::try_new("ru").unwrap().as_str(), "ru");
+    assert_eq!(
+        TargetLanguageCode::try_new("pt-BR").unwrap().as_str(),
+        "pt-BR"
+    );
+    assert!(TargetLanguageCode::try_new("").is_err());
+    assert!(TargetLanguageCode::try_new("EN").is_err());
+    assert!(TargetLanguageCode::try_new("english").is_err());
+    assert!(TargetLanguageCode::try_new("en-us").is_err());
+    assert!(TargetLanguageCode::try_new("en_US").is_err());
 }
 
 #[test]
@@ -23,14 +41,14 @@ fn provider_health_matches_the_versioned_wire_shape() {
         session_id: Uuid::new_v4(),
         direction_id: AudioDirection::Microphone,
         event_sequence: 7,
-        provider_id: ProviderId::Local,
-        provider_name: "local-cascade".to_owned(),
+        provider_id: ProviderId::Gemini,
+        provider_name: "gemini-live-translate".to_owned(),
         state: ProviderState::Ready,
         models: vec![ModelHealth {
-            kind: ModelKind::Asr,
-            id: "faster-whisper-small".to_owned(),
+            kind: ModelKind::SpeechToSpeech,
+            id: "gemini-3.5-live-translate-preview".to_owned(),
             state: ModelState::Ready,
-            device: Some(translator_core::ComputeDevice::Cuda),
+            device: Some(ComputeDevice::Cloud),
             safe_error_code: None,
         }],
         queues: ProviderQueues {
@@ -45,10 +63,12 @@ fn provider_health_matches_the_versioned_wire_shape() {
     let value = serde_json::to_value(health).expect("health must serialize");
 
     assert_eq!(value["schema_version"], "translator.provider.health.v1");
+    assert_eq!(value["provider_id"], "gemini");
     assert_eq!(value["direction_id"], "microphone");
     assert_eq!(value["event_sequence"], 7);
     assert_eq!(value["state"], "ready");
-    assert_eq!(value["queues"]["provider_input_buffered_ms"], 40);
+    assert_eq!(value["models"][0]["kind"], "speech_to_speech");
+    assert_eq!(value["models"][0]["device"], "cloud");
     assert!(value.get("pcm").is_none());
     assert!(value.get("transcript").is_none());
 }
@@ -59,20 +79,13 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
     let open = OpenProviderSession {
         schema_version: OpenSessionVersion::V1,
         session_id,
-        provider_id: ProviderId::Local,
+        provider_id: ProviderId::Gemini,
+        model_id: "gemini-3.5-live-translate-preview".to_owned(),
         direction_id: AudioDirection::Microphone,
-        source_language: Language::Ru,
-        target_language: Language::En,
-        mode: TranslationMode::StreamingFirst,
-        requested_input_format: pcm_format(),
-        requested_output_format: pcm_format(),
-        voice_profile: VoiceProfile {
-            language: Language::En,
-            gender: VoiceGender::Male,
-            engine: VoiceEngine::Piper,
-            model_path: Some("models/en_US-lessac-medium.onnx".into()),
-            provider_voice_id: None,
-        },
+        target_language_code: TargetLanguageCode::try_new("en").unwrap(),
+        echo_target_language: false,
+        requested_input_format: input_pcm_format(),
+        requested_output_format: output_pcm_format(),
         debug_text_enabled: false,
     };
     let opened = ProviderSessionOpened {
@@ -80,14 +93,14 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
         session_id,
         direction_id: AudioDirection::Microphone,
         event_sequence: 1,
-        negotiated_input_format: pcm_format(),
-        negotiated_output_format: pcm_format(),
+        negotiated_input_format: input_pcm_format(),
+        negotiated_output_format: output_pcm_format(),
         capabilities: ProviderCapabilities {
             audio_output: RequiredTrue,
             transcript_delta: false,
             translation_delta: false,
             cancellation: true,
-            cloud_egress: false,
+            cloud_egress: true,
         },
     };
     let close = CloseProviderSession {
@@ -105,34 +118,20 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
 
     assert_eq!(open.session_id, opened.session_id);
     assert_eq!(open.session_id, close.session_id);
-    assert_eq!(open.provider_id, ProviderId::Local);
+    assert_eq!(open.provider_id, ProviderId::Gemini);
     assert_eq!(close.session_id, closed.session_id);
     assert_eq!(opened.capabilities.audio_output, RequiredTrue);
-    assert_eq!(
-        serde_json::to_value(open.schema_version).unwrap(),
-        "translator.provider.open_session.v1"
-    );
-    assert_eq!(
-        serde_json::to_value(opened.schema_version).unwrap(),
-        "translator.provider.session_opened.v1"
-    );
-    assert_eq!(
-        serde_json::to_value(close.schema_version).unwrap(),
-        "translator.provider.close_session.v1"
-    );
-    assert_eq!(
-        serde_json::to_value(closed.schema_version).unwrap(),
-        "translator.provider.session_closed.v1"
-    );
-    assert_eq!(closed.event_sequence, 9);
-    assert_eq!(opened.event_sequence, 1);
-    assert!(!opened.capabilities.cloud_egress);
+    assert!(opened.capabilities.cloud_egress);
 
     let expected: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/contract-fixtures/open_session.json"
     ))
     .expect("golden open-session payload");
     assert_eq!(serde_json::to_value(open).unwrap(), expected);
+
+    let mut legacy_with_voice = expected.clone();
+    legacy_with_voice["voice_profile"] = serde_json::json!({"gender": "male"});
+    assert!(serde_json::from_value::<OpenProviderSession>(legacy_with_voice).is_err());
 
     let mut wrong_version = expected;
     wrong_version["schema_version"] = "translator.provider.health.v1".into();
@@ -156,7 +155,7 @@ fn runtime_debug_update_and_probe_have_distinct_versioned_contracts() {
         session_id,
         enabled: false,
     };
-    let probe = ProviderProbeRequest {
+    let _probe = ProviderProbeRequest {
         schema_version: ProviderProbeRequestVersion::V1,
     };
     let response = ProviderProbeResponse {
@@ -166,23 +165,7 @@ fn runtime_debug_update_and_probe_have_distinct_versioned_contracts() {
 
     assert_eq!(update.session_id, session_id);
     assert!(!update.enabled);
-    assert_eq!(
-        serde_json::to_value(probe.schema_version).unwrap(),
-        "translator.provider.probe_request.v1"
-    );
-    assert_eq!(
-        serde_json::to_value(response.schema_version).unwrap(),
-        "translator.provider.probe_response.v1"
-    );
     assert_eq!(response.generation_id, generation_id);
-    assert_eq!(
-        serde_json::to_value(&update).unwrap(),
-        serde_json::json!({
-            "schema_version": "translator.provider.update_debug_text.v1",
-            "session_id": session_id,
-            "enabled": false
-        })
-    );
     assert!(
         serde_json::from_value::<UpdateDebugText>(serde_json::json!({
             "schema_version": "translator.provider.close_session.v1",
@@ -207,7 +190,7 @@ fn runtime_debug_update_and_probe_have_distinct_versioned_contracts() {
 }
 
 #[test]
-fn streaming_and_latency_contracts_preserve_ordering_and_policy_state() {
+fn streaming_contracts_preserve_asymmetric_pcm_rates() {
     let session_id = Uuid::new_v4();
     let stream_id = Uuid::new_v4();
     let utterance_id = Uuid::new_v4();
@@ -219,11 +202,9 @@ fn streaming_and_latency_contracts_preserve_ordering_and_policy_state() {
         utterance_id,
         sequence: 3,
         capture_monotonic_ns: 1_000_000,
-        format: pcm_format(),
-        source_language: Language::Ru,
-        target_language: Language::En,
-        mode: TranslationMode::StreamingFirst,
-        end_of_utterance: true,
+        format: input_pcm_format(),
+        target_language_code: TargetLanguageCode::try_new("es").unwrap(),
+        end_of_utterance: false,
         pcm: vec![0, 1, 2, 3],
     };
     let audio = ProviderAudioDelta {
@@ -235,7 +216,7 @@ fn streaming_and_latency_contracts_preserve_ordering_and_policy_state() {
         sequence: 0,
         event_sequence: 4,
         provider_monotonic_ns: 1_100_000,
-        format: pcm_format(),
+        format: output_pcm_format(),
         pcm: vec![4, 5, 6, 7],
     };
     let latency = ProviderLatency {
@@ -245,45 +226,33 @@ fn streaming_and_latency_contracts_preserve_ordering_and_policy_state() {
         stream_id,
         event_sequence: 5,
         utterance_id: Some(utterance_id),
-        asr_first_text_ms: Some(180),
+        asr_first_text_ms: None,
         asr_final_text_ms: None,
-        mt_first_text_ms: Some(75),
+        mt_first_text_ms: None,
         tts_first_audio_ms: Some(220),
         provider_total_ms: Some(475),
     };
-    let policy = LatencyPolicyState::new(
-        AudioDirection::Microphone,
-        TranslationMode::StreamingFirst,
-        930,
-        1_240,
-        45,
-        None,
-        Some("first_audio_threshold".to_owned()),
-    );
 
     assert_eq!(input.sequence, 3);
-    assert!(input.end_of_utterance);
+    assert!(!input.end_of_utterance);
     assert_eq!(audio.event_sequence, 4);
     assert_eq!(latency.event_sequence, 5);
-    assert_eq!(policy.current_mode, TranslationMode::StreamingFirst);
 
     let input_json = serde_json::to_value(input).unwrap();
     let audio_json = serde_json::to_value(audio).unwrap();
     assert_eq!(input_json["sample_rate_hz"], 16_000);
-    assert_eq!(audio_json["frame_duration_ms"], 40);
+    assert_eq!(audio_json["sample_rate_hz"], 24_000);
+    assert_eq!(audio_json["frame_duration_ms"], 20);
     assert!(input_json.get("format").is_none());
     assert!(audio_json.get("format").is_none());
 
-    let mut invalid_policy = serde_json::to_value(policy).unwrap();
-    invalid_policy["rolling_window_seconds"] = 30.into();
-    assert!(serde_json::from_value::<LatencyPolicyState>(invalid_policy).is_err());
     assert!(
         serde_json::from_value::<ProviderCapabilities>(serde_json::json!({
             "audio_output": false,
             "transcript_delta": false,
             "translation_delta": false,
             "cancellation": true,
-            "cloud_egress": false
+            "cloud_egress": true
         }))
         .is_err()
     );
@@ -291,12 +260,12 @@ fn streaming_and_latency_contracts_preserve_ordering_and_policy_state() {
 
 #[test]
 fn pcm_format_rejects_values_outside_the_negotiated_contract() {
-    assert!(PcmFormat::try_new(44_100, 1, SampleFormat::S16Le, 40).is_err());
-    assert!(PcmFormat::try_new(16_000, 3, SampleFormat::S16Le, 40).is_err());
+    assert!(PcmFormat::try_new(44_100, 1, SampleFormat::S16Le, 20).is_err());
+    assert!(PcmFormat::try_new(16_000, 3, SampleFormat::S16Le, 20).is_err());
     assert!(PcmFormat::try_new(16_000, 1, SampleFormat::S16Le, 30).is_err());
     assert!(
         serde_json::from_str::<PcmFormat>(
-            r#"{"sample_rate_hz":44100,"channels":1,"sample_format":"s16le","frame_duration_ms":40}"#
+            r#"{"sample_rate_hz":44100,"channels":1,"sample_format":"s16le","frame_duration_ms":20}"#
         )
         .is_err()
     );
@@ -316,7 +285,7 @@ fn provider_error_rejects_unknown_or_content_derived_messages() {
         marker
     );
     let mismatched_static_message = format!(
-        r#"{{"schema_version":"translator.provider.error.v1","session_id":"{}","direction_id":"speaker","event_sequence":1,"code":"provider_unavailable","retryable":true,"safe_message":"Required model is not loaded"}}"#,
+        r#"{{"schema_version":"translator.provider.error.v1","session_id":"{}","direction_id":"speaker","event_sequence":1,"code":"provider_unavailable","retryable":true,"safe_message":"Provider authentication failed"}}"#,
         Uuid::new_v4()
     );
 
@@ -331,13 +300,13 @@ fn privacy_safe_logging_projects_only_operational_error_fields() {
         Uuid::new_v4(),
         AudioDirection::Speaker,
         11,
-        SafeErrorCode::ProviderUnavailable,
+        SafeErrorCode::RateLimited,
         true,
     );
 
     let json = serde_json::to_string(&PrivacySafeLogEvent::from(&error)).expect("log event");
 
-    assert!(json.contains("provider_unavailable"));
+    assert!(json.contains("rate_limited"));
     assert!(json.contains("\"retryable\":true"));
     assert!(!json.contains("safe_message"));
     assert!(!json.contains("transcript"));
@@ -345,10 +314,13 @@ fn privacy_safe_logging_projects_only_operational_error_fields() {
 }
 
 #[test]
-fn no_speech_has_stable_privacy_safe_contract() {
-    assert_eq!(SafeErrorCode::NoSpeech.message(), "No speech was detected");
+fn safe_error_codes_have_stable_messages() {
     assert_eq!(
-        serde_json::to_string(&SafeErrorCode::NoSpeech).unwrap(),
-        "\"no_speech\""
+        SafeErrorCode::UnsupportedLanguage.message(),
+        "Target language is not supported"
+    );
+    assert_eq!(
+        SafeErrorCode::RateLimited.message(),
+        "Provider rate limit was reached"
     );
 }

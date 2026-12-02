@@ -8,6 +8,7 @@ use std::{
 
 use tempfile::tempdir;
 use tonic::Code;
+use translator_core::{DEFAULT_GEMINI_MODEL_ID, TargetLanguageCode};
 use translator_daemon::{
     GRACEFUL_SHUTDOWN_TIMEOUT, ProcessSidecarRuntime, SidecarSupervisor, SupervisorError,
 };
@@ -15,9 +16,8 @@ use translator_ipc::{
     ProviderEventValidator, ProviderSessionContract, ProviderStreamClient, authenticated_request,
     connect_provider,
     provider::{
-        AudioDirection, Language, OpenProviderSession, PcmFormat, ProviderId, ProviderProbeRequest,
-        ProviderRequest, SampleFormat, TranslationMode, VoiceEngine, VoiceGender, VoiceProfile,
-        provider_request,
+        AudioDirection, OpenProviderSession, PcmFormat, ProviderId, ProviderProbeRequest,
+        ProviderRequest, SampleFormat, provider_request,
     },
     wait_provider_ready,
 };
@@ -33,30 +33,30 @@ fn workspace_root() -> PathBuf {
 }
 
 fn session_contract(session_id: Uuid, direction: AudioDirection) -> ProviderSessionContract {
-    let (source_language, target_language) = match direction {
-        AudioDirection::Microphone => (Language::Ru, Language::En),
-        AudioDirection::Speaker => (Language::En, Language::Ru),
+    let target_language_code = match direction {
+        AudioDirection::Microphone => TargetLanguageCode::try_new("en").unwrap(),
+        AudioDirection::Speaker => TargetLanguageCode::try_new("ru").unwrap(),
         AudioDirection::Unspecified => unreachable!(),
     };
     ProviderSessionContract {
         session_id,
         stream_id: Uuid::nil(),
-        provider_id: ProviderId::Local,
+        provider_id: ProviderId::Gemini,
         direction_id: direction,
-        source_language,
-        target_language,
-        mode: TranslationMode::QualityFirst,
+        target_language_code,
+        echo_target_language: false,
+        model_id: Some(DEFAULT_GEMINI_MODEL_ID.to_owned()),
         input_format: PcmFormat {
             sample_rate_hz: 16_000,
             channels: 1,
             sample_format: SampleFormat::S16le.into(),
-            frame_duration_ms: 100,
+            frame_duration_ms: 20,
         },
         output_format: PcmFormat {
-            sample_rate_hz: 16_000,
+            sample_rate_hz: 24_000,
             channels: 1,
             sample_format: SampleFormat::S16le.into(),
-            frame_duration_ms: 100,
+            frame_duration_ms: 20,
         },
         debug_text_enabled: false,
     }
@@ -71,19 +71,15 @@ fn open_request(contract: &ProviderSessionContract) -> ProviderRequest {
                 schema_version: "translator.provider.open_session.v1".into(),
                 session_id: contract.session_id.to_string(),
                 provider_id: contract.provider_id.into(),
+                model_id: contract
+                    .model_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GEMINI_MODEL_ID.to_owned()),
                 direction_id: contract.direction_id.into(),
-                source_language: contract.source_language.into(),
-                target_language: contract.target_language.into(),
-                mode: contract.mode.into(),
+                target_language_code: contract.target_language_code.as_str().to_owned(),
+                echo_target_language: contract.echo_target_language,
                 requested_input_format: Some(input_format),
                 requested_output_format: Some(output_format),
-                voice_profile: Some(VoiceProfile {
-                    language: contract.target_language.into(),
-                    gender: VoiceGender::Male.into(),
-                    engine: VoiceEngine::Piper.into(),
-                    model_path: None,
-                    provider_voice_id: None,
-                }),
                 debug_text_enabled: contract.debug_text_enabled,
             },
         )),
@@ -121,7 +117,7 @@ fn process_runtime(
     fs::write(
         &launcher,
         format!(
-            "#!/bin/sh\nexport TRANSLATOR_LOCAL_RUNTIME_MODE=unavailable\nexec {} \"$@\"\n",
+            "#!/bin/sh\nexport TRANSLATOR_SIDECAR_TEST_BACKEND=mock\nexec {} \"$@\"\n",
             python.display()
         ),
     )

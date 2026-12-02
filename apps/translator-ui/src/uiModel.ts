@@ -2,27 +2,49 @@ export type AudioDirection = "microphone" | "speaker";
 export type DebugControl = "debug_text" | "debug_capture";
 export type DebugLifecycleEvent =
   | "session_stop"
-  | "provider_switch"
   | "daemon_restart"
   | "ui_close";
-export type Language = "ru" | "en";
-export type ProviderId = "local" | "openai";
-export type TranslationMode = "quality_first" | "balanced" | "streaming_first";
-export type VoiceEngine = "piper" | "silero" | "openai";
-export type VoiceGender = "male" | "female";
+export type ProviderId = "gemini";
 export type AudioMixField = keyof AudioMixVolumes;
 
+export const DEFAULT_GEMINI_MODEL_ID = "gemini-3.5-live-translate-preview";
+
+export const SUPPORTED_TARGET_LANGUAGES = [
+  ["en", "English"],
+  ["ru", "Русский"],
+  ["de", "Deutsch"],
+  ["es", "Español"],
+  ["fr", "Français"],
+  ["it", "Italiano"],
+  ["pt", "Português"],
+  ["pl", "Polski"],
+  ["uk", "Українська"],
+  ["tr", "Türkçe"],
+  ["zh", "中文"],
+  ["ja", "日本語"],
+  ["ko", "한국어"],
+  ["ar", "العربية"],
+  ["hi", "हिन्दी"],
+  ["nl", "Nederlands"],
+  ["sv", "Svenska"],
+  ["cs", "Čeština"],
+  ["he", "עברית"],
+  ["vi", "Tiếng Việt"],
+] as const;
+
+export type TargetLanguageCode = (typeof SUPPORTED_TARGET_LANGUAGES)[number][0];
+
 export interface DebugTextEvent {
+  direction_id?: AudioDirection;
   transcript: string;
   translation: string;
 }
 
 export interface DirectionState {
   direction_id: AudioDirection;
-  source_language: Language;
-  target_language: Language;
+  target_language: TargetLanguageCode;
+  echo_target_language: boolean;
   enabled: boolean;
-  voice_profile: VoiceProfile;
 }
 
 export interface AudioMixVolumes {
@@ -30,24 +52,6 @@ export interface AudioMixVolumes {
   microphone_translation_percent: number;
   speaker_original_percent: number;
   speaker_translation_percent: number;
-}
-
-export interface VoiceProfile {
-  language: Language;
-  gender: VoiceGender;
-  engine: VoiceEngine;
-  model_path?: string | null;
-  provider_voice_id?: string | null;
-}
-
-export interface LatencyPolicyState {
-  direction_id: AudioDirection;
-  current_mode: TranslationMode;
-  p50_first_audio_ms?: number | null;
-  p95_first_audio_ms: number;
-  p95_last_audio_ms: number;
-  p95_queue_lag_ms: number;
-  reason?: string | null;
 }
 
 export interface AudioEndpointState {
@@ -162,8 +166,9 @@ export interface RuntimeSnapshot {
   directions?: DirectionState[];
   audio_mix?: AudioMixVolumes;
   provider_id: ProviderId;
+  model_id?: string;
   audio_leaves_machine?: boolean;
-  latency_policy?: LatencyPolicyState[];
+  latest_debug_text?: DebugTextEvent | null;
   audio_graph?: AudioGraphState | null;
   routes?: RoutingState | null;
   devices?: DeviceState | null;
@@ -173,11 +178,10 @@ export interface RuntimeSnapshot {
 export interface UiModel {
   debugTextWarning: boolean;
   debugCaptureWarning: boolean;
-  cloudWarningVisible: boolean;
   audioLeavesMachine: boolean;
+  modelId: string;
   acousticFeedbackWarning: boolean;
   visibleDebugText: DebugTextEvent[];
-  latencyDebt: ReturnType<typeof classifyTask7LatencyDebt>;
   diagnostics: ReturnType<typeof roundTripControlState>;
   audioMix: AudioMixVolumes;
 }
@@ -240,20 +244,25 @@ export class DebugTextRing {
 
 export function buildUiModel(snapshot: RuntimeSnapshot): UiModel {
   const status = snapshot.self_test?.status;
-  const debugText =
-    snapshot.debug_text_enabled && status?.debug_text ? [status.debug_text] : [];
+  const visibleDebugText: DebugTextEvent[] = [];
+  if (snapshot.debug_text_enabled) {
+    if (snapshot.latest_debug_text) {
+      visibleDebugText.push(snapshot.latest_debug_text);
+    }
+    if (status?.debug_text) {
+      visibleDebugText.push(status.debug_text);
+    }
+  }
 
   return {
     debugTextWarning: snapshot.debug_text_enabled,
     debugCaptureWarning: snapshot.debug_capture_enabled,
-    cloudWarningVisible: snapshot.provider_id === "openai",
-    audioLeavesMachine:
-      snapshot.audio_leaves_machine ?? snapshot.provider_id === "openai",
+    audioLeavesMachine: snapshot.audio_leaves_machine ?? true,
+    modelId: snapshot.model_id?.trim() || DEFAULT_GEMINI_MODEL_ID,
     acousticFeedbackWarning:
       snapshot.devices?.acoustic.full_duplex_allowed === false ||
       snapshot.audio_graph?.health === "degraded",
-    visibleDebugText: debugText,
-    latencyDebt: classifyTask7LatencyDebt(status),
+    visibleDebugText,
     diagnostics: roundTripControlState(status),
     audioMix: normalizeAudioMix(snapshot.audio_mix),
   };
@@ -288,47 +297,6 @@ export function debugToggleIntent(control: DebugControl, enabled: boolean) {
   };
 }
 
-export function providerPatchIntent(
-  providerId: ProviderId,
-  cloudOptIn: boolean,
-) {
-  const cloudWarningVisible = providerId === "openai";
-  if (cloudWarningVisible && !cloudOptIn) {
-    return {
-      blocked: true,
-      code: "cloud_provider_opt_in_required",
-      cloudWarningVisible,
-      command: null,
-      args: null,
-    };
-  }
-  return {
-    blocked: false,
-    code: null,
-    cloudWarningVisible,
-    command: "translator_set_provider",
-    args: { providerId, cloudOptIn },
-  };
-}
-
-export function cloudOptInChangeIntent(
-  currentProviderId: ProviderId,
-  cloudOptIn: boolean,
-) {
-  if (currentProviderId === "openai" && !cloudOptIn) {
-    return {
-      command: "translator_set_provider",
-      args: { providerId: "local", cloudOptIn: false },
-      revokesCloudProvider: true,
-    };
-  }
-  return {
-    command: null,
-    args: null,
-    revokesCloudProvider: false,
-  };
-}
-
 export function audioMixPatchIntent(field: AudioMixField, value: number) {
   return {
     command: "translator_set_audio_mix",
@@ -359,6 +327,26 @@ export function directionToggleIntent(
   };
 }
 
+export function directionTargetIntent(
+  directionId: AudioDirection,
+  targetLanguage: TargetLanguageCode,
+) {
+  return {
+    command: "translator_set_direction",
+    args: { directionId, targetLanguage },
+  };
+}
+
+export function directionEchoIntent(
+  directionId: AudioDirection,
+  echoTargetLanguage: boolean,
+) {
+  return {
+    command: "translator_set_direction",
+    args: { directionId, echoTargetLanguage },
+  };
+}
+
 function audioMixArgument(field: AudioMixField): string {
   const parts = field.split("_");
   return parts
@@ -366,33 +354,6 @@ function audioMixArgument(field: AudioMixField): string {
       index === 0 ? part : part.charAt(0).toUpperCase() + part.slice(1),
     )
     .join("");
-}
-
-export function classifyTask7LatencyDebt(status: RoundTripStatus | undefined) {
-  const total =
-    status?.latency.physical_mic_onset_to_returned_ru_first_audible_ms ?? null;
-  if (!total) {
-    return {
-      classification: "unknown",
-      requiresProviderComparison: true,
-    };
-  }
-  if (total <= 1000) {
-    return {
-      classification: "meets_target",
-      requiresProviderComparison: false,
-    };
-  }
-  if (total <= 1500) {
-    return {
-      classification: "usable_degraded",
-      requiresProviderComparison: false,
-    };
-  }
-  return {
-    classification: "fails_usable_limit",
-    requiresProviderComparison: true,
-  };
 }
 
 export function roundTripControlState(status: RoundTripStatus | undefined) {
@@ -413,47 +374,15 @@ export function roundTripControlState(status: RoundTripStatus | undefined) {
 export function lifecycleEventClearsDebugText(
   event: DebugLifecycleEvent,
 ): boolean {
-  return [
-    "session_stop",
-    "provider_switch",
-    "daemon_restart",
-    "ui_close",
-  ].includes(event);
+  return ["session_stop", "daemon_restart", "ui_close"].includes(event);
 }
 
-export function labelLanguage(language: Language | undefined): string {
-  switch (language) {
-    case "ru":
-      return "Русский";
-    case "en":
-      return "English";
-    default:
-      return "—";
+export function labelLanguage(language: string | undefined): string {
+  if (!language) {
+    return "—";
   }
-}
-
-export function labelMode(mode: TranslationMode | undefined): string {
-  switch (mode) {
-    case "quality_first":
-      return "Quality-first";
-    case "balanced":
-      return "Balanced";
-    case "streaming_first":
-      return "Streaming-first";
-    default:
-      return "—";
-  }
-}
-
-export function labelVoiceGender(gender: VoiceGender | undefined): string {
-  switch (gender) {
-    case "female":
-      return "Женский";
-    case "male":
-      return "Мужской";
-    default:
-      return "—";
-  }
+  const match = SUPPORTED_TARGET_LANGUAGES.find(([code]) => code === language);
+  return match ? match[1] : language;
 }
 
 export function formatMs(value: number | null | undefined): string {

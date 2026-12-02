@@ -8,10 +8,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TranslatorUiCompactLayoutTests(unittest.TestCase):
-    def test_direction_panels_do_not_render_low_value_detail_table(self) -> None:
+    def test_direction_panels_expose_gemini_controls_without_obsolete_fields(self) -> None:
         source = (ROOT / "apps/translator-ui/src/main.ts").read_text()
 
-        for label in (
+        for removed in (
             'detail("Канал"',
             'detail("Режим"',
             'detail("Latency p50"',
@@ -19,11 +19,17 @@ class TranslatorUiCompactLayoutTests(unittest.TestCase):
             'detail("Latency p95 last"',
             'detail("Degradation"',
             'detail("Голос"',
+            'labeledControl("Mode"',
+            'labeledControl("Voice"',
+            "Cloud opt-in",
+            "providerControl",
+            "Task 7 latency debt",
         ):
-            self.assertNotIn(label, source)
+            self.assertNotIn(removed, source)
 
-        self.assertIn('labeledControl("Mode", mode)', source)
-        self.assertIn('labeledControl("Voice", voice)', source)
+        self.assertIn('labeledControl("Target", targetSelect)', source)
+        self.assertIn("echoToggle(direction)", source)
+        self.assertIn("Google Cloud", source)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Live end-to-end Gemini Live Translate smoke test over authenticated UDS gRPC."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import secrets
+import struct
+import sys
+import tempfile
+import time
+from pathlib import Path
+from uuid import UUID, uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+SIDECAR_ROOT = ROOT / "sidecar"
+SIDECAR_PYTHON = SIDECAR_ROOT / ".venv" / "bin" / "python"
+
+
+def _ensure_sidecar_python() -> None:
+    try:
+        import google.genai  # noqa: F401
+        import grpc  # noqa: F401
+    except ImportError:
+        if os.environ.get("TRANSLATOR_SMOKE_REEXEC") != "1" and SIDECAR_PYTHON.exists():
+            env = dict(os.environ)
+            env["TRANSLATOR_SMOKE_REEXEC"] = "1"
+            env["VIRTUAL_ENV"] = str(SIDECAR_ROOT / ".venv")
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{SIDECAR_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(SIDECAR_ROOT)
+            )
+            os.execve(str(SIDECAR_PYTHON), [str(SIDECAR_PYTHON), __file__, *sys.argv[1:]], env)
+        raise
+
+
+_ensure_sidecar_python()
+if str(SIDECAR_ROOT) not in sys.path:
+    sys.path.insert(0, str(SIDECAR_ROOT))
+
+import grpc  # noqa: E402
+from translator_sidecar.gemini_provider import (  # noqa: E402
+    GEMINI_INPUT_FRAME_BYTES,
+    GEMINI_LIVE_TRANSLATE_MODEL,
+)
+from translator_sidecar.generated.translator.provider.v1 import (  # noqa: E402
+    provider_pb2,
+    provider_pb2_grpc,
+)
+
+
+def _load_gemini_api_key() -> str:
+    env_value = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_value:
+        return env_value
+    env_file = ROOT / ".env"
+    if env_file.is_file():
+        for raw_line in env_file.read_text().splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == "GEMINI_API_KEY":
+                cleaned = val.strip().strip('"').strip("'")
+                if cleaned:
+                    return cleaned
+    raise RuntimeError("GEMINI_API_KEY missing in environment and .env")
+
+
+def _latest_speech_pcm(lang: str, max_seconds: float = 8.0) -> bytes:
+    candidates = sorted((ROOT / "output" / "podcast-quality").glob(f"*/{lang}/source.s16le"))
+    if not candidates:
+        raise FileNotFoundError(f"no {lang} source.s16le speech sample found under output/podcast-quality")
+    data = candidates[-1].read_bytes()
+    max_bytes = int(max_seconds * 16_000 * 2)
+    usable = data[:max_bytes]
+    aligned = (len(usable) // GEMINI_INPUT_FRAME_BYTES) * GEMINI_INPUT_FRAME_BYTES
+    if aligned < GEMINI_INPUT_FRAME_BYTES:
+        raise ValueError(f"speech sample {candidates[-1]} too short")
+    return usable[:aligned]
+
+
+def _pcm16_rms(pcm: bytes) -> float:
+    sample_count = len(pcm) // 2
+    if sample_count == 0:
+        return 0.0
+    samples = struct.unpack(f"<{sample_count}h", pcm[: sample_count * 2])
+    mean_square = sum(sample * sample for sample in samples) / sample_count
+    return math.sqrt(mean_square)
+
+
+async def _wait_for_probe(
+    stub: provider_pb2_grpc.ProviderTransportStub,
+    metadata: tuple[tuple[str, str], ...],
+    generation_id: UUID,
+    timeout_s: float = 15.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            resp = await stub.Probe(
+                provider_pb2.ProviderProbeRequest(
+                    schema_version="translator.provider.probe_request.v1"
+                ),
+                metadata=metadata,
+                timeout=2.0,
+            )
+            if resp.provider_ready and resp.generation_id == str(generation_id):
+                return {
+                    "provider_ready": resp.provider_ready,
+                    "generation_match": True,
+                }
+        except Exception as exc:  # pragma: no cover - startup poll
+            last_error = exc
+        await asyncio.sleep(0.1)
+    raise RuntimeError(f"sidecar probe timed out: {last_error}")
+
+
+async def _run_direction_case(
+    stub: provider_pb2_grpc.ProviderTransportStub,
+    metadata: tuple[tuple[str, str], ...],
+    *,
+    name: str,
+    direction: int,
+    target_language_code: str,
+    debug_text_enabled: bool,
+    pcm_payload: bytes,
+    tail_silence_seconds: float,
+    expect_audio: bool,
+) -> dict[str, object]:
+    session_id = uuid4()
+    stream_id = str(uuid4())
+    utterance_id = str(uuid4())
+    req_q: asyncio.Queue[provider_pb2.ProviderRequest | None] = asyncio.Queue()
+
+    opened_event = asyncio.Event()
+    opened_info: dict[str, object] = {}
+    health_seen: dict[str, object] = {}
+    audio_chunks = 0
+    audible_chunks = 0
+    audio_bytes = 0
+    max_rms = 0.0
+    transcript_events = 0
+    translation_events = 0
+    errors: list[dict[str, object]] = []
+    closed_seen = False
+    first_send_monotonic: float | None = None
+    first_audio_monotonic: float | None = None
+
+    await req_q.put(
+        provider_pb2.ProviderRequest(
+            open_session=provider_pb2.OpenProviderSession(
+                schema_version="translator.provider.open_session.v1",
+                session_id=str(session_id),
+                provider_id=provider_pb2.PROVIDER_ID_GEMINI,
+                model_id=GEMINI_LIVE_TRANSLATE_MODEL,
+                direction_id=direction,
+                target_language_code=target_language_code,
+                echo_target_language=False,
+                requested_input_format=provider_pb2.PcmFormat(
+                    sample_rate_hz=16_000,
+                    channels=1,
+                    sample_format=provider_pb2.SAMPLE_FORMAT_S16LE,
+                    frame_duration_ms=20,
+                ),
+                requested_output_format=provider_pb2.PcmFormat(
+                    sample_rate_hz=24_000,
+                    channels=1,
+                    sample_format=provider_pb2.SAMPLE_FORMAT_S16LE,
+                    frame_duration_ms=20,
+                ),
+                debug_text_enabled=debug_text_enabled,
+            )
+        )
+    )
+
+    async def req_gen():
+        while True:
+            item = await req_q.get()
+            if item is None:
+                return
+            yield item
+
+    call = stub.Stream(req_gen(), metadata=metadata)
+
+    async def read_events() -> None:
+        nonlocal audio_chunks, audible_chunks, audio_bytes, max_rms
+        nonlocal transcript_events, translation_events, closed_seen
+        nonlocal first_audio_monotonic
+        async for event in call:
+            kind = event.WhichOneof("event")
+            if kind == "session_opened":
+                opened_info["cloud_egress"] = event.session_opened.capabilities.cloud_egress
+                opened_info["output_rate_hz"] = event.session_opened.negotiated_output_format.sample_rate_hz
+                opened_info["output_frame_ms"] = event.session_opened.negotiated_output_format.frame_duration_ms
+                opened_event.set()
+            elif kind == "health":
+                health = event.health
+                model_id = health.models[0].id if health.models else ""
+                device = health.models[0].device if health.models else 0
+                health_seen.update(
+                    {
+                        "provider_id": health.provider_id,
+                        "state": health.state,
+                        "model_id": model_id,
+                        "compute_device": device,
+                    }
+                )
+            elif kind == "audio_delta":
+                if first_audio_monotonic is None:
+                    first_audio_monotonic = time.monotonic()
+                rms = _pcm16_rms(event.audio_delta.pcm)
+                if rms > max_rms:
+                    max_rms = rms
+                if rms >= 200.0:
+                    audible_chunks += 1
+                audio_chunks += 1
+                audio_bytes += len(event.audio_delta.pcm)
+            elif kind == "transcript_delta":
+                transcript_events += 1
+            elif kind == "translation_delta":
+                translation_events += 1
+            elif kind == "error":
+                errors.append(
+                    {
+                        "code": event.error.code,
+                        "safe_message": event.error.safe_message,
+                    }
+                )
+            elif kind == "session_closed":
+                closed_seen = True
+                break
+
+    reader = asyncio.create_task(read_events())
+    try:
+        await asyncio.wait_for(opened_event.wait(), timeout=20.0)
+        assert opened_info.get("cloud_egress") is True, opened_info
+        assert opened_info.get("output_rate_hz") == 24_000, opened_info
+
+        frames = [
+            pcm_payload[offset : offset + GEMINI_INPUT_FRAME_BYTES]
+            for offset in range(0, len(pcm_payload), GEMINI_INPUT_FRAME_BYTES)
+        ]
+        tail_frames = [b"\x00" * GEMINI_INPUT_FRAME_BYTES] * int(tail_silence_seconds * 50)
+        seq = 0
+        for chunk in frames + tail_frames:
+            if first_send_monotonic is None:
+                first_send_monotonic = time.monotonic()
+            await req_q.put(
+                provider_pb2.ProviderRequest(
+                    input_frame=provider_pb2.ProviderInputFrame(
+                        schema_version="translator.provider.input.v1",
+                        session_id=str(session_id),
+                        direction_id=direction,
+                        stream_id=stream_id,
+                        utterance_id=utterance_id,
+                        sequence=seq,
+                        capture_monotonic_ns=seq * 20_000_000,
+                        sample_rate_hz=16_000,
+                        channels=1,
+                        sample_format=provider_pb2.SAMPLE_FORMAT_S16LE,
+                        frame_duration_ms=20,
+                        target_language_code=target_language_code,
+                        pcm=chunk,
+                        end_of_utterance=False,
+                    )
+                )
+            )
+            seq += 1
+            await asyncio.sleep(0.02)
+
+        await req_q.put(
+            provider_pb2.ProviderRequest(
+                close_session=provider_pb2.CloseProviderSession(
+                    schema_version="translator.provider.close_session.v1",
+                    session_id=str(session_id),
+                    reason=provider_pb2.CLOSE_REQUEST_REASON_USER_STOP,
+                )
+            )
+        )
+        await req_q.put(None)
+        await asyncio.wait_for(reader, timeout=20.0)
+    finally:
+        if not reader.done():
+            reader.cancel()
+
+    assert not errors, f"{name} returned provider errors: {errors}"
+    assert closed_seen, f"{name} did not emit session_closed"
+    if expect_audio:
+        assert audio_bytes > 0 and max_rms >= 500.0, (
+            f"{name} produced insufficient 24 kHz translated audio (bytes={audio_bytes}, max_rms={max_rms:.1f})"
+        )
+    else:
+        assert audible_chunks == 0 and max_rms < 100.0, (
+            f"{name} unexpectedly produced audible reply during silence (audible_chunks={audible_chunks}, max_rms={max_rms:.1f})"
+        )
+        assert transcript_events == 0 and translation_events == 0, (
+            f"{name} hallucinated text during silence (tr={transcript_events}, trl={translation_events})"
+        )
+    if not debug_text_enabled:
+        assert transcript_events == 0 and translation_events == 0, (
+            f"{name} leaked debug text while debug_text_enabled=False"
+        )
+
+    ttfa_ms = (
+        round((first_audio_monotonic - first_send_monotonic) * 1000)
+        if first_audio_monotonic is not None and first_send_monotonic is not None
+        else None
+    )
+    return {
+        "case": name,
+        "target_language_code": target_language_code,
+        "debug_text_enabled": debug_text_enabled,
+        "output_rate_hz": opened_info.get("output_rate_hz"),
+        "cloud_egress": opened_info.get("cloud_egress"),
+        "health": health_seen,
+        "output_audio_chunks": audio_chunks,
+        "audible_chunks": audible_chunks,
+        "output_audio_bytes": audio_bytes,
+        "max_rms": round(max_rms, 1),
+        "transcript_events": transcript_events,
+        "translation_events": translation_events,
+        "ttfa_ms": ttfa_ms,
+    }
+
+
+async def _run_all() -> dict[str, object]:
+    api_key = _load_gemini_api_key()
+    ru_pcm = _latest_speech_pcm("ru", max_seconds=8.0)
+    en_pcm = _latest_speech_pcm("en", max_seconds=8.0)
+    silence_pcm = b"\x00" * (GEMINI_INPUT_FRAME_BYTES * 125)  # 2.5 s
+
+    generation_id = uuid4()
+    token = secrets.token_hex(32)
+    with tempfile.TemporaryDirectory(prefix="translator-gemini-smoke-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        tmp_path.chmod(0o700)
+        socket_path = tmp_path / "sidecar.sock"
+
+        env = dict(os.environ)
+        env.pop("TRANSLATOR_SIDECAR_TEST_BACKEND", None)
+        env["GEMINI_API_KEY"] = api_key
+        env["TRANSLATOR_SIDECAR_SOCKET"] = str(socket_path)
+        env["TRANSLATOR_SIDECAR_TOKEN"] = token
+        env["TRANSLATOR_SIDECAR_GENERATION"] = str(generation_id)
+        env["PYTHONPATH"] = str(SIDECAR_ROOT)
+
+        proc = await asyncio.create_subprocess_exec(
+            str(SIDECAR_PYTHON),
+            "-m",
+            "translator_sidecar",
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with grpc.aio.insecure_channel(f"unix:{socket_path}") as channel:
+                stub = provider_pb2_grpc.ProviderTransportStub(channel)
+                metadata = (("authorization", f"Bearer {token}"),)
+                probe = await _wait_for_probe(stub, metadata, generation_id)
+
+                ru_en = await _run_direction_case(
+                    stub,
+                    metadata,
+                    name="ru_to_en",
+                    direction=provider_pb2.AUDIO_DIRECTION_MICROPHONE,
+                    target_language_code="en",
+                    debug_text_enabled=False,
+                    pcm_payload=ru_pcm,
+                    tail_silence_seconds=4.0,
+                    expect_audio=True,
+                )
+                assert ru_en["health"].get("provider_id") == provider_pb2.PROVIDER_ID_GEMINI
+                assert ru_en["health"].get("model_id") == GEMINI_LIVE_TRANSLATE_MODEL
+                assert ru_en["health"].get("compute_device") == provider_pb2.COMPUTE_DEVICE_CLOUD
+
+                en_ru = await _run_direction_case(
+                    stub,
+                    metadata,
+                    name="en_to_ru",
+                    direction=provider_pb2.AUDIO_DIRECTION_SPEAKER,
+                    target_language_code="ru",
+                    debug_text_enabled=True,
+                    pcm_payload=en_pcm,
+                    tail_silence_seconds=4.0,
+                    expect_audio=True,
+                )
+
+                silence = await _run_direction_case(
+                    stub,
+                    metadata,
+                    name="silence_non_reply",
+                    direction=provider_pb2.AUDIO_DIRECTION_MICROPHONE,
+                    target_language_code="en",
+                    debug_text_enabled=True,
+                    pcm_payload=silence_pcm,
+                    tail_silence_seconds=2.0,
+                    expect_audio=False,
+                )
+
+                return {
+                    "schema_version": "translator.gemini-live-smoke.v1",
+                    "model_id": GEMINI_LIVE_TRANSLATE_MODEL,
+                    "probe": probe,
+                    "cases": [ru_en, en_ru, silence],
+                    "passed": True,
+                }
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+
+
+def main() -> int:
+    report = asyncio.run(_run_all())
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
