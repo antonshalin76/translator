@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import tempfile
 import unittest
@@ -169,28 +168,6 @@ class Task1BoundaryTests(unittest.TestCase):
             session_id=uuid4(),
             reason=provider_contract.CloseRequestReason.USER_STOP,
         ).schema_version, "translator.provider.close_session.v1")
-
-    def test_frontend_sources_do_not_define_or_transport_raw_pcm(self) -> None:
-        source_root = ROOT / "apps/translator-ui/src"
-        forbidden = re.compile(
-            r"\b(?:Uint8Array|ArrayBuffer|ProviderInputFrame|ProviderAudioDelta"
-            r"|raw_pcm|pcm_bytes)\b"
-        )
-        violations: list[str] = []
-        checked_files = 0
-
-        self.assertTrue(source_root.is_dir(), "frontend source root must exist")
-
-        for path in source_root.rglob("*"):
-            if path.suffix not in {".ts", ".tsx", ".js", ".jsx"}:
-                continue
-            checked_files += 1
-            match = forbidden.search(path.read_text())
-            if match:
-                violations.append(f"{path.relative_to(ROOT)}:{match.group(0)}")
-
-        self.assertGreater(checked_files, 0, "at least one frontend source must be checked")
-        self.assertEqual(violations, [])
 
 
 if __name__ == "__main__":

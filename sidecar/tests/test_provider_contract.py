@@ -61,9 +61,19 @@ def test_target_language_code_validates_bcp47_and_rejects_invalid() -> None:
     assert validate_target_language_code("en") == "en"
     assert validate_target_language_code("pt-BR") == "pt-BR"
     assert validate_target_language_code("zh-Hans") == "zh-Hans"
-    assert validate_target_language_code("zh-hans") == "zh-Hans"
-    assert validate_target_language_code("EN") == "en"
-    for invalid in ("", "zz", "zh", "pt", "english", "en-us", "en_US"):
+    for invalid in (
+        "",
+        "zz",
+        "zh",
+        "pt",
+        "zh-hans",
+        "EN",
+        " en ",
+        "pt-br",
+        "english",
+        "en-us",
+        "en_US",
+    ):
         with pytest.raises(ValueError):
             validate_target_language_code(invalid)
 

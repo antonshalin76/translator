@@ -365,17 +365,11 @@ class GeminiLiveProvider:
                     if session.close_requested:
                         break
                     if config_reload:
-                        if (
-                            session.resumption_handle is None
-                            and session.mapper is not None
-                        ):
+                        if session.mapper is not None:
                             session.mapper.reset_partial_audio()
                         continue
                     if go_away:
-                        if (
-                            session.resumption_handle is None
-                            and session.mapper is not None
-                        ):
+                        if session.mapper is not None:
                             session.mapper.reset_partial_audio()
                         await self._publish_events(
                             session,

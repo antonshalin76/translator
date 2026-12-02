@@ -31,11 +31,10 @@ fn target_language_code_validates_bcp47_and_rejects_invalid() {
         TargetLanguageCode::try_new("zh-Hans").unwrap().as_str(),
         "zh-Hans"
     );
-    assert_eq!(
-        TargetLanguageCode::try_new("zh-hans").unwrap().as_str(),
-        "zh-Hans"
-    );
-    assert_eq!(TargetLanguageCode::try_new("EN").unwrap().as_str(), "en");
+    assert!(TargetLanguageCode::try_new("zh-hans").is_err());
+    assert!(TargetLanguageCode::try_new("EN").is_err());
+    assert!(TargetLanguageCode::try_new(" en ").is_err());
+    assert!(TargetLanguageCode::try_new("pt-br").is_err());
     assert!(TargetLanguageCode::try_new("").is_err());
     assert!(TargetLanguageCode::try_new("zz").is_err());
     assert!(TargetLanguageCode::try_new("zh").is_err());

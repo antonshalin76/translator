@@ -33,19 +33,11 @@ SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "vi",
 )
 
-_CANONICAL_TARGET_LANGUAGES: dict[str, str] = {
-    code.lower(): code for code in SUPPORTED_TARGET_LANGUAGE_CODES
-}
-
-
 def validate_target_language_code(value: str) -> str:
-    """Validate against the canonical Gemini Live Translate allowlist (e.g. 'en', 'pt-BR', 'zh-Hans')."""
-    if not isinstance(value, str):
-        raise ValueError("invalid BCP-47 target language code")
-    canonical = _CANONICAL_TARGET_LANGUAGES.get(value.strip().lower())
-    if canonical is None:
+    """Validate exact membership in the canonical Gemini Live Translate allowlist (e.g. 'en', 'pt-BR', 'zh-Hans')."""
+    if not isinstance(value, str) or value not in SUPPORTED_TARGET_LANGUAGE_CODES:
         raise ValueError("unsupported BCP-47 target language code")
-    return canonical
+    return value
 
 
 TargetLanguageCode = Annotated[str, AfterValidator(validate_target_language_code)]

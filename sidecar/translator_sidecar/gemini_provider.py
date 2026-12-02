@@ -194,6 +194,8 @@ class GeminiEventMapper:
         self._remainder = b""
 
     def rollback_audio_sequence(self, next_sequence: int) -> None:
+        if next_sequence != self._audio_sequence:
+            self._remainder = b""
         self._audio_sequence = next_sequence
 
     def map_message(

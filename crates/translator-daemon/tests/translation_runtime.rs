@@ -366,3 +366,83 @@ fn fatal_background_exit_releases_gate_and_allows_restart_without_stop() {
     assert_eq!(runner.starts.load(Ordering::SeqCst), 2);
     controller.stop().unwrap();
 }
+
+#[test]
+fn reconfigure_holds_audio_operation_gate_lease_across_stop_and_start() {
+    struct LeaseObservingRunner {
+        gate: AudioOperationGate,
+        starts: AtomicUsize,
+        snapshots: Mutex<Vec<RuntimeSnapshot>>,
+        gate_busy_during_second_start: AtomicBool,
+    }
+
+    impl DuplexRunner for LeaseObservingRunner {
+        fn start(
+            &self,
+            _snapshot: RuntimeSnapshot,
+        ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
+            unreachable!("controller calls start_with_lease");
+        }
+
+        fn start_with_lease(
+            &self,
+            snapshot: RuntimeSnapshot,
+            lease: AudioOperationLease,
+        ) -> Result<(Box<dyn ActiveDuplexRuntime>, Option<AudioOperationLease>), DuplexRuntimeError>
+        {
+            let count = self.starts.fetch_add(1, Ordering::SeqCst);
+            self.snapshots.lock().unwrap().push(snapshot);
+            if count == 1 {
+                self.gate_busy_during_second_start.store(
+                    self.gate.acquire_human_round_trip(Uuid::new_v4()).is_err(),
+                    Ordering::SeqCst,
+                );
+            }
+            struct LeaseHoldingActive {
+                lease: Mutex<Option<AudioOperationLease>>,
+            }
+            impl ActiveDuplexRuntime for LeaseHoldingActive {
+                fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
+                    if let Some(mut lease) = self.lease.lock().unwrap().take() {
+                        let _ = lease.release();
+                    }
+                    Ok(())
+                }
+
+                fn stop_for_reconfigure(
+                    &mut self,
+                ) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
+                    Ok(self.lease.lock().unwrap().take())
+                }
+            }
+            Ok((
+                Box::new(LeaseHoldingActive {
+                    lease: Mutex::new(Some(lease)),
+                }),
+                None,
+            ))
+        }
+    }
+
+    let gate = AudioOperationGate::new();
+    let runner = Arc::new(LeaseObservingRunner {
+        gate: gate.clone(),
+        starts: AtomicUsize::new(0),
+        snapshots: Mutex::new(Vec::new()),
+        gate_busy_during_second_start: AtomicBool::new(false),
+    });
+    let controller = DuplexRuntimeHandle::with_runner_and_gate(runner.clone(), gate.clone());
+
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    let mut updated = RuntimeSnapshot::default();
+    updated.directions[0].enabled = false;
+    controller.reconfigure(updated).unwrap();
+
+    assert!(runner.gate_busy_during_second_start.load(Ordering::SeqCst));
+    assert_eq!(runner.starts.load(Ordering::SeqCst), 2);
+    assert!(!runner.snapshots.lock().unwrap()[1].directions[0].enabled);
+
+    controller.stop().unwrap();
+    let round_trip = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
+    drop(round_trip);
+}

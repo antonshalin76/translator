@@ -86,6 +86,10 @@ pub enum DuplexRuntimeError {
 pub trait ActiveDuplexRuntime: Send {
     fn stop(&mut self) -> Result<(), DuplexRuntimeError>;
 
+    fn stop_for_reconfigure(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
+        self.stop().map(|()| None)
+    }
+
     fn is_finished(&self) -> bool {
         false
     }
@@ -96,10 +100,6 @@ pub trait DuplexRunner: Send + Sync {
         &self,
         snapshot: RuntimeSnapshot,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError>;
-
-    fn manages_runtime_store(&self) -> bool {
-        false
-    }
 
     fn start_with_lease(
         &self,
@@ -241,6 +241,8 @@ impl ProcessDuplexRunner {
         let store = self.store.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let thread_finished = Arc::clone(&finished);
+        let keep_lease_on_stop = Arc::new(AtomicBool::new(false));
+        let thread_keep_lease = Arc::clone(&keep_lease_on_stop);
         let (stop_sender, stop_receiver) = watch::channel(false);
         let (ack_sender, ack_receiver) = std_mpsc::sync_channel(1);
         let (done_sender, done_receiver) = std_mpsc::sync_channel(1);
@@ -269,13 +271,18 @@ impl ProcessDuplexRunner {
                         Err(DuplexRuntimeError::StartFailed)
                     }
                 };
-                // Clear translation_running before releasing lease or signaling thread_finished.
+                // Clear translation_running before returning/releasing lease or signaling thread_finished.
                 worker_lifecycle.finish();
-                if let Some(mut held_lease) = lease.take() {
-                    let _ = held_lease.release();
-                }
+                let returned_lease = if thread_keep_lease.load(Ordering::Acquire) {
+                    lease.take()
+                } else {
+                    if let Some(mut held_lease) = lease.take() {
+                        let _ = held_lease.release();
+                    }
+                    None
+                };
                 thread_finished.store(true, Ordering::Release);
-                let _ = done_sender.send(result);
+                let _ = done_sender.send((result, returned_lease));
             })
             .map_err(|_| DuplexRuntimeError::StartFailed)?;
         match ack_receiver.recv_timeout(START_ACK_TIMEOUT) {
@@ -284,6 +291,7 @@ impl ProcessDuplexRunner {
                 done_receiver,
                 thread: Some(thread),
                 finished,
+                keep_lease_on_stop,
             })),
             Ok(Err(error)) => {
                 lifecycle.abort_start();
@@ -310,10 +318,6 @@ impl DuplexRunner for ProcessDuplexRunner {
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
         let launch = DuplexLaunch::try_from(snapshot)?;
         self.start_launch(launch, None)
-    }
-
-    fn manages_runtime_store(&self) -> bool {
-        self.store.is_some()
     }
 
     fn start_with_lease(
@@ -389,22 +393,36 @@ impl Drop for RunLifecycleDrop {
 
 struct ProcessActiveDuplex {
     stop_sender: watch::Sender<bool>,
-    done_receiver: std_mpsc::Receiver<Result<(), DuplexRuntimeError>>,
+    done_receiver:
+        std_mpsc::Receiver<(Result<(), DuplexRuntimeError>, Option<AudioOperationLease>)>,
     thread: Option<thread::JoinHandle<()>>,
     finished: Arc<AtomicBool>,
+    keep_lease_on_stop: Arc<AtomicBool>,
 }
 
-impl ActiveDuplexRuntime for ProcessActiveDuplex {
-    fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
+impl ProcessActiveDuplex {
+    fn finish_stop(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
         let _ = self.stop_sender.send(true);
-        let _result = self
+        let (_result, returned_lease) = self
             .done_receiver
             .recv_timeout(STOP_TIMEOUT)
             .map_err(|_| DuplexRuntimeError::StopFailed)?;
         if let Some(thread) = self.thread.take() {
             thread.join().map_err(|_| DuplexRuntimeError::StopFailed)?;
         }
+        Ok(returned_lease)
+    }
+}
+
+impl ActiveDuplexRuntime for ProcessActiveDuplex {
+    fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
+        let _ = self.finish_stop()?;
         Ok(())
+    }
+
+    fn stop_for_reconfigure(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
+        self.keep_lease_on_stop.store(true, Ordering::Release);
+        self.finish_stop()
     }
 
     fn is_finished(&self) -> bool {
@@ -449,6 +467,12 @@ impl ActiveDuplexRuntime for BypassActiveDuplex {
         self.shutdown();
         Ok(())
     }
+
+    fn stop_for_reconfigure(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
+        let lease = self.lease.take();
+        self.shutdown();
+        Ok(lease)
+    }
 }
 
 impl Drop for BypassActiveDuplex {
@@ -471,7 +495,24 @@ pub struct DuplexRuntimeHandle {
 
 struct ActiveProductionRuntime {
     runtime: Box<dyn ActiveDuplexRuntime>,
-    _lease: Option<AudioOperationLease>,
+    lease: Option<AudioOperationLease>,
+}
+
+const fn map_start_error(error: DuplexRuntimeError) -> ControlFailure {
+    ControlFailure {
+        status: match error {
+            DuplexRuntimeError::InvalidConfiguration => StatusCode::CONFLICT,
+            DuplexRuntimeError::StartFailed | DuplexRuntimeError::StopFailed => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        },
+        code: match error {
+            DuplexRuntimeError::InvalidConfiguration => "translation_precondition_failed",
+            DuplexRuntimeError::StartFailed | DuplexRuntimeError::StopFailed => {
+                "translation_start_failed"
+            }
+        },
+    }
 }
 
 impl DuplexRuntimeHandle {
@@ -519,28 +560,13 @@ impl TranslationController for DuplexRuntimeHandle {
             status: StatusCode::CONFLICT,
             code: "audio_operation_busy",
         })?;
-        let (active, remaining_lease) =
-            self.runner
-                .start_with_lease(snapshot, lease)
-                .map_err(|error| ControlFailure {
-                    status: match error {
-                        DuplexRuntimeError::InvalidConfiguration => StatusCode::CONFLICT,
-                        DuplexRuntimeError::StartFailed | DuplexRuntimeError::StopFailed => {
-                            StatusCode::SERVICE_UNAVAILABLE
-                        }
-                    },
-                    code: match error {
-                        DuplexRuntimeError::InvalidConfiguration => {
-                            "translation_precondition_failed"
-                        }
-                        DuplexRuntimeError::StartFailed | DuplexRuntimeError::StopFailed => {
-                            "translation_start_failed"
-                        }
-                    },
-                })?;
+        let (active, remaining_lease) = self
+            .runner
+            .start_with_lease(snapshot, lease)
+            .map_err(map_start_error)?;
         *state = Some(ActiveProductionRuntime {
             runtime: active,
-            _lease: remaining_lease,
+            lease: remaining_lease,
         });
         Ok(())
     }
@@ -558,8 +584,40 @@ impl TranslationController for DuplexRuntimeHandle {
         state.is_some()
     }
 
-    fn manages_runtime_store(&self) -> bool {
-        self.runner.manages_runtime_store()
+    fn reconfigure(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+        let mut state = self.active.lock().expect("duplex runtime mutex poisoned");
+        Self::reap_finished(&mut state);
+        let Some(mut previous) = state.take() else {
+            return Err(ControlFailure {
+                status: StatusCode::CONFLICT,
+                code: "translation_not_running",
+            });
+        };
+        let held_lease = previous.lease.take();
+        let reclaimed_lease =
+            previous
+                .runtime
+                .stop_for_reconfigure()
+                .map_err(|_| ControlFailure {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "translation_stop_failed",
+                })?;
+        let lease = match (held_lease, reclaimed_lease) {
+            (Some(lease), _) | (None, Some(lease)) => lease,
+            (None, None) => self.gate.acquire_production().map_err(|_| ControlFailure {
+                status: StatusCode::CONFLICT,
+                code: "audio_operation_busy",
+            })?,
+        };
+        let (active, remaining_lease) = self
+            .runner
+            .start_with_lease(snapshot, lease)
+            .map_err(map_start_error)?;
+        *state = Some(ActiveProductionRuntime {
+            runtime: active,
+            lease: remaining_lease,
+        });
+        Ok(())
     }
 }
 
@@ -1889,15 +1947,17 @@ mod tests {
         let (done_sender, done_receiver) = std_mpsc::sync_channel(1);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_thread = Arc::clone(&finished);
+        let keep_lease_on_stop = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn(move || {
             finished_thread.store(true, Ordering::Release);
-            let _ = done_sender.send(Err(DuplexRuntimeError::StartFailed));
+            let _ = done_sender.send((Err(DuplexRuntimeError::StartFailed), None));
         });
         let mut active = ProcessActiveDuplex {
             stop_sender,
             done_receiver,
             thread: Some(thread),
             finished,
+            keep_lease_on_stop,
         };
         assert_eq!(active.stop(), Ok(()));
         assert!(active.is_finished());

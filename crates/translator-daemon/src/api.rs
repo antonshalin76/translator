@@ -62,6 +62,7 @@ struct ApiState {
     manual_routes: Option<Arc<dyn ManualRouteController>>,
     audio_mix: Option<Arc<dyn AudioMixController>>,
     translation: Option<Arc<dyn TranslationController>>,
+    translation_op: Arc<tokio::sync::Mutex<()>>,
     round_trip: Option<Arc<dyn RoundTripController>>,
 }
 
@@ -134,10 +135,6 @@ pub trait TranslationController: Send + Sync {
         true
     }
 
-    fn manages_runtime_store(&self) -> bool {
-        false
-    }
-
     fn reconfigure(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
         self.stop()?;
         self.start(snapshot)
@@ -191,6 +188,7 @@ pub fn build_router_with_controllers(
         manual_routes: controllers.manual_routes,
         audio_mix: controllers.audio_mix,
         translation: controllers.translation,
+        translation_op: Arc::new(tokio::sync::Mutex::new(())),
         round_trip: controllers.round_trip,
     };
     let middleware = ServiceBuilder::new()
@@ -310,6 +308,7 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
         )
         .into_response();
     };
+    let _guard = state.translation_op.lock().await;
     let snapshot = match state.manual_routes.clone() {
         Some(manual_routes) => {
             let store = state.store.clone();
@@ -331,14 +330,8 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
         }
         None => state.store.snapshot(),
     };
-    let manages_store = controller.manages_runtime_store();
     match tokio::task::spawn_blocking(move || controller.start(snapshot)).await {
-        Ok(Ok(())) => {
-            if !manages_store {
-                state.store.set_translation_running(true);
-            }
-            Json(state.store.snapshot()).into_response()
-        }
+        Ok(Ok(())) => Json(state.store.snapshot()).into_response(),
         Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
         Err(_) => ProblemDetails::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -356,12 +349,9 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
         )
         .into_response();
     };
-    let manages_store = controller.manages_runtime_store();
+    let _guard = state.translation_op.lock().await;
     match tokio::task::spawn_blocking(move || controller.stop()).await {
         Ok(Ok(())) => {
-            if !manages_store {
-                state.store.set_translation_running(false);
-            }
             if let Some(manual_routes) = state.manual_routes.clone() {
                 let store = state.store.clone();
                 if tokio::task::spawn_blocking(move || manual_routes.refresh_audio_state(&store))
@@ -435,6 +425,7 @@ async fn patch_direction(
     State(state): State<ApiState>,
     Json(patch): Json<DirectionPatch>,
 ) -> axum::response::Response {
+    let _guard = state.translation_op.lock().await;
     let was_running = state.store.snapshot().translation_running;
     match state.store.set_direction(patch) {
         Ok(()) => {
@@ -447,17 +438,19 @@ async fn patch_direction(
                     .into_response();
                 };
                 let snapshot = state.store.snapshot();
-                let manages_store = controller.manages_runtime_store();
-                match tokio::task::spawn_blocking(move || controller.reconfigure(snapshot)).await {
+                match tokio::task::spawn_blocking(move || {
+                    if !controller.is_running() {
+                        return Ok(());
+                    }
+                    controller.reconfigure(snapshot)
+                })
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        if !manages_store {
-                            state.store.set_translation_running(false);
-                        }
                         return ProblemDetails::new(error.status, error.code).into_response();
                     }
                     Err(_) => {
-                        state.store.set_translation_running(false);
                         return ProblemDetails::new(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "translation_controller_failed",

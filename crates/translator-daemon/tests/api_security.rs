@@ -74,21 +74,39 @@ impl ManualRouteController for RefreshingManualRoutes {
 }
 
 struct FakeTranslationController {
+    store: RuntimeStore,
     starts: AtomicUsize,
     stops: AtomicUsize,
     snapshots: Mutex<Vec<RuntimeSnapshot>>,
+}
+
+impl FakeTranslationController {
+    fn new(store: RuntimeStore) -> Self {
+        Self {
+            store,
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            snapshots: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl TranslationController for FakeTranslationController {
     fn start(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         self.snapshots.lock().unwrap().push(snapshot);
+        self.store.set_translation_running(true);
         Ok(())
     }
 
     fn stop(&self) -> Result<(), ControlFailure> {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        self.store.set_translation_running(false);
         Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        self.store.snapshot().translation_running
     }
 }
 
@@ -1140,11 +1158,7 @@ async fn translation_controller_success_owns_running_state_and_stop_clears_debug
     let store = RuntimeStore::default();
     store.set_debug_text_enabled(true);
     store.record_debug_text(DebugTextEvent::new("private-session-marker", "translation"));
-    let controller = Arc::new(FakeTranslationController {
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-        snapshots: Mutex::new(Vec::new()),
-    });
+    let controller = Arc::new(FakeTranslationController::new(store.clone()));
     let router = build_router_with_controllers(
         store.clone(),
         ControlToken::parse(TOKEN).unwrap(),
@@ -1194,11 +1208,7 @@ async fn start_translation_refreshes_audio_state_before_launch() {
         refreshes: AtomicUsize::new(0),
         running_at_refresh: AtomicUsize::new(usize::MAX),
     });
-    let controller = Arc::new(FakeTranslationController {
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-        snapshots: Mutex::new(Vec::new()),
-    });
+    let controller = Arc::new(FakeTranslationController::new(store.clone()));
     let router = build_router_with_controllers(
         store,
         ControlToken::parse(TOKEN).unwrap(),
@@ -1238,11 +1248,7 @@ async fn stop_translation_refreshes_audio_state_after_clearing_running() {
         refreshes: AtomicUsize::new(0),
         running_at_refresh: AtomicUsize::new(usize::MAX),
     });
-    let controller = Arc::new(FakeTranslationController {
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-        snapshots: Mutex::new(Vec::new()),
-    });
+    let controller = Arc::new(FakeTranslationController::new(store.clone()));
     let router = build_router_with_controllers(
         store,
         ControlToken::parse(TOKEN).unwrap(),
@@ -1273,11 +1279,7 @@ async fn stop_translation_refreshes_audio_state_after_clearing_running() {
 #[tokio::test]
 async fn direction_patch_reconfigures_active_translation_for_channel_bypass() {
     let store = RuntimeStore::default();
-    let controller = Arc::new(FakeTranslationController {
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-        snapshots: Mutex::new(Vec::new()),
-    });
+    let controller = Arc::new(FakeTranslationController::new(store.clone()));
     let router = build_router_with_controllers(
         store,
         ControlToken::parse(TOKEN).unwrap(),
@@ -1324,11 +1326,7 @@ async fn direction_patch_reconfigures_active_translation_for_channel_bypass() {
 #[tokio::test]
 async fn target_language_patch_reconfigures_active_translation() {
     let store = RuntimeStore::default();
-    let controller = Arc::new(FakeTranslationController {
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-        snapshots: Mutex::new(Vec::new()),
-    });
+    let controller = Arc::new(FakeTranslationController::new(store.clone()));
     let router = build_router_with_controllers(
         store,
         ControlToken::parse(TOKEN).unwrap(),
@@ -1505,10 +1503,6 @@ async fn start_translation_does_not_overwrite_fatal_exit_when_controller_manages
             // Simulate the pre-teardown window where finished has not flipped yet.
             true
         }
-
-        fn manages_runtime_store(&self) -> bool {
-            true
-        }
     }
 
     let store = RuntimeStore::default();
@@ -1538,4 +1532,107 @@ async fn start_translation_does_not_overwrite_fatal_exit_when_controller_manages
     let body = json_body(response).await;
     assert_eq!(body["translation_running"], false);
     assert!(!store.snapshot().translation_running);
+}
+
+#[tokio::test]
+async fn concurrent_direction_patch_during_in_flight_start_converges_on_latest_direction_config() {
+    struct BlockingStartController {
+        store: RuntimeStore,
+        start_entered: std::sync::mpsc::SyncSender<()>,
+        release_start: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        history: Mutex<Vec<(&'static str, bool)>>,
+    }
+
+    impl TranslationController for BlockingStartController {
+        fn start(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+            let mic_enabled = snapshot.directions[0].enabled;
+            self.history.lock().unwrap().push(("start", mic_enabled));
+            let _ = self.start_entered.send(());
+            if let Some(rx) = self.release_start.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.store.set_translation_running(true);
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), ControlFailure> {
+            self.history.lock().unwrap().push(("stop", false));
+            self.store.set_translation_running(false);
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.store.snapshot().translation_running
+        }
+
+        fn reconfigure(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+            let mic_enabled = snapshot.directions[0].enabled;
+            self.history
+                .lock()
+                .unwrap()
+                .push(("reconfigure", mic_enabled));
+            self.store.set_translation_running(true);
+            Ok(())
+        }
+    }
+
+    let store = RuntimeStore::default();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let controller = Arc::new(BlockingStartController {
+        store: store.clone(),
+        start_entered: entered_tx,
+        release_start: Mutex::new(Some(release_rx)),
+        history: Mutex::new(Vec::new()),
+    });
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            translation: Some(controller.clone()),
+            ..ApiControllers::default()
+        },
+    );
+
+    let start_router = router.clone();
+    let start_task = tokio::spawn(async move {
+        start_router
+            .oneshot(request(
+                Method::POST,
+                "/v1/translation/start",
+                Some(TOKEN),
+                Body::from("{}"),
+            ))
+            .await
+            .unwrap()
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    let patch_router = router;
+    let patch_task = tokio::spawn(async move {
+        patch_router
+            .oneshot(request(
+                Method::PATCH,
+                "/v1/directions",
+                Some(TOKEN),
+                Body::from(r#"{"direction_id":"microphone","enabled":false}"#),
+            ))
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+    let _ = release_tx.send(());
+
+    let (start_resp, patch_resp) = tokio::join!(start_task, patch_task);
+    assert_eq!(start_resp.unwrap().status(), StatusCode::OK);
+    let patch_body = json_body(patch_resp.unwrap()).await;
+    assert_eq!(patch_body["directions"][0]["enabled"], false);
+    assert_eq!(patch_body["translation_running"], true);
+    assert_eq!(
+        *controller.history.lock().unwrap(),
+        vec![("start", true), ("reconfigure", false)]
+    );
 }

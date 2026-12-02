@@ -1253,3 +1253,95 @@ def test_publish_closed_commit_semantics_on_cancel_and_fatal_error() -> None:
         await provider_2.wait_publications(req_2.session_id)
 
     asyncio.run(run())
+
+
+def test_resumed_reload_clears_uncommitted_partial_audio_remainder() -> None:
+    async def run() -> None:
+        msg_1 = SimpleNamespace(
+            session_resumption_update=SimpleNamespace(
+                new_handle="h-res",
+                resumable=True,
+            ),
+            server_content=SimpleNamespace(
+                model_turn=SimpleNamespace(
+                    parts=[
+                        SimpleNamespace(
+                            inline_data=SimpleNamespace(
+                                data=b"\x11" * (3 * GEMINI_OUTPUT_FRAME_BYTES + 480)
+                            )
+                        )
+                    ]
+                )
+            ),
+        )
+        msg_2 = SimpleNamespace(
+            server_content=SimpleNamespace(
+                model_turn=SimpleNamespace(
+                    parts=[
+                        SimpleNamespace(
+                            inline_data=SimpleNamespace(
+                                data=b"\x22" * GEMINI_OUTPUT_FRAME_BYTES
+                            )
+                        )
+                    ]
+                )
+            )
+        )
+        live_1 = FakeLiveSession([msg_1])
+        live_2 = FakeLiveSession([msg_2])
+        handles_seen: list[str | None] = []
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            handles_seen.append(resumption_handle)
+            yield live_1 if len(handles_seen) == 1 else live_2
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(publish_batch_frames=2),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request()
+
+        committed_frames: list[tuple[int, bytes]] = []
+        second_slice_entered = asyncio.Event()
+        suspend_second_slice = asyncio.Event()
+        resumed_frame_committed = asyncio.Event()
+        audio_publish_calls = 0
+
+        async def publish(batch, commit):
+            nonlocal audio_publish_calls
+            audio_items = [
+                item for item in batch if isinstance(item, ProviderAudioDelta)
+            ]
+            if audio_items:
+                audio_publish_calls += 1
+                if audio_publish_calls == 2:
+                    second_slice_entered.set()
+                    await suspend_second_slice.wait()
+            commit()
+            for item in audio_items:
+                committed_frames.append((item.sequence, item.pcm))
+            if len(committed_frames) == 3:
+                resumed_frame_committed.set()
+
+        await provider.open_session(req, publish)
+        await asyncio.wait_for(second_slice_entered.wait(), timeout=2.0)
+        await provider.update_debug_text(
+            UpdateDebugText(session_id=req.session_id, enabled=True)
+        )
+        await asyncio.wait_for(resumed_frame_committed.wait(), timeout=2.0)
+
+        assert handles_seen == [None, "h-res"]
+        assert [seq for seq, _ in committed_frames] == [0, 1, 2]
+        assert committed_frames[2][1] == b"\x22" * GEMINI_OUTPUT_FRAME_BYTES
+
+        await provider.close_session(
+            CloseProviderSession(
+                session_id=req.session_id,
+                reason=CloseRequestReason.USER_STOP,
+            )
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())

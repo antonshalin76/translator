@@ -750,14 +750,14 @@ impl ProgressObserver {
         const INCOMING_SILENCE_SETTLE: Duration = Duration::from_millis(800);
         let mut receiver = self.incoming_terminal_receiver();
         loop {
-            if *receiver.borrow() {
-                return Ok(());
-            }
             if matches!(
                 *self.checkpoint_sender.borrow(),
                 RoundTripCheckpoint::Failed | RoundTripCheckpoint::Stopped
             ) {
                 return Err(RoundTripProcessError::Progress);
+            }
+            if *receiver.borrow() {
+                return Ok(());
             }
             let deadline_ns = {
                 let state = lock_recovering(&self.state);
@@ -1501,5 +1501,94 @@ mod tests {
         }
 
         assert_eq!(budget.take_timeout(), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn wait_for_incoming_terminal_fails_fast_when_checkpoint_is_failed() {
+        struct CapturingRunner {
+            captured: Arc<Mutex<Option<(Uuid, RoundTripProgress)>>>,
+        }
+        impl RoundTripRunner for CapturingRunner {
+            fn start(
+                &self,
+                _snapshot: RuntimeSnapshot,
+                session_id: Uuid,
+                progress: RoundTripProgress,
+                mut lease: AudioOperationLease,
+            ) -> Result<Box<dyn ActiveRoundTripRuntime>, RoundTripRuntimeError> {
+                *self.captured.lock().unwrap() = Some((session_id, progress));
+                let _ = lease.release();
+                struct DummyActive;
+                impl ActiveRoundTripRuntime for DummyActive {
+                    fn stop(&mut self) -> Result<(), RoundTripRuntimeError> {
+                        Ok(())
+                    }
+                    fn is_finished(&self) -> bool {
+                        true
+                    }
+                }
+                Ok(Box::new(DummyActive))
+            }
+        }
+
+        let store = crate::RuntimeStore::default();
+        store.set_provider_ready(true);
+        store.set_audio_graph(translator_audio::AudioGraphState {
+            health: translator_audio::GraphHealth::Ready,
+            endpoints: Vec::new(),
+            owned_module_ids: Vec::new(),
+            safe_error: None,
+        });
+        let selection = |id: u32, name: &str, description: &str, port_type: &str| {
+            translator_audio::DeviceSelectionState {
+                health: translator_audio::DeviceHealth::Available,
+                pinned_name: Some(name.to_owned()),
+                current_default: Some(name.to_owned()),
+                pending_default: None,
+                selected: Some(translator_audio::PhysicalDevice {
+                    id,
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    active_port: Some("active".to_owned()),
+                    active_port_type: Some(port_type.to_owned()),
+                    available: true,
+                }),
+            }
+        };
+        store.set_devices(translator_audio::DeviceState {
+            source: selection(1, "alsa_input.physical", "Mic", "Mic"),
+            sink: selection(2, "alsa_output.headphones", "Headphones", "Headphones"),
+            acoustic: translator_audio::AcousticSafety {
+                mode: translator_audio::OutputMode::Headphones,
+                aec_capability: translator_audio::AecCapability::Unavailable,
+                full_duplex_allowed: true,
+                warning: None,
+            },
+        });
+        store.set_routes(translator_audio::RoutingState {
+            candidates: Vec::new(),
+            source_outputs: Vec::new(),
+            conflicting_stream_ids: Vec::new(),
+            active_route: None,
+            resolution: translator_audio::RouteResolution::NoCandidate,
+        });
+        let captured = Arc::new(Mutex::new(None));
+        let runner = Arc::new(CapturingRunner {
+            captured: Arc::clone(&captured),
+        });
+        let gate = crate::AudioOperationGate::new();
+        let handle = crate::RoundTripRuntimeHandle::new(store, runner, gate);
+        crate::RoundTripController::start(&handle).unwrap();
+        let (session_id, progress) = captured.lock().unwrap().take().unwrap();
+        let observer = ProgressObserver::new(session_id, progress);
+        observer.observe(DuplexRuntimeEvent::ProviderError {
+            direction: AudioDirection::Speaker,
+            utterance_id: None,
+            code: crate::SafeProviderErrorCode::ProviderAuthFailed,
+            retryable: false,
+        });
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let result = observer.wait_for_incoming_terminal(&mut stop_rx).await;
+        assert!(matches!(result, Err(RoundTripProcessError::Progress)));
     }
 }

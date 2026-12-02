@@ -28,8 +28,11 @@ pub struct TargetLanguageCode(String);
 impl TargetLanguageCode {
     pub fn try_new(code: impl Into<String>) -> Result<Self, TargetLanguageError> {
         let code = code.into();
-        let canonical = canonical_supported_target_language(&code).ok_or(TargetLanguageError)?;
-        Ok(Self(canonical.to_owned()))
+        if SUPPORTED_TARGET_LANGUAGES.contains(&code.as_str()) {
+            Ok(Self(code))
+        } else {
+            Err(TargetLanguageError)
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -45,14 +48,6 @@ impl<'de> Deserialize<'de> for TargetLanguageCode {
         let raw = String::deserialize(deserializer)?;
         Self::try_new(raw).map_err(serde::de::Error::custom)
     }
-}
-
-pub fn canonical_supported_target_language(code: &str) -> Option<&'static str> {
-    let trimmed = code.trim();
-    SUPPORTED_TARGET_LANGUAGES
-        .iter()
-        .copied()
-        .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
 }
 
 pub fn is_pinned_gemini_model_id(model_id: &str) -> bool {

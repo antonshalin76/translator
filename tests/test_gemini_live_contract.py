@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import configparser
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -115,15 +115,67 @@ def _init_fixture_repo(repo_dir: Path, files: dict[str, str]) -> None:
     subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
 
 
+def _parse_systemd_section_entries(text: str, section: str) -> list[tuple[str, str]]:
+    """Parse key=value directives in `[section]` while preserving repeated keys."""
+    entries: list[tuple[str, str]] = []
+    in_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_section = line[1:-1].strip() == section
+            continue
+        if in_section and "=" in line:
+            key, value = line.split("=", 1)
+            entries.append((key.strip(), value.strip()))
+    return entries
+
+
+def _shell_commands(script: str) -> list[list[str]]:
+    """Split a bash script into non-comment command argv lists."""
+    joined = re.sub(r"\\\r?\n", " ", script)
+    lexer = shlex.shlex(joined, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    lexer.whitespace = " \t"
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for token in lexer:
+        if token in {"\n", ";", "&&", "||", "|"}:
+            if current:
+                commands.append(current)
+                current = []
+            continue
+        for sep in ("&&", "||", ";"):
+            if sep in token and token != sep:
+                parts = token.split(sep)
+                for idx, part in enumerate(parts):
+                    if part:
+                        current.append(part)
+                    if idx < len(parts) - 1 and current:
+                        commands.append(current)
+                        current = []
+                break
+        else:
+            current.append(token)
+    if current:
+        commands.append(current)
+    return commands
+
+
 class GeminiLiveContractTests(unittest.TestCase):
     def test_systemd_unit_has_no_cuda_or_local_ld_library_path(self) -> None:
-        parser = configparser.ConfigParser(interpolation=None, strict=False)
-        parser.optionxform = str
-        parser.read(ROOT / "systemd/translator.service", encoding="utf-8")
-        self.assertTrue(parser.has_section("Service"))
-        service = dict(parser.items("Service"))
-        self.assertEqual(service.get("EnvironmentFile"), "-%h/Source/translator/.env")
-        for key, value in service.items():
+        duplicate_sample = "[Service]\nEnvironment=LD_LIBRARY_PATH=/usr/local/cuda\nEnvironment=PATH=/usr/bin\n"
+        sample_entries = _parse_systemd_section_entries(duplicate_sample, "Service")
+        self.assertEqual(len(sample_entries), 2)
+        self.assertIn("ld_library_path", sample_entries[0][1].lower())
+
+        unit_text = (ROOT / "systemd/translator.service").read_text(encoding="utf-8")
+        entries = _parse_systemd_section_entries(unit_text, "Service")
+        self.assertGreater(len(entries), 0)
+        self.assertIn(("EnvironmentFile", "-%h/Source/translator/.env"), entries)
+        for key, value in entries:
             combined = f"{key}={value}".lower()
             for forbidden in ("ld_library_path", "cuda", "ollama", "cudnn", "uncle-freud-bot"):
                 self.assertNotIn(forbidden, combined)
@@ -198,11 +250,21 @@ class GeminiLiveContractTests(unittest.TestCase):
                 0,
             )
 
-        self.assertIn("uv run pytest", jobs["python"]["Offline sidecar tests"])
-        contract_cmd = jobs["contract-docs"]["Run non-live repository checks"]
-        self.assertIn("tests.test_gemini_live_contract", contract_cmd)
-        self.assertNotIn("test_task11_openai_adapter_preflight", contract_cmd)
-        self.assertNotIn("test_translator_ui_compact_layout", contract_cmd)
+        pytest_cmds = _shell_commands(jobs["python"]["Offline sidecar tests"])
+        self.assertTrue(
+            any(cmd[:3] == ["uv", "run", "pytest"] for cmd in pytest_cmds),
+            f"missing active uv run pytest command in {pytest_cmds}",
+        )
+        contract_cmds = _shell_commands(jobs["contract-docs"]["Run non-live repository checks"])
+        unittest_args: list[str] = []
+        for cmd in contract_cmds:
+            if "-m" in cmd:
+                m_idx = cmd.index("-m")
+                if m_idx + 1 < len(cmd) and cmd[m_idx + 1] == "unittest":
+                    unittest_args.extend(cmd[m_idx + 2 :])
+        self.assertIn("tests.test_gemini_live_contract", unittest_args)
+        self.assertNotIn("tests.test_task11_openai_adapter_preflight", unittest_args)
+        self.assertNotIn("tests.test_translator_ui_compact_layout", unittest_args)
 
     def test_sidecar_pyproject_uses_google_genai_without_local_ml_or_openai(self) -> None:
         pyproject = tomllib.loads((ROOT / "sidecar/pyproject.toml").read_text())
