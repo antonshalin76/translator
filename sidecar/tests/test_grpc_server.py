@@ -388,6 +388,13 @@ def test_ungraceful_client_stream_abort_cleans_up_session_registry(tmp_path: Pat
                 await asyncio.sleep(0.1)
                 assert provider._sessions == {}
                 assert provider._event_sequences == {}
+                leaked_waiters = [
+                    task
+                    for task in asyncio.all_tasks()
+                    if not task.done()
+                    and "BoundedChannel.get" in getattr(task.get_coro(), "__qualname__", "")
+                ]
+                assert leaked_waiters == []
                 await provider.shutdown()
         finally:
             await server.stop()

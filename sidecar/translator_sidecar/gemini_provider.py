@@ -193,6 +193,9 @@ class GeminiEventMapper:
     def reset_partial_audio(self) -> None:
         self._remainder = b""
 
+    def rollback_audio_sequence(self, next_sequence: int) -> None:
+        self._audio_sequence = next_sequence
+
     def map_message(
         self,
         message: Any,

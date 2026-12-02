@@ -344,14 +344,27 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                     if control.empty():
                         get_task = asyncio.create_task(control.get())
                         stop_task = asyncio.create_task(stop_consumer.wait())
-                        done, pending = await asyncio.wait(
-                            {get_task, stop_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for task in pending:
-                            task.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
-                        await asyncio.gather(*done, return_exceptions=True)
+                        try:
+                            done, pending = await asyncio.wait(
+                                {get_task, stop_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for task in pending:
+                                task.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            await asyncio.gather(*done, return_exceptions=True)
+                        finally:
+                            unfinished = [
+                                task
+                                for task in (get_task, stop_task)
+                                if not task.done()
+                            ]
+                            for task in unfinished:
+                                task.cancel()
+                            if unfinished:
+                                await asyncio.gather(
+                                    *unfinished, return_exceptions=True
+                                )
                         if (
                             stop_task in done
                             or stop_consumer.is_set()

@@ -39,6 +39,7 @@ from .provider_contract import (
     ModelState,
     OpenProviderSession,
     PcmFormat,
+    ProviderAudioDelta,
     ProviderCapabilities,
     ProviderHealth,
     ProviderId,
@@ -86,6 +87,7 @@ class _GeminiSession:
     pinned_stream_id: UUID | None = None
     pinned_utterance_id: UUID | None = None
     runner_task: asyncio.Task[None] | None = None
+    committed_audio_sequence: int = 0
     close_requested: bool = False
     close_requested_event: asyncio.Event = field(default_factory=asyncio.Event)
     requested_close_reason: SessionCloseReason | None = None
@@ -495,41 +497,63 @@ class GeminiLiveProvider:
             nonlocal go_away_seen, healthy_traffic
             mapper = session.mapper
             assert mapper is not None
-            while not session.close_requested and not stop_connection.is_set():
-                yielded_any = False
-                interaction_complete = False
-                async for message in live_session.receive():
-                    yielded_any = True
-                    if session.close_requested:
+            try:
+                while not session.close_requested and not stop_connection.is_set():
+                    yielded_any = False
+                    interaction_complete = False
+                    async for message in live_session.receive():
+                        yielded_any = True
+                        if session.close_requested:
+                            return
+                        new_handle = extract_resumption_handle(message)
+                        if new_handle is not None:
+                            session.resumption_handle = new_handle
+                        if has_go_away(message):
+                            go_away_seen = True
+                        mapped = mapper.map_message(
+                            message,
+                            stream_id=session.stream_id,
+                            utterance_id=session.utterance_id,
+                            debug_text_enabled=session.debug_text_enabled,
+                            now_ns=self._now_ns(),
+                        )
+                        if mapped:
+                            healthy_traffic = True
+                            step = self._config.publish_batch_frames
+                            for offset in range(0, len(mapped), step):
+                                chunk = mapped[offset : offset + step]
+                                audio_events = [
+                                    item
+                                    for item in chunk
+                                    if isinstance(item, ProviderAudioDelta)
+                                ]
+                                next_audio_seq = (
+                                    audio_events[-1].sequence + 1
+                                    if audio_events
+                                    else None
+                                )
+
+                                def _advance_committed_audio(
+                                    seq: int | None = next_audio_seq,
+                                ) -> None:
+                                    if seq is not None:
+                                        session.committed_audio_sequence = seq
+
+                                await self._publish_events(
+                                    session,
+                                    chunk,
+                                    on_commit=_advance_committed_audio,
+                                )
+                        if go_away_seen:
+                            return
+                        if _is_interaction_complete(
+                            getattr(message, "server_content", None)
+                        ):
+                            interaction_complete = True
+                    if not yielded_any or not interaction_complete:
                         return
-                    new_handle = extract_resumption_handle(message)
-                    if new_handle is not None:
-                        session.resumption_handle = new_handle
-                    if has_go_away(message):
-                        go_away_seen = True
-                    mapped = mapper.map_message(
-                        message,
-                        stream_id=session.stream_id,
-                        utterance_id=session.utterance_id,
-                        debug_text_enabled=session.debug_text_enabled,
-                        now_ns=self._now_ns(),
-                    )
-                    if mapped:
-                        healthy_traffic = True
-                        step = self._config.publish_batch_frames
-                        for offset in range(0, len(mapped), step):
-                            await self._publish_events(
-                                session,
-                                mapped[offset : offset + step],
-                            )
-                    if go_away_seen:
-                        return
-                    if _is_interaction_complete(
-                        getattr(message, "server_content", None)
-                    ):
-                        interaction_complete = True
-                if not yielded_any or not interaction_complete:
-                    return
+            finally:
+                mapper.rollback_audio_sequence(session.committed_audio_sequence)
 
         async def watch_reload() -> None:
             nonlocal config_reload_seen
@@ -615,9 +639,15 @@ class GeminiLiveProvider:
         reason: SessionCloseReason,
     ) -> None:
         if session.closed_published:
+            session.closed = True
             session.closed_event.set()
             return
-        session.closed_published = True
+
+        def _mark_closed() -> None:
+            session.closed_published = True
+            session.closed = True
+            session.closed_event.set()
+
         await self._publish_events(
             session,
             (
@@ -630,13 +660,15 @@ class GeminiLiveProvider:
                     reason=reason,
                 ),
             ),
+            on_commit=_mark_closed,
         )
-        session.closed_event.set()
 
     async def _publish_events(
         self,
         session: _GeminiSession,
         batch: tuple[object, ...],
+        *,
+        on_commit: Callable[[], None] | None = None,
     ) -> None:
         if not batch:
             return
@@ -645,6 +677,8 @@ class GeminiLiveProvider:
         def commit() -> None:
             nonlocal committed
             committed = True
+            if on_commit is not None:
+                on_commit()
 
         await session.publish(batch, commit)
         if not committed:

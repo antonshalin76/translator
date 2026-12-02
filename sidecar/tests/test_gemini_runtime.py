@@ -1076,3 +1076,180 @@ def test_submit_frame_and_update_debug_text_noop_after_server_close() -> None:
             )
 
     asyncio.run(run())
+
+
+def test_mid_publish_reload_rollback_preserves_audio_sequence_continuity() -> None:
+    async def run() -> None:
+        msg_4_frames = SimpleNamespace(
+            server_content=SimpleNamespace(
+                model_turn=SimpleNamespace(
+                    parts=[
+                        SimpleNamespace(
+                            inline_data=SimpleNamespace(
+                                data=b"\x11" * (4 * GEMINI_OUTPUT_FRAME_BYTES)
+                            )
+                        )
+                    ]
+                )
+            )
+        )
+        msg_2_frames = SimpleNamespace(
+            server_content=SimpleNamespace(
+                model_turn=SimpleNamespace(
+                    parts=[
+                        SimpleNamespace(
+                            inline_data=SimpleNamespace(
+                                data=b"\x22" * (2 * GEMINI_OUTPUT_FRAME_BYTES)
+                            )
+                        )
+                    ]
+                )
+            )
+        )
+        live_1 = FakeLiveSession([msg_4_frames])
+        live_2 = FakeLiveSession([msg_2_frames])
+        connections = 0
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            nonlocal connections
+            connections += 1
+            yield live_1 if connections == 1 else live_2
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(publish_batch_frames=2),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request()
+
+        committed_audio: list[int] = []
+        second_slice_entered = asyncio.Event()
+        suspend_second_slice = asyncio.Event()
+        second_conn_committed = asyncio.Event()
+        audio_publish_calls = 0
+
+        async def publish(batch, commit):
+            nonlocal audio_publish_calls
+            audio_items = [
+                item for item in batch if isinstance(item, ProviderAudioDelta)
+            ]
+            if audio_items:
+                audio_publish_calls += 1
+                if audio_publish_calls == 2:
+                    second_slice_entered.set()
+                    await suspend_second_slice.wait()
+            commit()
+            for item in audio_items:
+                committed_audio.append(item.sequence)
+            if len(committed_audio) == 4:
+                second_conn_committed.set()
+
+        await provider.open_session(req, publish)
+        await asyncio.wait_for(second_slice_entered.wait(), timeout=2.0)
+        # Trigger live config reload while the second 2-frame slice is awaiting publish commit.
+        await provider.update_debug_text(
+            UpdateDebugText(session_id=req.session_id, enabled=True)
+        )
+        await asyncio.wait_for(second_conn_committed.wait(), timeout=2.0)
+        assert committed_audio == [0, 1, 2, 3]
+
+        await provider.close_session(
+            CloseProviderSession(
+                session_id=req.session_id,
+                reason=CloseRequestReason.USER_STOP,
+            )
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_publish_closed_commit_semantics_on_cancel_and_fatal_error() -> None:
+    async def run() -> None:
+        # 1. Cancelling _publish_closed before commit leaves closed_published=False so
+        # close_session's timeout fallback still emits CLOSE_TIMEOUT.
+        live_1 = FakeLiveSession([])
+
+        @asynccontextmanager
+        async def close_factory(req, api_key, resumption_handle):
+            yield live_1
+
+        provider_1 = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=close_factory,
+        )
+        req_1 = make_open_request()
+        closed_publish_started = asyncio.Event()
+        allow_fallback_publish = asyncio.Event()
+        suspend_gate = asyncio.Event()
+        suspend_close = False
+        closed_reasons: list[SessionCloseReason] = []
+
+        async def gating_publish(batch, commit):
+            nonlocal suspend_close
+            closed_items = [
+                item for item in batch if isinstance(item, ProviderSessionClosed)
+            ]
+            if closed_items and suspend_close:
+                suspend_close = False
+                closed_publish_started.set()
+                await suspend_gate.wait()
+            commit()
+            for item in closed_items:
+                closed_reasons.append(item.reason)
+                if item.reason is SessionCloseReason.CLOSE_TIMEOUT:
+                    allow_fallback_publish.set()
+
+        await provider_1.open_session(req_1, gating_publish)
+        session_1 = provider_1._sessions[req_1.session_id]
+        suspend_close = True
+        assert session_1.runner_task is not None
+        # Request graceful close first, then suspend _publish_closed before commit and cancel runner_task.
+        session_1.close_requested = True
+        session_1.requested_close_reason = SessionCloseReason.USER_STOP
+        session_1.close_requested_event.set()
+        await session_1.input_queue.put(None)
+        await asyncio.wait_for(closed_publish_started.wait(), timeout=2.0)
+        assert session_1.closed_published is False
+        session_1.runner_task.cancel()
+        await asyncio.gather(session_1.runner_task, return_exceptions=True)
+        await provider_1._publish_closed(session_1, SessionCloseReason.CLOSE_TIMEOUT)
+        await asyncio.wait_for(allow_fallback_publish.wait(), timeout=2.0)
+        assert closed_reasons == [SessionCloseReason.CLOSE_TIMEOUT]
+
+        # 2. On fatal auth error, session.closed and session.closed_event are both set
+        # at _publish_closed commit time BEFORE ctx.__aexit__ completes.
+        aexit_entered = asyncio.Event()
+        release_aexit = asyncio.Event()
+
+        @asynccontextmanager
+        async def slow_aexit_factory(req, api_key, resumption_handle):
+            try:
+                yield FakeLiveSession(
+                    [RuntimeError("401 UNAUTHENTICATED: API key invalid")]
+                )
+            finally:
+                aexit_entered.set()
+                await release_aexit.wait()
+
+        provider_2 = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=slow_aexit_factory,
+        )
+        req_2 = make_open_request()
+
+        async def fast_publish(batch, commit):
+            commit()
+
+        await provider_2.open_session(req_2, fast_publish)
+        session_2 = provider_2._sessions[req_2.session_id]
+        await asyncio.wait_for(aexit_entered.wait(), timeout=2.0)
+        await asyncio.wait_for(session_2.closed_event.wait(), timeout=2.0)
+        assert session_2.closed is True
+        release_aexit.set()
+        await provider_2.wait_publications(req_2.session_id)
+
+    asyncio.run(run())
