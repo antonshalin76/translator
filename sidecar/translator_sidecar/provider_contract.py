@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from enum import Enum
 from typing import Annotated, Literal, TypedDict
 from uuid import UUID
@@ -11,8 +10,6 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 DEFAULT_GEMINI_MODEL_ID = "gemini-3.5-live-translate-preview"
 
-_BCP47_TARGET_PATTERN = re.compile(r"^[a-z]{2,3}(?:-[A-Z]{2})?$")
-
 SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "en",
     "ru",
@@ -20,11 +17,11 @@ SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "es",
     "fr",
     "it",
-    "pt",
+    "pt-BR",
     "pl",
     "uk",
     "tr",
-    "zh",
+    "zh-Hans",
     "ja",
     "ko",
     "ar",
@@ -36,12 +33,19 @@ SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "vi",
 )
 
+_CANONICAL_TARGET_LANGUAGES: dict[str, str] = {
+    code.lower(): code for code in SUPPORTED_TARGET_LANGUAGE_CODES
+}
+
 
 def validate_target_language_code(value: str) -> str:
-    """Validate canonical BCP-47 target language code (e.g. 'en', 'ru', 'pt-BR')."""
-    if not isinstance(value, str) or _BCP47_TARGET_PATTERN.fullmatch(value) is None:
+    """Validate against the canonical Gemini Live Translate allowlist (e.g. 'en', 'pt-BR', 'zh-Hans')."""
+    if not isinstance(value, str):
         raise ValueError("invalid BCP-47 target language code")
-    return value
+    canonical = _CANONICAL_TARGET_LANGUAGES.get(value.strip().lower())
+    if canonical is None:
+        raise ValueError("unsupported BCP-47 target language code")
+    return canonical
 
 
 TargetLanguageCode = Annotated[str, AfterValidator(validate_target_language_code)]
@@ -96,7 +100,7 @@ class OpenProviderSession(ContractModel):
     )
     session_id: UUID
     provider_id: ProviderId
-    model_id: str = DEFAULT_GEMINI_MODEL_ID
+    model_id: Literal["gemini-3.5-live-translate-preview"] = DEFAULT_GEMINI_MODEL_ID
     direction_id: AudioDirection
     target_language_code: TargetLanguageCode
     echo_target_language: bool = False

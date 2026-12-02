@@ -218,6 +218,33 @@ fn debug_text_update_gates_live_transcript_and_translation_effects() {
         visible_translation.as_slice(),
         [DirectionEffect::DebugTranslation { text, is_final: true, .. }] if text == "hello"
     ));
+
+    // Disabling debug text discards in-flight text without failing or restarting.
+    let disable = session.update_debug_text_request(false);
+    assert!(matches!(
+        disable.request,
+        Some(provider_request::Request::UpdateDebugText(u)) if !u.enabled
+    ));
+    let discarded = session
+        .handle_provider_event(
+            &ProviderEvent {
+                event: Some(provider_event::Event::TranscriptDelta(
+                    ProviderTranscriptDelta {
+                        schema_version: "translator.provider.transcript_delta.v1".into(),
+                        session_id: session.session_id().to_string(),
+                        direction_id: ProviderDirection::Microphone.into(),
+                        stream_id: session.stream_id().to_string(),
+                        utterance_id: session.utterance_id().to_string(),
+                        event_sequence: 4,
+                        text: "in-flight secret".into(),
+                        is_final: false,
+                    },
+                )),
+            },
+            4,
+        )
+        .unwrap();
+    assert!(discarded.is_empty());
 }
 
 #[test]

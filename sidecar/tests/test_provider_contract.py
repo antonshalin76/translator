@@ -60,7 +60,10 @@ def output_pcm_format() -> PcmFormat:
 def test_target_language_code_validates_bcp47_and_rejects_invalid() -> None:
     assert validate_target_language_code("en") == "en"
     assert validate_target_language_code("pt-BR") == "pt-BR"
-    for invalid in ("", "EN", "english", "en-us", "en_US"):
+    assert validate_target_language_code("zh-Hans") == "zh-Hans"
+    assert validate_target_language_code("zh-hans") == "zh-Hans"
+    assert validate_target_language_code("EN") == "en"
+    for invalid in ("", "zz", "zh", "pt", "english", "en-us", "en_US"):
         with pytest.raises(ValueError):
             validate_target_language_code(invalid)
 
@@ -148,6 +151,8 @@ def test_lifecycle_messages_use_distinct_versions_and_stable_identity() -> None:
     assert opened_request.model_dump(mode="json", exclude_none=True) == golden
     with pytest.raises(ValidationError):
         OpenProviderSession.model_validate({**golden, "voice_profile": {"gender": "male"}})
+    with pytest.raises(ValidationError):
+        OpenProviderSession.model_validate({**golden, "model_id": "gemini-2.0-flash"})
     with pytest.raises(ValidationError):
         OpenProviderSession.model_validate(
             {**golden, "schema_version": "translator.provider.health.v1"}

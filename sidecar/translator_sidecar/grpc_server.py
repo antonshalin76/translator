@@ -235,10 +235,15 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "invalid_request",
             )
+        ready = (
+            self._owner.provider_ready()
+            if callable(self._owner.provider_ready)
+            else self._owner.provider_ready
+        )
         return provider_pb2.ProviderProbeResponse(
             schema_version=_PROBE_RESPONSE_VERSION,
             generation_id=str(self._config.generation_id),
-            provider_ready=self._owner.provider_ready,
+            provider_ready=bool(ready),
         )
 
     async def Stream(self, request_iterator, context):
@@ -634,7 +639,7 @@ class ProviderGrpcServer:
         *,
         engine: ProviderEngine | None = None,
         gemini_provider: RuntimeProvider | None = None,
-        provider_ready: bool = True,
+        provider_ready: bool | Callable[[], bool] = True,
     ) -> None:
         if engine is not None and gemini_provider is not None:
             raise ValueError("provider backends are mutually exclusive")

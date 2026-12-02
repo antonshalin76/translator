@@ -27,8 +27,19 @@ fn target_language_code_validates_bcp47_and_rejects_invalid() {
         TargetLanguageCode::try_new("pt-BR").unwrap().as_str(),
         "pt-BR"
     );
+    assert_eq!(
+        TargetLanguageCode::try_new("zh-Hans").unwrap().as_str(),
+        "zh-Hans"
+    );
+    assert_eq!(
+        TargetLanguageCode::try_new("zh-hans").unwrap().as_str(),
+        "zh-Hans"
+    );
+    assert_eq!(TargetLanguageCode::try_new("EN").unwrap().as_str(), "en");
     assert!(TargetLanguageCode::try_new("").is_err());
-    assert!(TargetLanguageCode::try_new("EN").is_err());
+    assert!(TargetLanguageCode::try_new("zz").is_err());
+    assert!(TargetLanguageCode::try_new("zh").is_err());
+    assert!(TargetLanguageCode::try_new("pt").is_err());
     assert!(TargetLanguageCode::try_new("english").is_err());
     assert!(TargetLanguageCode::try_new("en-us").is_err());
     assert!(TargetLanguageCode::try_new("en_US").is_err());
@@ -132,6 +143,10 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
     let mut legacy_with_voice = expected.clone();
     legacy_with_voice["voice_profile"] = serde_json::json!({"gender": "male"});
     assert!(serde_json::from_value::<OpenProviderSession>(legacy_with_voice).is_err());
+
+    let mut wrong_model = expected.clone();
+    wrong_model["model_id"] = "gemini-2.0-flash".into();
+    assert!(serde_json::from_value::<OpenProviderSession>(wrong_model).is_err());
 
     let mut wrong_version = expected;
     wrong_version["schema_version"] = "translator.provider.health.v1".into();

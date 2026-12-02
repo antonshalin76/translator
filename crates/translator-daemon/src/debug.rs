@@ -22,7 +22,7 @@ const DEFAULT_MAX_DURATION_MS: u64 = 10 * 60 * 1_000;
 const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024;
 const DEFAULT_MINIMUM_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct DebugTextEvent {
     transcript: String,
     translation: String,
@@ -119,6 +119,13 @@ impl DebugTextBuffer {
             event_count: self.events.len(),
             bytes_used: self.bytes_used,
         }
+    }
+
+    pub fn snapshot(&self) -> (bool, Vec<DebugTextEvent>) {
+        if !self.enabled {
+            return (false, Vec::new());
+        }
+        (true, self.events.iter().cloned().collect())
     }
 
     pub fn clear_for_provider_switch(&mut self) {

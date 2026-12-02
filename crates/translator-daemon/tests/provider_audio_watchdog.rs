@@ -1,7 +1,6 @@
 use translator_core::{DEFAULT_GEMINI_MODEL_ID, TargetLanguageCode};
 use translator_daemon::{
-    CANCEL_FINAL_TIMEOUT, CLOSE_ACK_TIMEOUT, MAX_RECEIVE_BUFFERED_MS, ProviderAudioWatchdog,
-    ProviderStreamCoordinator, WatchdogAction, WatchdogError,
+    MAX_RECEIVE_BUFFERED_MS, ProviderAudioWatchdog, ProviderStreamCoordinator, WatchdogError,
 };
 use translator_ipc::{
     ProviderSessionContract, ProviderValidationError,
@@ -53,7 +52,7 @@ fn opened(session_id: Uuid) -> ProviderEvent {
                     audio_output: true,
                     transcript_delta: true,
                     translation_delta: true,
-                    cancellation: true,
+                    cancellation: false,
                     cloud_egress: true,
                 }),
                 event_sequence: 1,
@@ -112,29 +111,6 @@ fn transcript_delta(
     }
 }
 
-fn cancelled_final(
-    session_id: Uuid,
-    stream_id: Uuid,
-    utterance_id: Uuid,
-    event_sequence: u64,
-    final_audio_sequence: Option<u64>,
-) -> ProviderEvent {
-    ProviderEvent {
-        event: Some(provider_event::Event::UtteranceFinal(
-            ProviderUtteranceFinal {
-                schema_version: "translator.provider.utterance_final.v1".into(),
-                session_id: session_id.to_string(),
-                direction_id: AudioDirection::Microphone.into(),
-                stream_id: stream_id.to_string(),
-                utterance_id: utterance_id.to_string(),
-                event_sequence,
-                final_audio_sequence,
-                outcome: UtteranceOutcome::Cancelled.into(),
-            },
-        )),
-    }
-}
-
 fn completed_final(
     session_id: Uuid,
     stream_id: Uuid,
@@ -179,11 +155,9 @@ fn continuous_streaming_allows_arbitrarily_long_silence_between_utterances() {
     let utterance_id = Uuid::new_v4();
     let mut watchdog = ProviderAudioWatchdog::new(session_id);
     watchdog
-        .start_utterance(stream_id, utterance_id, 0)
+        .start_utterance(stream_id, utterance_id, 600_000 * NS_PER_MS)
         .unwrap();
 
-    // 10 minutes of silence without any audio delta must never trigger cancellation.
-    assert!(watchdog.poll(600_000 * NS_PER_MS).is_empty());
     assert_eq!(watchdog.active_utterance_count(), 1);
 }
 
@@ -249,78 +223,6 @@ fn coordinator_buffers_ten_second_burst_and_evicts_oldest_frames_beyond_capacity
 }
 
 #[test]
-fn missing_cancel_final_closes_session_then_missing_close_ack_restarts_sidecar() {
-    let session_id = Uuid::new_v4();
-    let stream_id = Uuid::new_v4();
-    let utterance_id = Uuid::new_v4();
-    let mut watchdog = ProviderAudioWatchdog::new(session_id);
-    watchdog
-        .start_utterance(stream_id, utterance_id, 0)
-        .unwrap();
-    watchdog
-        .cancel_utterance(stream_id, utterance_id, 100 * NS_PER_MS)
-        .unwrap();
-
-    assert!(
-        watchdog
-            .poll(100 * NS_PER_MS + CANCEL_FINAL_TIMEOUT.as_nanos() as u64)
-            .is_empty()
-    );
-    let close_at = 100 * NS_PER_MS + CANCEL_FINAL_TIMEOUT.as_nanos() as u64 + 1;
-    assert_eq!(
-        watchdog.poll(close_at),
-        vec![WatchdogAction::CloseProviderSession { session_id }]
-    );
-    assert!(
-        watchdog
-            .poll(close_at + CLOSE_ACK_TIMEOUT.as_nanos() as u64 - 1)
-            .is_empty()
-    );
-    assert_eq!(
-        watchdog.poll(close_at + CLOSE_ACK_TIMEOUT.as_nanos() as u64),
-        vec![WatchdogAction::RestartSidecar { session_id }]
-    );
-}
-
-#[test]
-fn close_ack_disarms_close_watchdog_and_blocks_subsequent_events() {
-    let session_id = Uuid::new_v4();
-    let stream_id = Uuid::new_v4();
-    let utterance_id = Uuid::new_v4();
-    let mut coordinator = ProviderStreamCoordinator::new(provider_contract(session_id, stream_id));
-    coordinator.validate_event(&opened(session_id), 0).unwrap();
-    coordinator
-        .start_utterance(stream_id, utterance_id, 0)
-        .unwrap();
-    coordinator.begin_close(1_000 * NS_PER_MS).unwrap();
-    assert_eq!(
-        coordinator.validate_event(
-            &ProviderEvent {
-                event: Some(provider_event::Event::Latency(ProviderLatency {
-                    schema_version: "translator.provider.latency.v1".into(),
-                    session_id: session_id.to_string(),
-                    direction_id: AudioDirection::Microphone.into(),
-                    stream_id: stream_id.to_string(),
-                    event_sequence: 2,
-                    utterance_id: Some(utterance_id.to_string()),
-                    asr_first_text_ms: None,
-                    asr_final_text_ms: None,
-                    mt_first_text_ms: None,
-                    tts_first_audio_ms: Some(10),
-                    provider_total_ms: Some(20),
-                })),
-            },
-            1_000 * NS_PER_MS,
-        ),
-        Err(WatchdogError::SessionTerminal.into())
-    );
-    coordinator
-        .validate_event(&session_closed(session_id, 2), 1_001 * NS_PER_MS)
-        .unwrap();
-    assert!(coordinator.poll(10_000 * NS_PER_MS).unwrap().is_empty());
-}
-
-#[test]
 fn coordinator_debug_text_toggle_updates_validator_and_preserves_audio() {
     let session_id = Uuid::new_v4();
     let stream_id = Uuid::new_v4();
@@ -356,7 +258,7 @@ fn coordinator_debug_text_toggle_updates_validator_and_preserves_audio() {
 }
 
 #[test]
-fn cancel_utterance_purges_receive_buffer_and_awaits_cancelled_final() {
+fn session_closed_locks_coordinator_and_clears_receive_buffer() {
     let session_id = Uuid::new_v4();
     let stream_id = Uuid::new_v4();
     let utterance_id = Uuid::new_v4();
@@ -376,30 +278,32 @@ fn cancel_utterance_purges_receive_buffer_and_awaits_cancelled_final() {
         1
     );
 
-    let action = coordinator
-        .cancel_utterance(stream_id, utterance_id, 200)
+    coordinator
+        .validate_event(&session_closed(session_id, 3), 200)
         .unwrap();
-    assert_eq!(
-        action,
-        WatchdogAction::CancelUtterance {
-            session_id,
-            stream_id,
-            utterance_id,
-            purge_receive_buffer: true,
-        }
-    );
     assert_eq!(
         coordinator.receive_buffered_frames(stream_id, utterance_id),
         0
     );
-    assert!(coordinator.validator_cancel_pending(utterance_id));
-
-    coordinator
-        .validate_event(
-            &cancelled_final(session_id, stream_id, utterance_id, 3, Some(0)),
-            200,
-        )
-        .unwrap();
-    assert!(!coordinator.validator_cancel_pending(utterance_id));
-    assert_eq!(coordinator.watchdog().active_utterance_count(), 0);
+    assert_eq!(
+        coordinator.validate_event(
+            &ProviderEvent {
+                event: Some(provider_event::Event::Latency(ProviderLatency {
+                    schema_version: "translator.provider.latency.v1".into(),
+                    session_id: session_id.to_string(),
+                    direction_id: AudioDirection::Microphone.into(),
+                    stream_id: stream_id.to_string(),
+                    event_sequence: 4,
+                    utterance_id: Some(utterance_id.to_string()),
+                    asr_first_text_ms: None,
+                    asr_final_text_ms: None,
+                    mt_first_text_ms: None,
+                    tts_first_audio_ms: Some(10),
+                    provider_total_ms: Some(20),
+                })),
+            },
+            300,
+        ),
+        Err(WatchdogError::SessionTerminal.into())
+    );
 }

@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,24 +13,6 @@ use crate::{
 
 const DEFAULT_EVENT_CAPACITY: usize = 64;
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct DebugTextSnapshot {
-    pub direction_id: AudioDirection,
-    pub transcript: String,
-    pub translation: String,
-}
-
-impl fmt::Debug for DebugTextSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DebugTextSnapshot")
-            .field("direction_id", &self.direction_id)
-            .field("transcript", &"[REDACTED]")
-            .field("translation", &"[REDACTED]")
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSnapshot {
     pub translation_running: bool,
@@ -40,10 +21,9 @@ pub struct RuntimeSnapshot {
     pub directions: Vec<DirectionState>,
     pub audio_mix: AudioMixState,
     pub provider_id: ProviderId,
+    pub provider_ready: bool,
     pub model_id: String,
     pub audio_leaves_machine: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latest_debug_text: Option<DebugTextSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_graph: Option<AudioGraphState>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,23 +51,15 @@ impl Default for RuntimeSnapshot {
             ],
             audio_mix: AudioMixState::default(),
             provider_id: ProviderId::Gemini,
-            model_id: configured_model_id(),
+            provider_ready: false,
+            model_id: DEFAULT_GEMINI_MODEL_ID.to_owned(),
             audio_leaves_machine: true,
-            latest_debug_text: None,
             audio_graph: None,
             routes: None,
             devices: None,
             self_test: RoundTripSelfTestState::default(),
         }
     }
-}
-
-fn configured_model_id() -> String {
-    std::env::var("GEMINI_TRANSLATE_MODEL")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL_ID.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -219,6 +191,7 @@ pub struct RuntimeStore {
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     events: Arc<EventBus>,
     debug_text: Arc<Mutex<DebugTextBuffer>>,
+    live_debug_partials: Arc<Mutex<[(String, String); 2]>>,
     debug_text_watch: watch::Sender<bool>,
     debug_capture: Arc<Mutex<DebugCaptureRuntime>>,
     debug_capture_deadline: watch::Sender<Option<u64>>,
@@ -245,6 +218,10 @@ impl RuntimeStore {
             snapshot: Arc::new(RwLock::new(RuntimeSnapshot::default())),
             events: Arc::new(EventBus::new(capacity)),
             debug_text: Arc::new(Mutex::new(DebugTextBuffer::default())),
+            live_debug_partials: Arc::new(Mutex::new([
+                (String::new(), String::new()),
+                (String::new(), String::new()),
+            ])),
             debug_text_watch,
             debug_capture: Arc::new(Mutex::new(DebugCaptureRuntime::default())),
             debug_capture_deadline,
@@ -259,10 +236,19 @@ impl RuntimeStore {
             .expect("runtime state lock poisoned")
             .clone();
         if !snapshot.debug_text_enabled {
-            snapshot.latest_debug_text = None;
             snapshot.self_test.status.debug_text = None;
         }
         snapshot
+    }
+
+    pub fn set_provider_ready(&self, ready: bool) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if snapshot.provider_ready == ready {
+            return;
+        }
+        snapshot.provider_ready = ready;
+        drop(snapshot);
+        self.publish_snapshot_changed();
     }
 
     pub fn subscribe_debug_text(&self) -> watch::Receiver<bool> {
@@ -435,8 +421,8 @@ impl RuntimeStore {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.translation_running = running;
         if !running {
-            snapshot.latest_debug_text = None;
             snapshot.self_test.status.debug_text = None;
+            self.clear_live_debug_partials();
             self.debug_text
                 .lock()
                 .expect("debug text mutex poisoned")
@@ -455,13 +441,24 @@ impl RuntimeStore {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.debug_text_enabled = enabled;
         if !enabled {
-            snapshot.latest_debug_text = None;
             snapshot.self_test.status.debug_text = None;
+            self.clear_live_debug_partials();
         }
         drop(snapshot);
         let _ = self.debug_text_watch.send(enabled);
         self.publish_snapshot_changed();
         tracing::info!(event = "debug_text_state_changed", enabled);
+    }
+
+    fn clear_live_debug_partials(&self) {
+        let mut partials = self
+            .live_debug_partials
+            .lock()
+            .expect("live debug partials mutex poisoned");
+        for pair in partials.iter_mut() {
+            pair.0.clear();
+            pair.1.clear();
+        }
     }
 
     pub fn record_live_debug_text(
@@ -470,37 +467,50 @@ impl RuntimeStore {
         transcript: Option<String>,
         translation: Option<String>,
     ) -> bool {
-        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
-        if !snapshot.debug_text_enabled {
+        if !self
+            .snapshot
+            .read()
+            .expect("runtime state lock poisoned")
+            .debug_text_enabled
+        {
             return false;
         }
-        let current = snapshot
-            .latest_debug_text
-            .as_ref()
-            .filter(|item| item.direction_id == direction_id)
-            .cloned()
-            .unwrap_or_else(|| DebugTextSnapshot {
-                direction_id,
-                transcript: String::new(),
-                translation: String::new(),
-            });
-        let updated = DebugTextSnapshot {
-            direction_id,
-            transcript: transcript.unwrap_or(current.transcript),
-            translation: translation.unwrap_or(current.translation),
-        };
+        let slot = usize::from(direction_id == AudioDirection::Speaker);
+        let mut partials = self
+            .live_debug_partials
+            .lock()
+            .expect("live debug partials mutex poisoned");
+        let (next_transcript, next_translation) = (
+            transcript.unwrap_or_else(|| partials[slot].0.clone()),
+            translation.unwrap_or_else(|| partials[slot].1.clone()),
+        );
         let pushed = self
             .debug_text
             .lock()
             .expect("debug text mutex poisoned")
             .push(DebugTextEvent::new(
-                updated.transcript.clone(),
-                updated.translation.clone(),
+                next_transcript.clone(),
+                next_translation.clone(),
             ));
-        snapshot.latest_debug_text = Some(updated);
-        drop(snapshot);
-        self.publish_snapshot_changed();
+        if pushed {
+            partials[slot] = (next_transcript, next_translation);
+        }
         pushed
+    }
+
+    pub fn debug_text_snapshot(&self) -> (bool, Vec<DebugTextEvent>) {
+        if !self
+            .snapshot
+            .read()
+            .expect("runtime state lock poisoned")
+            .debug_text_enabled
+        {
+            return (false, Vec::new());
+        }
+        self.debug_text
+            .lock()
+            .expect("debug text mutex poisoned")
+            .snapshot()
     }
 
     pub fn configure_debug_capture(&self, store: DebugCaptureStore) {

@@ -45,11 +45,12 @@ PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest \
   tests.test_task1_boundaries \
   tests.test_task8_ui_controls \
   tests.test_task9_desktop_run_mode \
-  tests.test_translator_ui_compact_layout \
   tests.test_gemini_live_contract
 
 # Live Gemini Live Translate UDS smoke test (requires GEMINI_API_KEY in .env or env)
 ./scripts/translator-gemini-live-smoke
+# Optional bidirectional speech samples (16 kHz mono s16le PCM):
+# ./scripts/translator-gemini-live-smoke --ru-pcm path/to/ru.s16le --en-pcm path/to/en.s16le
 ```
 
 ## Desktop Service

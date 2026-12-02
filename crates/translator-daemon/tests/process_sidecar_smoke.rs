@@ -114,11 +114,13 @@ fn process_runtime(
         .parent()
         .unwrap()
         .join(format!("unavailable-runtime-{}", Uuid::new_v4()));
+    let mock_entry = root.join("sidecar/tests/mock_sidecar_entry.py");
     fs::write(
         &launcher,
         format!(
-            "#!/bin/sh\nexport TRANSLATOR_SIDECAR_TEST_BACKEND=mock\nexec {} \"$@\"\n",
-            python.display()
+            "#!/bin/sh\nexec {} {}\n",
+            python.display(),
+            mock_entry.display()
         ),
     )
     .unwrap();

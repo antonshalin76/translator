@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import math
@@ -18,6 +19,31 @@ from uuid import UUID, uuid4
 ROOT = Path(__file__).resolve().parents[1]
 SIDECAR_ROOT = ROOT / "sidecar"
 SIDECAR_PYTHON = SIDECAR_ROOT / ".venv" / "bin" / "python"
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Live end-to-end Gemini Live Translate smoke test over authenticated UDS gRPC.",
+    )
+    parser.add_argument(
+        "--ru-pcm",
+        type=Path,
+        default=None,
+        help="Optional 16 kHz mono s16le PCM file for Russian -> English speech validation.",
+    )
+    parser.add_argument(
+        "--en-pcm",
+        type=Path,
+        default=None,
+        help="Optional 16 kHz mono s16le PCM file for English -> Russian speech validation.",
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=8.0,
+        help="Maximum duration in seconds to stream from each provided PCM file (default: 8.0).",
+    )
+    return parser.parse_args(argv)
 
 
 def _ensure_sidecar_python() -> None:
@@ -37,6 +63,11 @@ def _ensure_sidecar_python() -> None:
         raise
 
 
+if __name__ == "__main__":
+    _CLI_ARGS = _parse_args()
+else:
+    _CLI_ARGS = _parse_args([])
+
 _ensure_sidecar_python()
 if str(SIDECAR_ROOT) not in sys.path:
     sys.path.insert(0, str(SIDECAR_ROOT))
@@ -45,6 +76,7 @@ import grpc  # noqa: E402
 from translator_sidecar.gemini_provider import (  # noqa: E402
     GEMINI_INPUT_FRAME_BYTES,
     GEMINI_LIVE_TRANSLATE_MODEL,
+    GEMINI_OUTPUT_FRAME_BYTES,
 )
 from translator_sidecar.generated.translator.provider.v1 import (  # noqa: E402
     provider_pb2,
@@ -70,16 +102,15 @@ def _load_gemini_api_key() -> str:
     raise RuntimeError("GEMINI_API_KEY missing in environment and .env")
 
 
-def _latest_speech_pcm(lang: str, max_seconds: float = 8.0) -> bytes:
-    candidates = sorted((ROOT / "output" / "podcast-quality").glob(f"*/{lang}/source.s16le"))
-    if not candidates:
-        raise FileNotFoundError(f"no {lang} source.s16le speech sample found under output/podcast-quality")
-    data = candidates[-1].read_bytes()
+def _load_pcm_file(path: Path, max_seconds: float = 8.0) -> bytes:
+    if not path.is_file():
+        raise FileNotFoundError(f"PCM sample file not found: {path}")
+    data = path.read_bytes()
     max_bytes = int(max_seconds * 16_000 * 2)
     usable = data[:max_bytes]
     aligned = (len(usable) // GEMINI_INPUT_FRAME_BYTES) * GEMINI_INPUT_FRAME_BYTES
     if aligned < GEMINI_INPUT_FRAME_BYTES:
-        raise ValueError(f"speech sample {candidates[-1]} too short")
+        raise ValueError(f"speech sample {path} too short (requires >= {GEMINI_INPUT_FRAME_BYTES} bytes)")
     return usable[:aligned]
 
 
@@ -195,6 +226,7 @@ async def _run_direction_case(
             kind = event.WhichOneof("event")
             if kind == "session_opened":
                 opened_info["cloud_egress"] = event.session_opened.capabilities.cloud_egress
+                opened_info["cancellation"] = event.session_opened.capabilities.cancellation
                 opened_info["output_rate_hz"] = event.session_opened.negotiated_output_format.sample_rate_hz
                 opened_info["output_frame_ms"] = event.session_opened.negotiated_output_format.frame_duration_ms
                 opened_event.set()
@@ -211,15 +243,23 @@ async def _run_direction_case(
                     }
                 )
             elif kind == "audio_delta":
+                delta = event.audio_delta
+                assert delta.sample_rate_hz == 24_000, f"unexpected output rate {delta.sample_rate_hz}"
+                assert delta.channels == 1, f"unexpected channels {delta.channels}"
+                assert delta.sample_format == provider_pb2.SAMPLE_FORMAT_S16LE, delta.sample_format
+                assert delta.frame_duration_ms == 20, f"unexpected frame ms {delta.frame_duration_ms}"
+                assert len(delta.pcm) == GEMINI_OUTPUT_FRAME_BYTES, (
+                    f"expected {GEMINI_OUTPUT_FRAME_BYTES}B PCM frame, got {len(delta.pcm)}"
+                )
                 if first_audio_monotonic is None:
                     first_audio_monotonic = time.monotonic()
-                rms = _pcm16_rms(event.audio_delta.pcm)
+                rms = _pcm16_rms(delta.pcm)
                 if rms > max_rms:
                     max_rms = rms
                 if rms >= 200.0:
                     audible_chunks += 1
                 audio_chunks += 1
-                audio_bytes += len(event.audio_delta.pcm)
+                audio_bytes += len(delta.pcm)
             elif kind == "transcript_delta":
                 transcript_events += 1
             elif kind == "translation_delta":
@@ -239,7 +279,9 @@ async def _run_direction_case(
     try:
         await asyncio.wait_for(opened_event.wait(), timeout=20.0)
         assert opened_info.get("cloud_egress") is True, opened_info
+        assert opened_info.get("cancellation") is False, opened_info
         assert opened_info.get("output_rate_hz") == 24_000, opened_info
+        assert opened_info.get("output_frame_ms") == 20, opened_info
 
         frames = [
             pcm_payload[offset : offset + GEMINI_INPUT_FRAME_BYTES]
@@ -328,10 +370,10 @@ async def _run_direction_case(
     }
 
 
-async def _run_all() -> dict[str, object]:
+async def _run_all(args: argparse.Namespace) -> dict[str, object]:
     api_key = _load_gemini_api_key()
-    ru_pcm = _latest_speech_pcm("ru", max_seconds=8.0)
-    en_pcm = _latest_speech_pcm("en", max_seconds=8.0)
+    ru_pcm = _load_pcm_file(args.ru_pcm, max_seconds=args.max_seconds) if args.ru_pcm else None
+    en_pcm = _load_pcm_file(args.en_pcm, max_seconds=args.max_seconds) if args.en_pcm else None
     silence_pcm = b"\x00" * (GEMINI_INPUT_FRAME_BYTES * 125)  # 2.5 s
 
     generation_id = uuid4()
@@ -362,33 +404,35 @@ async def _run_all() -> dict[str, object]:
                 stub = provider_pb2_grpc.ProviderTransportStub(channel)
                 metadata = (("authorization", f"Bearer {token}"),)
                 probe = await _wait_for_probe(stub, metadata, generation_id)
+                cases: list[dict[str, object]] = []
 
-                ru_en = await _run_direction_case(
-                    stub,
-                    metadata,
-                    name="ru_to_en",
-                    direction=provider_pb2.AUDIO_DIRECTION_MICROPHONE,
-                    target_language_code="en",
-                    debug_text_enabled=False,
-                    pcm_payload=ru_pcm,
-                    tail_silence_seconds=4.0,
-                    expect_audio=True,
-                )
-                assert ru_en["health"].get("provider_id") == provider_pb2.PROVIDER_ID_GEMINI
-                assert ru_en["health"].get("model_id") == GEMINI_LIVE_TRANSLATE_MODEL
-                assert ru_en["health"].get("compute_device") == provider_pb2.COMPUTE_DEVICE_CLOUD
+                if ru_pcm is not None:
+                    ru_en = await _run_direction_case(
+                        stub,
+                        metadata,
+                        name="ru_to_en",
+                        direction=provider_pb2.AUDIO_DIRECTION_MICROPHONE,
+                        target_language_code="en",
+                        debug_text_enabled=False,
+                        pcm_payload=ru_pcm,
+                        tail_silence_seconds=4.0,
+                        expect_audio=True,
+                    )
+                    cases.append(ru_en)
 
-                en_ru = await _run_direction_case(
-                    stub,
-                    metadata,
-                    name="en_to_ru",
-                    direction=provider_pb2.AUDIO_DIRECTION_SPEAKER,
-                    target_language_code="ru",
-                    debug_text_enabled=True,
-                    pcm_payload=en_pcm,
-                    tail_silence_seconds=4.0,
-                    expect_audio=True,
-                )
+                if en_pcm is not None:
+                    en_ru = await _run_direction_case(
+                        stub,
+                        metadata,
+                        name="en_to_ru",
+                        direction=provider_pb2.AUDIO_DIRECTION_SPEAKER,
+                        target_language_code="ru",
+                        debug_text_enabled=True,
+                        pcm_payload=en_pcm,
+                        tail_silence_seconds=4.0,
+                        expect_audio=True,
+                    )
+                    cases.append(en_ru)
 
                 silence = await _run_direction_case(
                     stub,
@@ -401,12 +445,18 @@ async def _run_all() -> dict[str, object]:
                     tail_silence_seconds=2.0,
                     expect_audio=False,
                 )
+                cases.append(silence)
+
+                first_health = cases[0]["health"]
+                assert first_health.get("provider_id") == provider_pb2.PROVIDER_ID_GEMINI
+                assert first_health.get("model_id") == GEMINI_LIVE_TRANSLATE_MODEL
+                assert first_health.get("compute_device") == provider_pb2.COMPUTE_DEVICE_CLOUD
 
                 return {
                     "schema_version": "translator.gemini-live-smoke.v1",
                     "model_id": GEMINI_LIVE_TRANSLATE_MODEL,
                     "probe": probe,
-                    "cases": [ru_en, en_ru, silence],
+                    "cases": cases,
                     "passed": True,
                 }
         finally:
@@ -420,7 +470,7 @@ async def _run_all() -> dict[str, object]:
 
 
 def main() -> int:
-    report = asyncio.run(_run_all())
+    report = asyncio.run(_run_all(_CLI_ARGS))
     print(json.dumps(report, indent=2))
     return 0
 

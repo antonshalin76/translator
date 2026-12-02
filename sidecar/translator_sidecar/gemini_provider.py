@@ -29,7 +29,6 @@ GEMINI_FRAME_DURATION_MS = 20
 GEMINI_INPUT_FRAME_BYTES = GEMINI_INPUT_RATE_HZ * 2 * GEMINI_FRAME_DURATION_MS // 1000
 GEMINI_OUTPUT_FRAME_BYTES = GEMINI_OUTPUT_RATE_HZ * 2 * GEMINI_FRAME_DURATION_MS // 1000
 _DEFAULT_CREDENTIAL_ENV = "GEMINI_API_KEY"
-_DEFAULT_MODEL_ENV = "GEMINI_TRANSLATE_MODEL"
 
 GeminiMappedEvent = (
     ProviderAudioDelta | ProviderTranscriptDelta | ProviderTranslationDelta
@@ -39,7 +38,6 @@ GeminiMappedEvent = (
 @dataclass(frozen=True, slots=True)
 class GeminiLiveConfig:
     credential_env_name: str = _DEFAULT_CREDENTIAL_ENV
-    model_env_name: str = _DEFAULT_MODEL_ENV
     model: str = GEMINI_LIVE_TRANSLATE_MODEL
     api_version: str = GEMINI_API_VERSION
     input_batch_ms: int = 100
@@ -52,8 +50,8 @@ class GeminiLiveConfig:
     def __post_init__(self) -> None:
         if not self.credential_env_name:
             raise ValueError("credential_env_name_required")
-        if not self.model:
-            raise ValueError("model_required")
+        if self.model != GEMINI_LIVE_TRANSLATE_MODEL:
+            raise ValueError("model_must_be_pinned_gemini_live_translate")
         if not 20 <= self.input_batch_ms <= 500:
             raise ValueError("input_batch_ms must be between 20 and 500")
         if not 1 <= self.publish_batch_frames <= 32:
@@ -92,10 +90,13 @@ def build_live_connect_config(
         if resumption_handle
         else types.SessionResumptionConfig()
     )
+    transcription = (
+        types.AudioTranscriptionConfig() if request.debug_text_enabled else None
+    )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
-        input_audio_transcription=types.AudioTranscriptionConfig(),
-        output_audio_transcription=types.AudioTranscriptionConfig(),
+        input_audio_transcription=transcription,
+        output_audio_transcription=transcription,
         translation_config=types.TranslationConfig(
             target_language_code=request.target_language_code,
             echo_target_language=request.echo_target_language,

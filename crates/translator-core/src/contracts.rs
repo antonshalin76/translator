@@ -11,11 +11,11 @@ pub const SUPPORTED_TARGET_LANGUAGES: &[(&str, &str)] = &[
     ("es", "Español"),
     ("fr", "Français"),
     ("it", "Italiano"),
-    ("pt", "Português"),
+    ("pt-BR", "Português (BR)"),
     ("pl", "Polski"),
     ("uk", "Українська"),
     ("tr", "Türkçe"),
-    ("zh", "中文"),
+    ("zh-Hans", "中文 (简体)"),
     ("ja", "日本語"),
     ("ko", "한국어"),
     ("ar", "العربية"),
@@ -46,10 +46,8 @@ pub struct TargetLanguageCode(String);
 impl TargetLanguageCode {
     pub fn try_new(code: impl Into<String>) -> Result<Self, TargetLanguageError> {
         let code = code.into();
-        if !is_valid_bcp47_target_code(&code) {
-            return Err(TargetLanguageError);
-        }
-        Ok(Self(code))
+        let canonical = canonical_supported_target_language(&code).ok_or(TargetLanguageError)?;
+        Ok(Self(canonical.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -67,20 +65,31 @@ impl<'de> Deserialize<'de> for TargetLanguageCode {
     }
 }
 
+pub fn canonical_supported_target_language(code: &str) -> Option<&'static str> {
+    let trimmed = code.trim();
+    SUPPORTED_TARGET_LANGUAGES
+        .iter()
+        .map(|(candidate, _)| *candidate)
+        .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
 pub fn is_valid_bcp47_target_code(code: &str) -> bool {
-    let mut parts = code.split('-');
-    let Some(lang) = parts.next() else {
-        return false;
-    };
-    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|byte| byte.is_ascii_lowercase()) {
-        return false;
-    }
-    match (parts.next(), parts.next()) {
-        (None, None) => true,
-        (Some(region), None) => {
-            region.len() == 2 && region.bytes().all(|byte| byte.is_ascii_uppercase())
-        }
-        _ => false,
+    canonical_supported_target_language(code).is_some()
+}
+
+pub fn is_pinned_gemini_model_id(model_id: &str) -> bool {
+    model_id == DEFAULT_GEMINI_MODEL_ID
+}
+
+fn deserialize_pinned_gemini_model_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if is_pinned_gemini_model_id(&raw) {
+        Ok(raw)
+    } else {
+        Err(serde::de::Error::custom("unsupported Gemini model_id"))
     }
 }
 
@@ -239,6 +248,7 @@ pub struct OpenProviderSession {
     pub schema_version: OpenSessionVersion,
     pub session_id: Uuid,
     pub provider_id: ProviderId,
+    #[serde(deserialize_with = "deserialize_pinned_gemini_model_id")]
     pub model_id: String,
     pub direction_id: AudioDirection,
     pub target_language_code: TargetLanguageCode,

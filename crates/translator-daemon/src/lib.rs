@@ -30,12 +30,12 @@ pub use debug::{
 };
 pub use direction_session::{
     DirectionEffect, DirectionRuntimeConfig, DirectionSession, DirectionSessionError,
-    DirectionWatchdogEffect, SafeProviderErrorCode, TerminalOutcome,
+    SafeProviderErrorCode, TerminalOutcome,
 };
 pub use process_sidecar::{GRACEFUL_SHUTDOWN_TIMEOUT, ProcessSidecarRuntime};
 pub use provider_audio_watchdog::{
-    CANCEL_FINAL_TIMEOUT, MAX_RECEIVE_BUFFERED_MS, ProviderAudioWatchdog,
-    ProviderStreamCoordinator, ProviderStreamCoordinatorError, WatchdogAction, WatchdogError,
+    MAX_RECEIVE_BUFFERED_MS, ProviderAudioWatchdog, ProviderStreamCoordinator,
+    ProviderStreamCoordinatorError, WatchdogError,
 };
 pub use queues::{DaemonQueues, QueueConsumeResult, QueueKind, QueuePushResult, QueueState};
 pub use round_trip::{
@@ -54,8 +54,8 @@ pub use round_trip_runtime::{
 };
 pub(crate) use runtime_state::RuntimeEvent;
 pub use runtime_state::{
-    AudioMixPatch, AudioMixState, DebugTextSnapshot, DirectionPatch, DirectionState,
-    RoundTripSelfTestState, RuntimeMutationError, RuntimeSnapshot, RuntimeStore,
+    AudioMixPatch, AudioMixState, DirectionPatch, DirectionState, RoundTripSelfTestState,
+    RuntimeMutationError, RuntimeSnapshot, RuntimeStore,
 };
 pub use secure_state::{ControlToken, RuntimeLease, SecureRuntimeError, SecureRuntimeErrorCode};
 pub use sidecar_runtime::{

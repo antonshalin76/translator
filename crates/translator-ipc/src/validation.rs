@@ -104,6 +104,7 @@ pub struct ProviderEventValidator {
     pending_overflow_terminal: Option<Uuid>,
     cancel_pending: HashSet<Uuid>,
     debug_text_enabled: bool,
+    debug_text_ever_enabled: bool,
 }
 
 impl ProviderEventValidator {
@@ -121,6 +122,7 @@ impl ProviderEventValidator {
             pending_overflow_terminal: None,
             cancel_pending: HashSet::new(),
             debug_text_enabled,
+            debug_text_ever_enabled: debug_text_enabled,
         }
     }
 
@@ -151,6 +153,9 @@ impl ProviderEventValidator {
 
     pub fn set_debug_text_enabled(&mut self, enabled: bool) {
         self.debug_text_enabled = enabled;
+        if enabled {
+            self.debug_text_ever_enabled = true;
+        }
     }
 
     pub fn record_cancel_requested(
@@ -271,10 +276,7 @@ impl ProviderEventValidator {
                 if input != &self.contract.input_format || output != &self.contract.output_format {
                     return Err(ProviderValidationError::NegotiatedFormatMismatch);
                 }
-                if !capabilities.audio_output
-                    || !capabilities.cancellation
-                    || !capabilities.cloud_egress
-                {
+                if !capabilities.audio_output || !capabilities.cloud_egress {
                     return Err(ProviderValidationError::NegotiatedFormatMismatch);
                 }
                 self.opened = true;
@@ -360,7 +362,7 @@ impl ProviderEventValidator {
 
     fn validate_text_event(&self, utterance_id: &str) -> Result<(), ProviderValidationError> {
         self.active_utterance(utterance_id)?;
-        if !self.debug_text_enabled {
+        if !self.debug_text_enabled && !self.debug_text_ever_enabled {
             return Err(ProviderValidationError::DebugTextDisabled);
         }
         Ok(())

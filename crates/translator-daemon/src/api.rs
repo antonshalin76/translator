@@ -200,7 +200,10 @@ pub fn build_router_with_controllers(
         .route("/v1/directions", patch(patch_direction))
         .route("/v1/audio-mix", patch(patch_audio_mix))
         .route("/v1/debug-capture", patch(patch_debug_capture))
-        .route("/v1/debug-text", patch(patch_debug_text))
+        .route(
+            "/v1/debug-text",
+            get(get_debug_text).patch(patch_debug_text),
+        )
         .route("/v1/routes/manual-override", post(manual_route_override))
         .route(
             "/v1/self-test/round-trip/start",
@@ -367,6 +370,14 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
         )
         .into_response(),
     }
+}
+
+async fn get_debug_text(State(state): State<ApiState>) -> Json<Value> {
+    let (enabled, events) = state.store.debug_text_snapshot();
+    Json(json!({
+        "enabled": enabled,
+        "events": events,
+    }))
 }
 
 async fn patch_debug_text(

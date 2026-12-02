@@ -5,7 +5,7 @@ use thiserror::Error;
 use translator_audio::{PcmFrame, PcmFrameError, StreamPcmFormat};
 use translator_core::{AudioDirection, TargetLanguageCode};
 use translator_ipc::{
-    ProviderSessionContract, ProviderValidationError,
+    ProviderSessionContract,
     provider::{
         AudioDirection as ProviderDirection, CloseProviderSession, CloseRequestReason,
         OpenProviderSession, PcmFormat, ProviderId as ProviderProviderId, ProviderRequest,
@@ -15,7 +15,7 @@ use translator_ipc::{
 };
 use uuid::Uuid;
 
-use crate::{ProviderStreamCoordinator, ProviderStreamCoordinatorError, WatchdogAction};
+use crate::{ProviderStreamCoordinator, ProviderStreamCoordinatorError};
 
 const OPEN_SCHEMA: &str = "translator.provider.open_session.v1";
 const INPUT_SCHEMA: &str = "translator.provider.input.v1";
@@ -157,13 +157,6 @@ impl fmt::Debug for DirectionEffect {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DirectionWatchdogEffect {
-    Send(ProviderRequest),
-    PurgeAndSend(ProviderRequest),
-    RestartSidecar,
-}
-
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum DirectionSessionError {
     #[error("capture frame format does not match provider input contract")]
@@ -301,21 +294,16 @@ impl DirectionSession {
         }
     }
 
+    pub const fn debug_text_enabled(&self) -> bool {
+        self.config.debug_text_enabled
+    }
+
     pub fn handle_provider_event(
         &mut self,
         event: &translator_ipc::provider::ProviderEvent,
         now_ns: u64,
     ) -> Result<Vec<DirectionEffect>, DirectionSessionError> {
-        if let Err(error) = self.coordinator.validate_event(event, now_ns) {
-            if error
-                == ProviderStreamCoordinatorError::Validation(
-                    ProviderValidationError::CancelledAudio,
-                )
-            {
-                return Ok(Vec::new());
-            }
-            return Err(error.into());
-        }
+        self.coordinator.validate_event(event, now_ns)?;
         let Some(kind) = event.event.as_ref() else {
             return Ok(Vec::new());
         };
@@ -345,6 +333,9 @@ impl DirectionSession {
                 }])
             }
             provider_event::Event::TranscriptDelta(value) => {
+                if !self.config.debug_text_enabled {
+                    return Ok(Vec::new());
+                }
                 Ok(vec![DirectionEffect::DebugTranscript {
                     utterance_id: parse_utterance(&value.utterance_id)?,
                     text: value.text.clone(),
@@ -352,6 +343,9 @@ impl DirectionSession {
                 }])
             }
             provider_event::Event::TranslationDelta(value) => {
+                if !self.config.debug_text_enabled {
+                    return Ok(Vec::new());
+                }
                 Ok(vec![DirectionEffect::DebugTranslation {
                     utterance_id: parse_utterance(&value.utterance_id)?,
                     text: value.text.clone(),
@@ -390,28 +384,6 @@ impl DirectionSession {
             provider_event::Event::SessionClosed(_) => Ok(vec![DirectionEffect::SessionClosed]),
             provider_event::Event::Health(_) => Ok(Vec::new()),
         }
-    }
-
-    pub fn poll(
-        &mut self,
-        now_ns: u64,
-    ) -> Result<Vec<DirectionWatchdogEffect>, DirectionSessionError> {
-        let actions = self.coordinator.poll(now_ns)?;
-        let effects = actions
-            .into_iter()
-            .filter_map(|action| match action {
-                WatchdogAction::CloseProviderSession { .. } => {
-                    Some(DirectionWatchdogEffect::PurgeAndSend(
-                        self.close_request(CloseRequestReason::ProviderSwitch),
-                    ))
-                }
-                WatchdogAction::RestartSidecar { .. } => {
-                    Some(DirectionWatchdogEffect::RestartSidecar)
-                }
-                WatchdogAction::CancelUtterance { .. } => None,
-            })
-            .collect();
-        Ok(effects)
     }
 
     pub fn close_request(&self, reason: CloseRequestReason) -> ProviderRequest {

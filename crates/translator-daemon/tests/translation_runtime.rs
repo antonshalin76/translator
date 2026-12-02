@@ -206,7 +206,7 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
         Some("secret".to_owned()),
         Some("secret translation".to_owned()),
     ));
-    assert!(store.snapshot().latest_debug_text.is_none());
+    assert_eq!(store.debug_text_snapshot(), (false, Vec::new()));
 
     store.set_debug_text_enabled(true);
     assert!(sub.has_changed().unwrap());
@@ -216,11 +216,12 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
         Some("Привет".to_owned()),
         Some("Hello".to_owned()),
     ));
-    assert_eq!(
-        store.snapshot().latest_debug_text.unwrap().translation,
-        "Hello"
-    );
+    let (enabled, events) = store.debug_text_snapshot();
+    assert!(enabled);
+    assert_eq!(events.len(), 1);
+    let serialized_status = serde_json::to_value(store.snapshot()).unwrap();
+    assert!(serialized_status.get("latest_debug_text").is_none());
 
     store.set_debug_text_enabled(false);
-    assert!(store.snapshot().latest_debug_text.is_none());
+    assert_eq!(store.debug_text_snapshot(), (false, Vec::new()));
 }

@@ -313,6 +313,20 @@ fn configured_adaptive_silence_frames() -> usize {
         .unwrap_or(ADAPTIVE_END_OF_UTTERANCE_SILENCE_FRAMES)
 }
 
+pub fn pcm_rms_i16(pcm: &[u8]) -> f64 {
+    let sample_count = pcm.len() / 2;
+    if sample_count == 0 {
+        return 0.0;
+    }
+    let power = pcm
+        .chunks_exact(2)
+        .map(|bytes| f64::from(i16::from_le_bytes([bytes[0], bytes[1]])))
+        .map(|sample| sample * sample)
+        .sum::<f64>()
+        / sample_count as f64;
+    power.sqrt()
+}
+
 fn rms(samples: &[i16]) -> f64 {
     if samples.is_empty() {
         return 0.0;

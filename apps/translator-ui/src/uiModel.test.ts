@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 
 import {
   DEFAULT_GEMINI_MODEL_ID,
-  DebugTextRing,
   SUPPORTED_TARGET_LANGUAGES,
+  SnapshotGuard,
   audioMixPatchIntent,
   buildUiModel,
   currentAudioMixPatchIntent,
@@ -16,18 +16,14 @@ import {
   type RuntimeSnapshot,
 } from "./uiModel";
 
-const snapshotWithRawDebugText: RuntimeSnapshot = {
+const baseSnapshot: RuntimeSnapshot = {
   translation_running: false,
   debug_text_enabled: false,
   debug_capture_enabled: false,
   provider_id: "gemini",
+  provider_ready: true,
   model_id: DEFAULT_GEMINI_MODEL_ID,
   audio_leaves_machine: true,
-  latest_debug_text: {
-    direction_id: "microphone",
-    transcript: "live raw phrase",
-    translation: "live translated phrase",
-  },
   self_test: {
     availability: "available",
     status: {
@@ -43,33 +39,18 @@ const snapshotWithRawDebugText: RuntimeSnapshot = {
 };
 
 describe("UI privacy contracts", () => {
-  test("normal mode never exposes transcript or translation text", () => {
-    const model = buildUiModel(snapshotWithRawDebugText);
+  test("status model exposes privacy/debug flags without duplicating live debug text", () => {
+    const disabled = buildUiModel(baseSnapshot);
+    expect(disabled.debugTextWarning).toBe(false);
+    expect("visibleDebugText" in disabled).toBe(false);
 
-    expect(model.debugTextWarning).toBe(false);
-    expect(model.visibleDebugText).toEqual([]);
-  });
-
-  test("debug text mode surfaces latest live and self-test debug text", () => {
-    const model = buildUiModel({
-      ...snapshotWithRawDebugText,
+    const enabled = buildUiModel({
+      ...baseSnapshot,
       debug_text_enabled: true,
       debug_capture_enabled: false,
     });
-
-    expect(model.debugTextWarning).toBe(true);
-    expect(model.debugCaptureWarning).toBe(false);
-    expect(model.visibleDebugText).toEqual([
-      {
-        direction_id: "microphone",
-        transcript: "live raw phrase",
-        translation: "live translated phrase",
-      },
-      {
-        transcript: "raw source phrase",
-        translation: "raw translated phrase",
-      },
-    ]);
+    expect(enabled.debugTextWarning).toBe(true);
+    expect(enabled.debugCaptureWarning).toBe(false);
   });
 
   test("debug_text and debug_capture controls call separate Tauri commands", () => {
@@ -83,59 +64,58 @@ describe("UI privacy contracts", () => {
     });
   });
 
-  test("debug text ring is bounded and clearable without browser storage", () => {
-    const ring = new DebugTextRing(2, 40);
-
-    expect(ring.push({ transcript: "one", translation: "two" })).toBe(true);
-    expect(
-      ring.push({
-        transcript: "this event is too large for the configured ring",
-        translation: "",
-      }),
-    ).toBe(false);
-    expect(ring.push({ transcript: "three", translation: "four" })).toBe(true);
-    expect(ring.push({ transcript: "five", translation: "six" })).toBe(true);
-
-    expect(ring.snapshot()).toEqual([
-      { transcript: "three", translation: "four" },
-      { transcript: "five", translation: "six" },
-    ]);
-
-    ring.clear();
-    expect(ring.snapshot()).toEqual([]);
-    expect(ring.storageMode).toBe("memory");
-  });
-
-  test("debug text ring clears on every lifecycle trigger", () => {
+  test("lifecycle triggers clear ephemeral debug text", () => {
     for (const event of [
       "session_stop",
       "daemon_restart",
       "ui_close",
     ] as const) {
-      const ring = new DebugTextRing();
-      ring.push({ transcript: "private-marker", translation: "private-marker" });
-
       expect(lifecycleEventClearsDebugText(event)).toBe(true);
-      ring.handleLifecycleEvent(event);
-      expect(ring.snapshot()).toEqual([]);
     }
+  });
+
+  test("snapshot guard drops stale polls during and after mutations", () => {
+    const guard = new SnapshotGuard();
+    const pollBeforeMutation = guard.beginPoll();
+    expect(guard.acceptPoll(pollBeforeMutation)).toBe(true);
+
+    const firstMutation = guard.beginMutation();
+    expect(guard.acceptPoll(pollBeforeMutation)).toBe(false);
+
+    const pollDuringMutation = guard.beginPoll();
+    expect(guard.acceptPoll(pollDuringMutation)).toBe(false);
+
+    const secondMutation = guard.beginMutation();
+    expect(guard.finishMutation(firstMutation)).toBe(false);
+    expect(guard.acceptPoll(pollBeforeMutation)).toBe(false);
+    expect(guard.acceptPoll(pollDuringMutation)).toBe(false);
+
+    expect(guard.finishMutation(secondMutation)).toBe(true);
+    expect(guard.acceptPoll(pollBeforeMutation)).toBe(false);
+
+    const freshPoll = guard.beginPoll();
+    expect(guard.acceptPoll(freshPoll)).toBe(true);
   });
 });
 
 describe("Gemini Live UI contract", () => {
   test("cloud egress status and Gemini model are always visible", () => {
-    const model = buildUiModel(snapshotWithRawDebugText);
+    const model = buildUiModel(baseSnapshot);
 
     expect(model.audioLeavesMachine).toBe(true);
     expect(model.modelId).toBe("gemini-3.5-live-translate-preview");
   });
 
-  test("target language catalog exposes all 20 supported BCP-47 languages", () => {
+  test("target language catalog exposes all 20 canonical Gemini BCP-47 languages", () => {
     expect(SUPPORTED_TARGET_LANGUAGES.length).toBe(20);
     const codes = SUPPORTED_TARGET_LANGUAGES.map(([code]) => code);
     expect(codes).toContain("en");
     expect(codes).toContain("ru");
     expect(codes).toContain("ja");
+    expect(codes).toContain("pt-BR");
+    expect(codes).toContain("zh-Hans");
+    expect(codes).not.toContain("pt");
+    expect(codes).not.toContain("zh");
   });
 
   test("round-trip diagnostics expose explicit start and stop states", () => {
@@ -177,7 +157,7 @@ describe("Gemini Live UI contract", () => {
 
 describe("audio mix controls", () => {
   test("volume model falls back to translated-only defaults", () => {
-    const model = buildUiModel(snapshotWithRawDebugText);
+    const model = buildUiModel(baseSnapshot);
 
     expect(model.audioMix).toEqual({
       microphone_original_percent: 0,
@@ -189,7 +169,7 @@ describe("audio mix controls", () => {
 
   test("volume model exposes independent original and translation levels", () => {
     const model = buildUiModel({
-      ...snapshotWithRawDebugText,
+      ...baseSnapshot,
       audio_mix: {
         microphone_original_percent: 35,
         microphone_translation_percent: 90,
@@ -215,7 +195,7 @@ describe("audio mix controls", () => {
 
   test("stale audio mix slider intent is dropped after snapshot refresh", () => {
     const refreshed: RuntimeSnapshot = {
-      ...snapshotWithRawDebugText,
+      ...baseSnapshot,
       audio_mix: {
         microphone_original_percent: 60,
         microphone_translation_percent: 100,

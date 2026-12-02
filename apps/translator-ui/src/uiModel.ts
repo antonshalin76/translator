@@ -16,11 +16,11 @@ export const SUPPORTED_TARGET_LANGUAGES = [
   ["es", "Español"],
   ["fr", "Français"],
   ["it", "Italiano"],
-  ["pt", "Português"],
+  ["pt-BR", "Português (Brasil)"],
   ["pl", "Polski"],
   ["uk", "Українська"],
   ["tr", "Türkçe"],
-  ["zh", "中文"],
+  ["zh-Hans", "中文 (简体)"],
   ["ja", "日本語"],
   ["ko", "한국어"],
   ["ar", "العربية"],
@@ -38,6 +38,11 @@ export interface DebugTextEvent {
   direction_id?: AudioDirection;
   transcript: string;
   translation: string;
+}
+
+export interface DebugTextSnapshot {
+  enabled: boolean;
+  events: DebugTextEvent[];
 }
 
 export interface DirectionState {
@@ -166,9 +171,9 @@ export interface RuntimeSnapshot {
   directions?: DirectionState[];
   audio_mix?: AudioMixVolumes;
   provider_id: ProviderId;
+  provider_ready?: boolean;
   model_id?: string;
   audio_leaves_machine?: boolean;
-  latest_debug_text?: DebugTextEvent | null;
   audio_graph?: AudioGraphState | null;
   routes?: RoutingState | null;
   devices?: DeviceState | null;
@@ -181,13 +186,10 @@ export interface UiModel {
   audioLeavesMachine: boolean;
   modelId: string;
   acousticFeedbackWarning: boolean;
-  visibleDebugText: DebugTextEvent[];
   diagnostics: ReturnType<typeof roundTripControlState>;
   audioMix: AudioMixVolumes;
 }
 
-const MAX_DEBUG_TEXT_EVENTS = 200;
-const MAX_DEBUG_TEXT_BYTES = 1024 * 1024;
 export const DEFAULT_AUDIO_MIX: AudioMixVolumes = {
   microphone_original_percent: 0,
   microphone_translation_percent: 100,
@@ -195,65 +197,38 @@ export const DEFAULT_AUDIO_MIX: AudioMixVolumes = {
   speaker_translation_percent: 100,
 };
 
-export class DebugTextRing {
-  readonly storageMode = "memory";
+export interface SnapshotToken {
+  readonly generation: number;
+}
 
-  #events: DebugTextEvent[] = [];
-  #bytesUsed = 0;
+export class SnapshotGuard {
+  #generation = 0;
+  #latestMutation = 0;
+  #inFlightMutations = 0;
 
-  constructor(
-    private readonly maxEvents = MAX_DEBUG_TEXT_EVENTS,
-    private readonly maxBytes = MAX_DEBUG_TEXT_BYTES,
-  ) {}
-
-  push(event: DebugTextEvent): boolean {
-    const eventBytes = debugTextBytes(event);
-    if (eventBytes > this.maxBytes) {
-      return false;
-    }
-    while (
-      this.#events.length >= this.maxEvents ||
-      this.#bytesUsed + eventBytes > this.maxBytes
-    ) {
-      const removed = this.#events.shift();
-      if (!removed) {
-        break;
-      }
-      this.#bytesUsed -= debugTextBytes(removed);
-    }
-    this.#events.push(event);
-    this.#bytesUsed += eventBytes;
-    return true;
+  beginPoll(): SnapshotToken {
+    return { generation: this.#generation };
   }
 
-  snapshot(): DebugTextEvent[] {
-    return this.#events.map((event) => ({ ...event }));
+  acceptPoll(token: SnapshotToken): boolean {
+    return this.#inFlightMutations === 0 && token.generation === this.#generation;
   }
 
-  clear(): void {
-    this.#events = [];
-    this.#bytesUsed = 0;
+  beginMutation(): SnapshotToken {
+    this.#generation += 1;
+    this.#latestMutation = this.#generation;
+    this.#inFlightMutations += 1;
+    return { generation: this.#generation };
   }
 
-  handleLifecycleEvent(event: DebugLifecycleEvent): void {
-    if (lifecycleEventClearsDebugText(event)) {
-      this.clear();
-    }
+  finishMutation(token: SnapshotToken): boolean {
+    this.#inFlightMutations = Math.max(0, this.#inFlightMutations - 1);
+    return token.generation === this.#latestMutation;
   }
 }
 
 export function buildUiModel(snapshot: RuntimeSnapshot): UiModel {
   const status = snapshot.self_test?.status;
-  const visibleDebugText: DebugTextEvent[] = [];
-  if (snapshot.debug_text_enabled) {
-    if (snapshot.latest_debug_text) {
-      visibleDebugText.push(snapshot.latest_debug_text);
-    }
-    if (status?.debug_text) {
-      visibleDebugText.push(status.debug_text);
-    }
-  }
-
   return {
     debugTextWarning: snapshot.debug_text_enabled,
     debugCaptureWarning: snapshot.debug_capture_enabled,
@@ -262,7 +237,6 @@ export function buildUiModel(snapshot: RuntimeSnapshot): UiModel {
     acousticFeedbackWarning:
       snapshot.devices?.acoustic.full_duplex_allowed === false ||
       snapshot.audio_graph?.health === "degraded",
-    visibleDebugText,
     diagnostics: roundTripControlState(status),
     audioMix: normalizeAudioMix(snapshot.audio_mix),
   };
@@ -387,8 +361,4 @@ export function labelLanguage(language: string | undefined): string {
 
 export function formatMs(value: number | null | undefined): string {
   return typeof value === "number" && value > 0 ? `${value} ms` : "Нет данных";
-}
-
-function debugTextBytes(event: DebugTextEvent): number {
-  return new TextEncoder().encode(event.transcript + event.translation).length;
 }

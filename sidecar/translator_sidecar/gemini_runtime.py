@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from google import genai
 from google.genai import types
@@ -19,6 +19,7 @@ from .gemini_provider import (
     GEMINI_FRAME_DURATION_MS,
     GEMINI_INPUT_FRAME_BYTES,
     GEMINI_INPUT_RATE_HZ,
+    GEMINI_LIVE_TRANSLATE_MODEL,
     GEMINI_OUTPUT_RATE_HZ,
     GEMINI_PROVIDER_NAME,
     GeminiEventMapper,
@@ -46,14 +47,12 @@ from .provider_contract import (
     ProviderSessionClosed,
     ProviderSessionOpened,
     ProviderState,
+    SAFE_ERROR_MESSAGES,
     SafeErrorCode,
     SafeErrorSummary,
-    SAFE_ERROR_MESSAGES,
     SampleFormat,
     SessionCloseReason,
     UpdateDebugText,
-    UtteranceOutcome,
-    ProviderUtteranceFinal,
     make_provider_error,
 )
 
@@ -82,6 +81,10 @@ class _GeminiSession:
     input_queue: asyncio.Queue[bytes | None] = field(
         default_factory=lambda: asyncio.Queue(maxsize=_INPUT_QUEUE_MAX_FRAMES)
     )
+    pending_input_batch: bytearray = field(default_factory=bytearray)
+    next_input_sequence: int = 0
+    pinned_stream_id: UUID | None = None
+    pinned_utterance_id: UUID | None = None
     runner_task: asyncio.Task[None] | None = None
     close_requested: bool = False
     requested_close_reason: SessionCloseReason | None = None
@@ -89,6 +92,7 @@ class _GeminiSession:
     closed_published: bool = False
     closed_event: asyncio.Event = field(default_factory=asyncio.Event)
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    config_reload_event: asyncio.Event = field(default_factory=asyncio.Event)
     startup_error: BaseException | None = None
     resumption_handle: str | None = None
     mapper: GeminiEventMapper | None = None
@@ -114,14 +118,6 @@ class GeminiLiveProvider:
     def credential_present(self) -> bool:
         return bool(self._environ.get(self._config.credential_env_name, "").strip())
 
-    def configured_model(self, requested_model_id: str | None = None) -> str:
-        env_model = self._environ.get(self._config.model_env_name, "").strip()
-        if env_model:
-            return env_model
-        if requested_model_id:
-            return requested_model_id
-        return self._config.model
-
     async def open_session(
         self,
         request: OpenProviderSession,
@@ -131,6 +127,8 @@ class GeminiLiveProvider:
             raise GeminiProviderProtocolError("provider_closed")
         if request.provider_id is not ProviderId.GEMINI:
             raise GeminiProviderProtocolError("unsupported_provider")
+        if request.model_id != GEMINI_LIVE_TRANSLATE_MODEL:
+            raise GeminiProviderProtocolError("unsupported_model")
         if request.session_id in self._sessions:
             raise GeminiProviderProtocolError("duplicate_session")
         self._validate_io_formats(
@@ -142,13 +140,12 @@ class GeminiLiveProvider:
         if not api_key:
             raise GeminiProviderProtocolError("provider_auth_failed")
 
-        model_id = self.configured_model(request.model_id)
         stream_id = request.session_id
         session = _GeminiSession(
             request=request,
             publish=publish,
             api_key=api_key,
-            model_id=model_id,
+            model_id=GEMINI_LIVE_TRANSLATE_MODEL,
             stream_id=stream_id,
             utterance_id=stream_id,
             debug_text_enabled=request.debug_text_enabled,
@@ -166,19 +163,18 @@ class GeminiLiveProvider:
                 timeout=self._config.connect_timeout_s,
             )
         except asyncio.TimeoutError:
-            session.close_requested = True
-            with contextlib.suppress(asyncio.QueueFull):
-                session.input_queue.put_nowait(None)
-            session.runner_task.cancel()
-            await asyncio.gather(session.runner_task, return_exceptions=True)
-            self._sessions.pop(request.session_id, None)
+            await self._abort_opening_session(session)
             raise GeminiProviderProtocolError(
                 SafeErrorCode.PROVIDER_UNAVAILABLE.value
             ) from None
+        except asyncio.CancelledError:
+            await self._abort_opening_session(session)
+            raise
 
         if session.startup_error is not None:
             await asyncio.gather(session.runner_task, return_exceptions=True)
             self._sessions.pop(request.session_id, None)
+            self._event_sequences.pop(request.session_id, None)
             code = classify_gemini_error(session.startup_error)
             raise GeminiProviderProtocolError(code.value)
 
@@ -191,19 +187,27 @@ class GeminiLiveProvider:
             capabilities=ProviderCapabilities(
                 transcript_delta=request.debug_text_enabled,
                 translation_delta=request.debug_text_enabled,
-                cancellation=True,
+                cancellation=False,
                 cloud_egress=True,
             ),
         )
         return opened, self._health(session, ProviderState.READY)
+
+    async def _abort_opening_session(self, session: _GeminiSession) -> None:
+        session.close_requested = True
+        with contextlib.suppress(asyncio.QueueFull):
+            session.input_queue.put_nowait(None)
+        if session.runner_task is not None and not session.runner_task.done():
+            session.runner_task.cancel()
+            await asyncio.gather(session.runner_task, return_exceptions=True)
+        self._sessions.pop(session.request.session_id, None)
+        self._event_sequences.pop(session.request.session_id, None)
 
     async def submit_frame(self, frame: ProviderInputFrame) -> None:
         session = self._active_session(frame.session_id)
         self._validate_frame(session, frame)
         if session.close_requested:
             return
-        session.stream_id = frame.stream_id
-        session.utterance_id = frame.utterance_id
         try:
             session.input_queue.put_nowait(frame.pcm)
         except asyncio.QueueFull:
@@ -214,25 +218,14 @@ class GeminiLiveProvider:
                 session.input_queue.put_nowait(frame.pcm)
 
     async def cancel_utterance(self, request: CancelUtterance) -> None:
-        session = self._active_session(request.session_id)
-        await self._publish_events(
-            session,
-            (
-                ProviderUtteranceFinal(
-                    session_id=session.request.session_id,
-                    direction_id=session.request.direction_id,
-                    stream_id=session.stream_id,
-                    utterance_id=request.utterance_id,
-                    event_sequence=self._next_event_sequence(session.request.session_id),
-                    final_audio_sequence=None,
-                    outcome=UtteranceOutcome.CANCELLED,
-                ),
-            ),
-        )
+        self._active_session(request.session_id)
+        raise GeminiProviderProtocolError("cancellation_unsupported")
 
     async def update_debug_text(self, request: UpdateDebugText) -> None:
         session = self._active_session(request.session_id)
-        session.debug_text_enabled = request.enabled
+        if session.debug_text_enabled != request.enabled:
+            session.debug_text_enabled = request.enabled
+            session.config_reload_event.set()
 
     async def close_session(self, request: CloseProviderSession) -> None:
         session = self._sessions.get(request.session_id)
@@ -254,6 +247,7 @@ class GeminiLiveProvider:
     async def wait_publications(self, session_id: UUID) -> None:
         session = self._sessions.get(session_id)
         if session is None:
+            self._event_sequences.pop(session_id, None)
             return
         if (
             session.runner_task is not None
@@ -265,6 +259,7 @@ class GeminiLiveProvider:
                 session.runner_task.cancel()
                 await asyncio.gather(session.runner_task, return_exceptions=True)
         self._sessions.pop(session_id, None)
+        self._event_sequences.pop(session_id, None)
 
     async def shutdown(self) -> None:
         self._closed = True
@@ -286,38 +281,55 @@ class GeminiLiveProvider:
         try:
             while not session.close_requested:
                 resumption_handle = session.resumption_handle
+                active_request = session.request.model_copy(
+                    update={"debug_text_enabled": session.debug_text_enabled}
+                )
+                ctx = self._session_factory(
+                    active_request,
+                    session.api_key,
+                    resumption_handle,
+                )
+                entered = False
                 try:
-                    async with self._session_factory(
-                        session.request,
-                        session.api_key,
-                        resumption_handle,
-                    ) as live_session:
-                        if first_connect:
-                            first_connect = False
-                            session.ready_event.set()
-                        else:
-                            await self._publish_events(
-                                session,
-                                (self._health(session, ProviderState.READY),),
-                            )
-                        go_away, healthy_traffic = await self._run_live_connection(
+                    live_session = await asyncio.wait_for(
+                        ctx.__aenter__(),
+                        timeout=self._config.connect_timeout_s,
+                    )
+                    entered = True
+                    session.config_reload_event.clear()
+                    if first_connect:
+                        first_connect = False
+                        session.ready_event.set()
+                    else:
+                        await self._publish_events(
+                            session,
+                            (self._health(session, ProviderState.READY),),
+                        )
+                    go_away, config_reload, healthy_traffic = (
+                        await self._run_live_connection(
                             session,
                             live_session,
                         )
-                        if healthy_traffic:
-                            fault_attempts = 0
-                        if session.close_requested:
-                            break
-                        if go_away:
-                            if session.mapper is not None:
-                                session.mapper.reset_partial_audio()
-                            await self._publish_events(
-                                session,
-                                (self._health(session, ProviderState.RESTARTING),),
-                            )
-                            continue
-                        # Unexpected clean EOF from server: reconnect boundedly.
-                        raise ConnectionError("gemini_live_stream_ended")
+                    )
+                    if healthy_traffic:
+                        fault_attempts = 0
+                    if session.close_requested:
+                        break
+                    if config_reload:
+                        continue
+                    if go_away:
+                        if (
+                            session.resumption_handle is None
+                            and session.mapper is not None
+                        ):
+                            session.mapper.reset_partial_audio()
+                        await self._publish_events(
+                            session,
+                            (self._health(session, ProviderState.RESTARTING),),
+                        )
+                        continue
+                    # Unexpected clean EOF from server: reconnect boundedly.
+                    raise ConnectionError("gemini_live_stream_ended")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -327,12 +339,8 @@ class GeminiLiveProvider:
                         session.startup_error = exc
                         session.ready_event.set()
                         return
-                    # If resumption failed on a handle, clear it and try a fresh cold session.
                     if resumption_handle is not None:
                         session.resumption_handle = None
-                        if session.mapper is not None:
-                            session.mapper.reset_partial_audio()
-                        continue
                     code = classify_gemini_error(exc)
                     if code in {
                         SafeErrorCode.PROVIDER_AUTH_FAILED,
@@ -368,6 +376,9 @@ class GeminiLiveProvider:
                         2 ** (fault_attempts - 1)
                     )
                     await asyncio.sleep(delay)
+                finally:
+                    if entered:
+                        await ctx.__aexit__(None, None, None)
 
             await self._publish_closed(
                 session,
@@ -382,54 +393,47 @@ class GeminiLiveProvider:
         self,
         session: _GeminiSession,
         live_session: Any,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, bool]:
         go_away_seen = False
+        config_reload_seen = False
         healthy_traffic = False
         stop_connection = asyncio.Event()
 
+        async def send_pending() -> None:
+            if not session.pending_input_batch:
+                return
+            payload = bytes(session.pending_input_batch)
+            await live_session.send_realtime_input(
+                audio=types.Blob(
+                    data=payload,
+                    mime_type=f"audio/pcm;rate={GEMINI_INPUT_RATE_HZ}",
+                )
+            )
+            del session.pending_input_batch[: len(payload)]
+
         async def sender() -> None:
-            batch = bytearray()
             max_batch_bytes = GEMINI_INPUT_FRAME_BYTES * max(
                 1, self._config.input_batch_ms // GEMINI_FRAME_DURATION_MS
             )
             idle_timeout = self._config.input_idle_flush_ms / 1000.0
+            await send_pending()
             while not session.close_requested and not stop_connection.is_set():
                 try:
                     chunk = await asyncio.wait_for(
                         session.input_queue.get(),
-                        timeout=idle_timeout if batch else 0.25,
+                        timeout=idle_timeout if session.pending_input_batch else 0.25,
                     )
                 except asyncio.TimeoutError:
-                    if batch:
-                        await live_session.send_realtime_input(
-                            audio=types.Blob(
-                                data=bytes(batch),
-                                mime_type=f"audio/pcm;rate={GEMINI_INPUT_RATE_HZ}",
-                            )
-                        )
-                        batch.clear()
+                    await send_pending()
                     continue
 
                 if chunk is None:
-                    if batch:
-                        await live_session.send_realtime_input(
-                            audio=types.Blob(
-                                data=bytes(batch),
-                                mime_type=f"audio/pcm;rate={GEMINI_INPUT_RATE_HZ}",
-                            )
-                        )
-                        batch.clear()
+                    await send_pending()
                     return
 
-                batch.extend(chunk)
-                if len(batch) >= max_batch_bytes:
-                    await live_session.send_realtime_input(
-                        audio=types.Blob(
-                            data=bytes(batch),
-                            mime_type=f"audio/pcm;rate={GEMINI_INPUT_RATE_HZ}",
-                        )
-                    )
-                    batch.clear()
+                session.pending_input_batch.extend(chunk)
+                if len(session.pending_input_batch) >= max_batch_bytes:
+                    await send_pending()
 
         async def receiver() -> None:
             nonlocal go_away_seen, healthy_traffic
@@ -445,7 +449,6 @@ class GeminiLiveProvider:
                     new_handle = extract_resumption_handle(message)
                     if new_handle is not None:
                         session.resumption_handle = new_handle
-                        healthy_traffic = True
                     if has_go_away(message):
                         go_away_seen = True
                     mapped = mapper.map_message(
@@ -465,16 +468,24 @@ class GeminiLiveProvider:
                             )
                     if go_away_seen:
                         return
-                    if _is_interaction_complete(getattr(message, "server_content", None)):
+                    if _is_interaction_complete(
+                        getattr(message, "server_content", None)
+                    ):
                         interaction_complete = True
                 if not yielded_any or not interaction_complete:
                     return
 
+        async def watch_reload() -> None:
+            nonlocal config_reload_seen
+            await session.config_reload_event.wait()
+            config_reload_seen = True
+
         send_task = asyncio.create_task(sender())
         recv_task = asyncio.create_task(receiver())
+        reload_task = asyncio.create_task(watch_reload())
         try:
             done, pending = await asyncio.wait(
-                (send_task, recv_task),
+                (send_task, recv_task, reload_task),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             stop_connection.set()
@@ -487,12 +498,17 @@ class GeminiLiveProvider:
                     raise exc
         finally:
             stop_connection.set()
-            for task in (send_task, recv_task):
+            for task in (send_task, recv_task, reload_task):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(send_task, recv_task, return_exceptions=True)
+            await asyncio.gather(
+                send_task,
+                recv_task,
+                reload_task,
+                return_exceptions=True,
+            )
 
-        return go_away_seen, healthy_traffic
+        return go_away_seen, config_reload_seen, healthy_traffic
 
     @asynccontextmanager
     async def _default_session_factory(
@@ -509,8 +525,10 @@ class GeminiLiveProvider:
             request,
             resumption_handle=resumption_handle,
         )
-        model_id = self.configured_model(request.model_id)
-        async with client.aio.live.connect(model=model_id, config=config) as live:
+        async with client.aio.live.connect(
+            model=GEMINI_LIVE_TRANSLATE_MODEL,
+            config=config,
+        ) as live:
             yield live
 
     async def _publish_error(
@@ -650,11 +668,25 @@ class GeminiLiveProvider:
             raise GeminiProviderProtocolError("unsupported_pcm_format")
         if frame.sample_rate_hz != GEMINI_INPUT_RATE_HZ:
             raise GeminiProviderProtocolError("unsupported_sample_rate")
-        expected_bytes = (
-            frame.sample_rate_hz * frame.channels * 2 * frame.frame_duration_ms // 1000
-        )
-        if len(frame.pcm) != expected_bytes:
+        if frame.frame_duration_ms != GEMINI_FRAME_DURATION_MS:
+            raise GeminiProviderProtocolError("unsupported_frame_duration")
+        if frame.target_language_code != session.request.target_language_code:
+            raise GeminiProviderProtocolError("target_language_mismatch")
+        if len(frame.pcm) != GEMINI_INPUT_FRAME_BYTES:
             raise GeminiProviderProtocolError("pcm_length_mismatch")
+        if frame.sequence != session.next_input_sequence:
+            raise GeminiProviderProtocolError("input_sequence_mismatch")
+        if session.pinned_stream_id is None:
+            session.pinned_stream_id = frame.stream_id
+            session.pinned_utterance_id = frame.utterance_id
+        else:
+            if frame.stream_id != session.pinned_stream_id:
+                raise GeminiProviderProtocolError("stream_identity_mismatch")
+            if frame.utterance_id != session.pinned_utterance_id:
+                raise GeminiProviderProtocolError("utterance_identity_mismatch")
+        session.next_input_sequence += 1
+        session.stream_id = frame.stream_id
+        session.utterance_id = frame.utterance_id
 
     def _next_event_sequence(self, session_id: UUID) -> int:
         next_value = self._event_sequences.get(session_id, 0) + 1

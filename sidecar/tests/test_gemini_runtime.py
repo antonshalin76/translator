@@ -316,7 +316,6 @@ def test_go_away_reconnects_with_resumption_handle_and_falls_back_cold() -> None
 
     asyncio.run(run())
 
-
 def test_auth_error_during_stream_is_terminal_and_not_retried() -> None:
     async def run() -> None:
         attempts = 0
@@ -392,7 +391,7 @@ def test_dynamic_stream_and_utterance_ids_follow_submitted_frame() -> None:
             yield fake_session
 
         provider = GeminiLiveProvider(
-            GeminiLiveConfig(input_batch_ms=20),
+            GeminiLiveConfig(input_batch_ms=20, max_reconnect_attempts=1, reconnect_backoff_base_s=0.01),
             environ={"GEMINI_API_KEY": "AIzaValid"},
             session_factory=factory,
         )
@@ -541,5 +540,206 @@ def test_receiver_continues_across_multiple_turn_complete_cycles_without_reconne
             CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
         )
         await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_go_away_preserves_unsent_input_batch_and_reload_updates_config() -> None:
+    async def run() -> None:
+        observed_debug_flags: list[bool] = []
+        sent_payloads: list[bytes] = []
+
+        class CountingSession:
+            def __init__(self, initial_items: list[object]) -> None:
+                self._incoming = asyncio.Queue()
+                for item in initial_items:
+                    self._incoming.put_nowait(item)
+
+            def push(self, item: object) -> None:
+                self._incoming.put_nowait(item)
+
+            async def send_realtime_input(self, *, audio) -> None:
+                sent_payloads.append(audio.data)
+
+            async def receive(self):
+                while True:
+                    item = await self._incoming.get()
+                    if item is _STOP:
+                        return
+                    yield item
+
+        s1 = CountingSession([])
+        s2 = CountingSession([])
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            observed_debug_flags.append(req.debug_text_enabled)
+            yield s1 if len(observed_debug_flags) == 1 else s2
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=100, input_idle_flush_ms=200),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request(debug_text_enabled=False)
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        opened, _ = await provider.open_session(req, publish)
+        assert opened.capabilities.cancellation is False
+
+        stream_id = uuid4()
+        utterance_id = uuid4()
+        # Submit 2 frames (40ms < 100ms batch) and trigger go_away before idle flush
+        await provider.submit_frame(make_input_frame(req, stream_id, utterance_id, 0))
+        await provider.submit_frame(make_input_frame(req, stream_id, utterance_id, 1))
+        await asyncio.sleep(0.01)
+        assert sent_payloads == []
+        s1.push(SimpleNamespace(go_away=SimpleNamespace(time_left="1s")))
+
+        for _ in range(30):
+            if sent_payloads and len(observed_debug_flags) >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+        assert observed_debug_flags[:2] == [False, False]
+        assert sum(len(p) for p in sent_payloads) == GEMINI_INPUT_FRAME_BYTES * 2
+
+        # Enabling debug text mid-session triggers config reload reconnect with updated flag
+        await provider.update_debug_text(UpdateDebugText(session_id=req.session_id, enabled=True))
+        for _ in range(30):
+            if len(observed_debug_flags) >= 3:
+                break
+            await asyncio.sleep(0.02)
+        assert observed_debug_flags[-1] is True
+
+        s2.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_reconnect_handshake_timeout_and_resumption_failures_are_bounded() -> None:
+    async def run() -> None:
+        attempts = 0
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                yield FakeLiveSession(
+                    [
+                        SimpleNamespace(
+                            session_resumption_update=SimpleNamespace(
+                                new_handle="h1", resumable=True
+                            )
+                        ),
+                        ConnectionError("drop-1"),
+                    ]
+                )
+            elif attempts == 2:
+                # Hang during reconnect handshake to test connect_timeout_s bound
+                await asyncio.sleep(5.0)
+                yield FakeLiveSession([])
+            else:
+                yield FakeLiveSession([ConnectionError("drop-final")])
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(
+                connect_timeout_s=0.05,
+                max_reconnect_attempts=2,
+                reconnect_backoff_base_s=0.01,
+            ),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request()
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        await provider.open_session(req, publish)
+        for _ in range(40):
+            if any(isinstance(e, ProviderSessionClosed) for b in batches for e in b):
+                break
+            await asyncio.sleep(0.02)
+
+        assert attempts == 3  # initial + 2 retries (max_reconnect_attempts=2)
+        closed = [e for b in batches for e in b if isinstance(e, ProviderSessionClosed)]
+        assert closed[0].reason is SessionCloseReason.PROVIDER_FAILURE
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_cancelled_open_session_and_invalid_frame_admission() -> None:
+    async def run() -> None:
+        gate = asyncio.Event()
+
+        @asynccontextmanager
+        async def slow_factory(req, api_key, resumption_handle):
+            await gate.wait()
+            yield FakeLiveSession([])
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=5.0),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=slow_factory,
+        )
+        req = make_open_request()
+
+        async def publish(batch, commit):
+            commit()
+
+        open_task = asyncio.create_task(provider.open_session(req, publish))
+        await asyncio.sleep(0.02)
+        open_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await open_task
+        assert req.session_id not in provider._sessions
+        assert req.session_id not in provider._event_sequences
+
+        # Now open cleanly and verify strict frame admission
+        live = FakeLiveSession([])
+
+        @asynccontextmanager
+        async def ok_factory(req, api_key, resumption_handle):
+            yield live
+
+        provider2 = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=ok_factory,
+        )
+        await provider2.open_session(req, publish)
+        stream_id = uuid4()
+        utterance_id = uuid4()
+        await provider2.submit_frame(make_input_frame(req, stream_id, utterance_id, 0))
+
+        # Out-of-order sequence rejected
+        with pytest.raises(GeminiProviderProtocolError, match="input_sequence_mismatch"):
+            await provider2.submit_frame(make_input_frame(req, stream_id, utterance_id, 5))
+
+        # Changed target language rejected
+        bad_target = make_input_frame(req, stream_id, utterance_id, 1).model_copy(
+            update={"target_language_code": "fr"}
+        )
+        with pytest.raises(GeminiProviderProtocolError, match="target_language_mismatch"):
+            await provider2.submit_frame(bad_target)
+
+        live.push(_STOP)
+        await provider2.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider2.wait_publications(req.session_id)
 
     asyncio.run(run())

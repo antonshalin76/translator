@@ -28,6 +28,7 @@ enum HttpMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonCommand {
     Status,
+    DebugText,
     StartTranslation,
     StopTranslation,
     PatchDebugText,
@@ -79,6 +80,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             translator_status,
+            translator_debug_text,
             translator_start,
             translator_stop,
             translator_set_debug_text,
@@ -97,6 +99,11 @@ fn main() {
 #[tauri::command]
 fn translator_status() -> Result<Value, UiError> {
     daemon_request(DaemonCommand::Status, None)
+}
+
+#[tauri::command]
+fn translator_debug_text() -> Result<Value, UiError> {
+    daemon_request(DaemonCommand::DebugText, None)
 }
 
 #[tauri::command]
@@ -684,6 +691,7 @@ fn daemon_request(command: DaemonCommand, body: Option<Value>) -> Result<Value, 
 fn daemon_endpoint(command: DaemonCommand) -> (HttpMethod, &'static str) {
     match command {
         DaemonCommand::Status => (HttpMethod::Get, "/v1/status"),
+        DaemonCommand::DebugText => (HttpMethod::Get, "/v1/debug-text"),
         DaemonCommand::StartTranslation => (HttpMethod::Post, "/v1/translation/start"),
         DaemonCommand::StopTranslation => (HttpMethod::Post, "/v1/translation/stop"),
         DaemonCommand::PatchDebugText => (HttpMethod::Patch, "/v1/debug-text"),
@@ -805,6 +813,10 @@ mod tests {
     #[test]
     fn daemon_endpoint_maps_debug_text_and_capture_to_separate_patches() {
         assert_eq!(
+            daemon_endpoint(DaemonCommand::DebugText),
+            (HttpMethod::Get, "/v1/debug-text")
+        );
+        assert_eq!(
             daemon_endpoint(DaemonCommand::PatchDebugText),
             (HttpMethod::Patch, "/v1/debug-text")
         );
@@ -911,6 +923,7 @@ mod tests {
 
         for command in [
             DaemonCommand::Status,
+            DaemonCommand::DebugText,
             DaemonCommand::PatchAudioMix,
             DaemonCommand::ManualRouteOverride,
             DaemonCommand::RoundTripStatus,

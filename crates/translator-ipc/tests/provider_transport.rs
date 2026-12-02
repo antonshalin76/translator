@@ -284,6 +284,15 @@ fn validator_accepts_every_typed_event_with_strict_ordering() {
     for event in events {
         validator.validate(&event, 10_000_000_000).unwrap();
     }
+
+    // Disabling debug text mid-session allows in-flight text to validate for safe discard.
+    validator.set_debug_text_enabled(false);
+    validator
+        .validate(
+            &transcript(session_id, next_utterance_id, 10, "late delta"),
+            10_000_000_000,
+        )
+        .unwrap();
 }
 
 #[test]
@@ -360,23 +369,20 @@ fn validator_enforces_debug_privacy_and_static_error_messages() {
         )
         .unwrap();
     validator.set_debug_text_enabled(false);
-    assert_eq!(
-        validator
-            .validate(&translation(session_id, utterance_id, 3, marker), 0)
-            .unwrap_err(),
-        ProviderValidationError::DebugTextDisabled
-    );
     validator
-        .validate(&provider_error(session_id, 3, "Provider is unavailable"), 0)
+        .validate(&translation(session_id, utterance_id, 3, marker), 0)
+        .unwrap();
+    validator
+        .validate(&provider_error(session_id, 4, "Provider is unavailable"), 0)
         .unwrap();
 
-    let mut rate_limit = provider_error(session_id, 4, "Provider rate limit was reached");
+    let mut rate_limit = provider_error(session_id, 5, "Provider rate limit was reached");
     if let Some(provider_event::Event::Error(value)) = rate_limit.event.as_mut() {
         value.code = SafeErrorCode::RateLimited.into();
     }
     validator.validate(&rate_limit, 0).unwrap();
 
-    let mut unsupported = provider_error(session_id, 5, "Target language is not supported");
+    let mut unsupported = provider_error(session_id, 6, "Target language is not supported");
     if let Some(provider_event::Event::Error(value)) = unsupported.event.as_mut() {
         value.code = SafeErrorCode::UnsupportedLanguage.into();
     }

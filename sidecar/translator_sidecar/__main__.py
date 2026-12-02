@@ -12,9 +12,6 @@ from uuid import UUID
 from .gemini_provider import GeminiLiveConfig
 from .gemini_runtime import GeminiLiveProvider
 from .grpc_server import ProviderGrpcServer, SidecarServerConfig
-from .provider_engine import ProviderEngine
-
-_TEST_BACKEND_ENV = "TRANSLATOR_SIDECAR_TEST_BACKEND"
 
 
 def _required_environment(name: str) -> str:
@@ -25,19 +22,14 @@ def _required_environment(name: str) -> str:
 
 
 def _build_server(config: SidecarServerConfig) -> ProviderGrpcServer:
-    if os.environ.get(_TEST_BACKEND_ENV) == "mock":
-        return ProviderGrpcServer(
-            config,
-            engine=ProviderEngine(),
-            provider_ready=True,
-        )
+    provider = GeminiLiveProvider(
+        GeminiLiveConfig(),
+        now_ns=config.now_ns,
+    )
     return ProviderGrpcServer(
         config,
-        gemini_provider=GeminiLiveProvider(
-            GeminiLiveConfig(),
-            now_ns=config.now_ns,
-        ),
-        provider_ready=True,
+        gemini_provider=provider,
+        provider_ready=provider.credential_present,
     )
 
 

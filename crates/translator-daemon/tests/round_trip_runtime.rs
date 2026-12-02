@@ -79,6 +79,7 @@ impl ActiveRoundTripRuntime for FakeActive {
 
 fn ready_store() -> RuntimeStore {
     let store = RuntimeStore::default();
+    store.set_provider_ready(true);
     store.set_audio_graph(AudioGraphState {
         health: GraphHealth::Ready,
         endpoints: Vec::new(),
@@ -237,6 +238,21 @@ fn unsafe_snapshot_is_rejected_before_runner_or_gate_acquisition() {
     let error = translator_daemon::RoundTripController::start(&controller).unwrap_err();
 
     assert_eq!(error.code, "self_test_headphones_required");
+    assert!(runner.starts.lock().unwrap().is_empty());
+    assert_eq!(gate.state(), AudioOperationState::Idle);
+}
+
+#[test]
+fn provider_not_ready_rejects_round_trip_start() {
+    let store = ready_store();
+    store.set_provider_ready(false);
+    let gate = AudioOperationGate::new();
+    let runner = Arc::new(FakeRunner::default());
+    let controller = RoundTripRuntimeHandle::new(store, runner.clone(), gate.clone());
+
+    let error = translator_daemon::RoundTripController::start(&controller).unwrap_err();
+
+    assert_eq!(error.code, "self_test_provider_unavailable");
     assert!(runner.starts.lock().unwrap().is_empty());
     assert_eq!(gate.state(), AudioOperationState::Idle);
 }

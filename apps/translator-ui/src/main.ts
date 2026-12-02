@@ -3,8 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
-  DebugTextRing,
   SUPPORTED_TARGET_LANGUAGES,
+  SnapshotGuard,
   buildUiModel,
   currentAudioMixPatchIntent,
   debugToggleIntent,
@@ -13,15 +13,19 @@ import {
   directionToggleIntent,
   formatMs,
   labelLanguage,
+  lifecycleEventClearsDebugText,
   roundTripControlState,
   type AudioDirection,
   type AudioMixField,
   type AudioMixVolumes,
   type DebugControl,
+  type DebugLifecycleEvent,
   type DebugTextEvent,
+  type DebugTextSnapshot,
   type DirectionState,
   type RouteCandidate,
   type RuntimeSnapshot,
+  type SnapshotToken,
   type TargetLanguageCode,
 } from "./uiModel";
 
@@ -29,6 +33,7 @@ type UiSection = "status" | "routes" | "diagnostics";
 
 interface AppState {
   snapshot: RuntimeSnapshot;
+  debugTextEvents: DebugTextEvent[];
   connected: boolean;
   busy: string | null;
   error: string | null;
@@ -37,13 +42,13 @@ interface AppState {
 }
 
 const root = document.querySelector<HTMLDivElement>("#app");
-const debugTextRing = new DebugTextRing();
+const snapshotGuard = new SnapshotGuard();
 const audioMixTimers: Partial<Record<AudioMixField, number>> = {};
-let lastDebugTextKey: string | null = null;
 let wasDisconnected = true;
 
 const state: AppState = {
   snapshot: defaultSnapshot(),
+  debugTextEvents: [],
   connected: false,
   busy: null,
   error: null,
@@ -551,7 +556,12 @@ function debugTextSection(model: ReturnType<typeof buildUiModel>): HTMLElement {
     section.append(element("p", "empty", "Transcript/translation скрыты."));
     return section;
   }
-  for (const event of debugTextRing.snapshot()) {
+  const events: DebugTextEvent[] = [...state.debugTextEvents];
+  const selfTestDebug = state.snapshot.self_test?.status.debug_text;
+  if (selfTestDebug) {
+    events.push(selfTestDebug);
+  }
+  for (const event of events) {
     const row = element("div", "debug-row");
     row.append(
       detailBlock("Transcript", event.transcript),
@@ -559,7 +569,7 @@ function debugTextSection(model: ReturnType<typeof buildUiModel>): HTMLElement {
     );
     section.append(row);
   }
-  if (debugTextRing.snapshot().length === 0) {
+  if (events.length === 0) {
     section.append(element("p", "empty", "Debug text включен, событий пока нет."));
   }
   return section;
@@ -591,21 +601,42 @@ async function invokeAction(
   if (!command) {
     return;
   }
+  const token = snapshotGuard.beginMutation();
   state.busy = busyKey;
   state.error = null;
+  if (
+    command === "translator_stop" ||
+    (command === "translator_set_debug_text" && args?.enabled === false)
+  ) {
+    clearDebugText(command === "translator_stop" ? "session_stop" : undefined);
+  }
   render();
+  let accepted = false;
   try {
     const snapshot = await invokeDaemon<RuntimeSnapshot>(command, args ?? undefined);
+    accepted = snapshotGuard.finishMutation(token);
+    if (!accepted) {
+      return;
+    }
     if (command === "translator_stop") {
       clearDebugText("session_stop");
     }
     applySnapshot(snapshot);
+    if (snapshot.debug_text_enabled) {
+      void refreshDebugText();
+    }
   } catch (error) {
+    accepted = snapshotGuard.finishMutation(token);
+    if (!accepted) {
+      return;
+    }
     state.error = safeErrorMessage(error);
     render();
   } finally {
-    state.busy = null;
-    render();
+    if (accepted && state.busy === busyKey) {
+      state.busy = null;
+      render();
+    }
   }
 }
 
@@ -637,10 +668,17 @@ async function invokeAudioMixChange(field: AudioMixField, value: number): Promis
   if (!intent) {
     return;
   }
+  const token = snapshotGuard.beginMutation();
   try {
     const snapshot = await invokeDaemon<RuntimeSnapshot>(intent.command, intent.args);
+    if (!snapshotGuard.finishMutation(token)) {
+      return;
+    }
     applySnapshot(snapshot);
   } catch (error) {
+    if (!snapshotGuard.finishMutation(token)) {
+      return;
+    }
     state.error = safeErrorMessage(error);
     state.lastUpdated = new Date();
     render();
@@ -661,8 +699,12 @@ async function refreshStatus(): Promise<void> {
     return;
   }
 
+  const token = snapshotGuard.beginPoll();
   try {
     const snapshot = await invokeDaemon<RuntimeSnapshot>("translator_status");
+    if (!snapshotGuard.acceptPoll(token)) {
+      return;
+    }
     if (wasDisconnected) {
       clearDebugText("daemon_restart");
     }
@@ -670,7 +712,13 @@ async function refreshStatus(): Promise<void> {
     state.connected = true;
     state.error = null;
     applySnapshot(snapshot);
+    if (snapshot.debug_text_enabled) {
+      void refreshDebugText(token);
+    }
   } catch (error) {
+    if (!snapshotGuard.acceptPoll(token)) {
+      return;
+    }
     if (!wasDisconnected) {
       clearDebugText("daemon_restart");
     }
@@ -679,6 +727,31 @@ async function refreshStatus(): Promise<void> {
     state.error = safeErrorMessage(error);
     state.lastUpdated = new Date();
     render();
+  }
+}
+
+async function refreshDebugText(expectedToken?: SnapshotToken): Promise<void> {
+  if (!state.connected || !state.snapshot.debug_text_enabled) {
+    clearDebugText();
+    return;
+  }
+  const token = expectedToken ?? snapshotGuard.beginPoll();
+  try {
+    const payload = await invokeDaemon<DebugTextSnapshot>("translator_debug_text");
+    if (!snapshotGuard.acceptPoll(token) || !state.snapshot.debug_text_enabled || !payload.enabled) {
+      if (!state.snapshot.debug_text_enabled) {
+        clearDebugText();
+        render();
+      }
+      return;
+    }
+    state.debugTextEvents = payload.events;
+    render();
+  } catch {
+    if (!state.snapshot.debug_text_enabled) {
+      clearDebugText();
+      render();
+    }
   }
 }
 
@@ -707,34 +780,13 @@ function applySnapshot(snapshot: RuntimeSnapshot): void {
 
   state.snapshot = snapshot;
   state.lastUpdated = new Date();
-  if (snapshot.debug_text_enabled) {
-    pushDebugEvent(snapshot.latest_debug_text, "live");
-    pushDebugEvent(
-      snapshot.self_test?.status.debug_text,
-      snapshot.self_test?.status.session_id ?? "self-test",
-    );
-  }
   render();
 }
 
-function pushDebugEvent(debugText: DebugTextEvent | null | undefined, scope: string): void {
-  if (!debugText) {
-    return;
+function clearDebugText(event?: DebugLifecycleEvent): void {
+  if (!event || lifecycleEventClearsDebugText(event)) {
+    state.debugTextEvents = [];
   }
-  const key = `${scope}:${debugText.direction_id ?? ""}:${debugText.transcript}:${debugText.translation}`;
-  if (key !== lastDebugTextKey) {
-    debugTextRing.push(debugText);
-    lastDebugTextKey = key;
-  }
-}
-
-function clearDebugText(event?: Parameters<DebugTextRing["handleLifecycleEvent"]>[0]): void {
-  if (event) {
-    debugTextRing.handleLifecycleEvent(event);
-  } else {
-    debugTextRing.clear();
-  }
-  lastDebugTextKey = null;
 }
 
 function tauriRuntimeAvailable(): boolean {

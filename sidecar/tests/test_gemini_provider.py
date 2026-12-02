@@ -59,18 +59,33 @@ def make_open_request(
 
 
 def test_build_live_connect_config_sets_translation_and_resumption() -> None:
-    req = make_open_request(target_language_code="ja", echo_target_language=True)
-    cfg = build_live_connect_config(req, resumption_handle="handle-123")
+    req_off = make_open_request(
+        target_language_code="ja",
+        echo_target_language=True,
+        debug_text_enabled=False,
+    )
+    cfg_off = build_live_connect_config(req_off, resumption_handle="handle-123")
 
     assert GEMINI_API_VERSION == "v1beta"
-    assert cfg.translation_config.target_language_code == "ja"
-    assert cfg.translation_config.echo_target_language is True
-    assert cfg.session_resumption.handle == "handle-123"
-    assert cfg.input_audio_transcription is not None
-    assert cfg.output_audio_transcription is not None
+    assert cfg_off.translation_config.target_language_code == "ja"
+    assert cfg_off.translation_config.echo_target_language is True
+    assert cfg_off.session_resumption.handle == "handle-123"
+    assert cfg_off.input_audio_transcription is None
+    assert cfg_off.output_audio_transcription is None
+
+    req_on = make_open_request(
+        target_language_code="zh-Hans",
+        echo_target_language=False,
+        debug_text_enabled=True,
+    )
+    cfg_on = build_live_connect_config(req_on)
+    assert cfg_on.input_audio_transcription is not None
+    assert cfg_on.output_audio_transcription is not None
 
 
 def test_config_rejects_invalid_batch_sizes() -> None:
+    with pytest.raises(ValueError):
+        GeminiLiveConfig(model="gemini-2.0-flash")
     with pytest.raises(ValueError):
         GeminiLiveConfig(input_batch_ms=0)
     with pytest.raises(ValueError):

@@ -830,6 +830,7 @@ fn controller(
 
 fn ready_store() -> RuntimeStore {
     let store = RuntimeStore::default();
+    store.set_provider_ready(true);
     store.set_audio_graph(AudioGraphState {
         health: GraphHealth::Ready,
         endpoints: Vec::new(),

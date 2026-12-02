@@ -339,7 +339,69 @@ async fn valid_bearer_reads_privacy_safe_status() {
     assert_eq!(body["audio_mix"]["microphone_translation_percent"], 100);
     assert_eq!(body["audio_mix"]["speaker_original_percent"], 0);
     assert_eq!(body["audio_mix"]["speaker_translation_percent"], 100);
+    assert!(body.get("latest_debug_text").is_none());
     assert!(body.get("control_token").is_none());
+}
+
+#[tokio::test]
+async fn debug_text_endpoint_isolates_live_text_from_status_and_events() {
+    let store = RuntimeStore::default();
+    let router = build_router(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+    );
+
+    store.set_debug_text_enabled(true);
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some("raw-mic".to_owned()),
+        Some("translated-mic".to_owned()),
+    ));
+
+    let status_res = router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/v1/status",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let status_body = json_body(status_res).await;
+    assert!(!status_body.to_string().contains("raw-mic"));
+    assert!(!status_body.to_string().contains("translated-mic"));
+
+    let debug_res = router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/v1/debug-text",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(debug_res.status(), StatusCode::OK);
+    let debug_body = json_body(debug_res).await;
+    assert_eq!(debug_body["enabled"], true);
+    assert_eq!(debug_body["events"][0]["transcript"], "raw-mic");
+    assert_eq!(debug_body["events"][0]["translation"], "translated-mic");
+
+    store.set_debug_text_enabled(false);
+    let disabled_res = router
+        .oneshot(request(
+            Method::GET,
+            "/v1/debug-text",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let disabled_body = json_body(disabled_res).await;
+    assert_eq!(disabled_body["enabled"], false);
+    assert_eq!(disabled_body["events"], serde_json::json!([]));
 }
 
 #[tokio::test]

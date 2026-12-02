@@ -207,8 +207,9 @@ fn round_trip_preconditions(snapshot: &RuntimeSnapshot) -> RoundTripPrecondition
     let headphones = snapshot.devices.as_ref().is_some_and(|devices| {
         devices.acoustic.mode == OutputMode::Headphones && devices.acoustic.full_duplex_allowed
     });
-    let provider_ready =
-        snapshot.provider_id == ProviderId::Gemini && !snapshot.translation_running;
+    let provider_ready = snapshot.provider_ready
+        && snapshot.provider_id == ProviderId::Gemini
+        && !snapshot.translation_running;
     let virtual_graph_ready = snapshot
         .audio_graph
         .as_ref()

@@ -12,12 +12,12 @@ use std::{
 use axum::http::StatusCode;
 use rustix::time::{ClockId, clock_gettime};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use translator_audio::{
     AEC_SINK, AEC_SOURCE, AecCapability, BoundedPcmQueue, GraphHealth, MIC_OUT_SINK, OutputMode,
-    PulsePcmCapture, PulsePcmCommand, PulsePcmPlayback, REMOTE_IN_SINK,
+    PulsePcmCapture, PulsePcmCommand, PulsePcmPlayback, REMOTE_IN_SINK, pcm_rms_i16,
 };
-use translator_core::{AudioDirection, ProviderId};
+use translator_core::{AudioDirection, ProviderId, is_pinned_gemini_model_id};
 use translator_ipc::{
     ProviderStreamClient,
     provider::{CloseRequestReason, ProviderState, provider_event},
@@ -26,18 +26,48 @@ use translator_ipc::{
 
 use crate::{
     AudioOperationGate, AudioOperationLease, CLOSE_ACK_TIMEOUT, ControlFailure, DirectionEffect,
-    DirectionRuntimeConfig, DirectionSession, DirectionWatchdogEffect, ProcessSidecarRuntime,
-    RuntimeSnapshot, RuntimeStore, SafeProviderErrorCode, SidecarSupervisor, TerminalOutcome,
-    TranslationController,
+    DirectionRuntimeConfig, DirectionSession, ProcessSidecarRuntime, RuntimeSnapshot, RuntimeStore,
+    SafeProviderErrorCode, SidecarSupervisor, TerminalOutcome, TranslationController,
 };
 
 const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const START_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-const WATCHDOG_INTERVAL: Duration = Duration::from_millis(25);
 const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
 const MAX_RUNTIME_RESTARTS: usize = 3;
+const SPEECH_ONSET_RMS: f64 = 250.0;
+const SPEECH_SILENCE_RMS: f64 = 100.0;
+const SPEECH_RESET_SILENT_FRAMES: u32 = 25;
+
+#[derive(Debug, Default)]
+struct SpeechOnsetDetector {
+    in_speech: bool,
+    quiet_frames: u32,
+}
+
+impl SpeechOnsetDetector {
+    fn observe_pcm(&mut self, pcm: &[u8]) -> bool {
+        let energy = pcm_rms_i16(pcm);
+        if !self.in_speech && energy >= SPEECH_ONSET_RMS {
+            self.in_speech = true;
+            self.quiet_frames = 0;
+            return true;
+        }
+        if self.in_speech {
+            if energy < SPEECH_SILENCE_RMS {
+                self.quiet_frames = self.quiet_frames.saturating_add(1);
+                if self.quiet_frames >= SPEECH_RESET_SILENT_FRAMES {
+                    self.in_speech = false;
+                    self.quiet_frames = 0;
+                }
+            } else {
+                self.quiet_frames = 0;
+            }
+        }
+        false
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DuplexRuntimeError {
@@ -488,7 +518,7 @@ impl DuplexLaunch {
 fn validate_launch_snapshot(snapshot: &RuntimeSnapshot) -> Result<(), DuplexRuntimeError> {
     if snapshot.provider_id != ProviderId::Gemini
         || !snapshot.audio_leaves_machine
-        || snapshot.model_id.trim().is_empty()
+        || !is_pinned_gemini_model_id(&snapshot.model_id)
         || snapshot
             .audio_graph
             .as_ref()
@@ -621,10 +651,16 @@ async fn run_process_duplex(
     )
     .await
     {
+        if let Some(store) = store.as_ref() {
+            store.set_provider_ready(false);
+        }
         let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
         tracing::error!(event = "provider_unavailable", code = ?error);
         let _ = supervisor.shutdown().await;
         return Err(DuplexRuntimeError::StartFailed);
+    }
+    if let Some(store) = store.as_ref() {
+        store.set_provider_ready(true);
     }
     tracing::info!(event = "provider_ready");
 
@@ -907,6 +943,127 @@ const fn provider_state_is_operational(state: ProviderState) -> bool {
     matches!(state, ProviderState::Ready | ProviderState::Degraded)
 }
 
+struct PlaybackBufferState {
+    queue: BoundedPcmQueue,
+    metadata: VecDeque<QueuedPlaybackMetadata>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct PlaybackBuffer {
+    state: Arc<Mutex<PlaybackBufferState>>,
+    notify: Arc<Notify>,
+}
+
+impl PlaybackBuffer {
+    fn new(capacity_ms: u32) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PlaybackBufferState {
+                queue: BoundedPcmQueue::with_capacity_ms(capacity_ms),
+                metadata: VecDeque::new(),
+                closed: false,
+            })),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn push_frame(&self, frame: translator_audio::PcmFrame, metadata: QueuedPlaybackMetadata) {
+        let mut state = self.state.lock().expect("playback buffer mutex poisoned");
+        if state.closed {
+            return;
+        }
+        let state_ref = &mut *state;
+        push_playback_frame(
+            &mut state_ref.queue,
+            &mut state_ref.metadata,
+            frame,
+            metadata,
+        );
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("playback buffer mutex poisoned");
+        state.closed = true;
+        state.queue.clear();
+        state.metadata.clear();
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    async fn pop_next(&self) -> Option<(translator_audio::PcmFrame, QueuedPlaybackMetadata)> {
+        loop {
+            {
+                let mut state = self.state.lock().expect("playback buffer mutex poisoned");
+                if state.closed {
+                    return None;
+                }
+                if let Some(frame) = state.queue.pop() {
+                    let metadata = state
+                        .metadata
+                        .pop_front()
+                        .expect("playback metadata synchronized with queue");
+                    return Some((frame, metadata));
+                }
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+fn spawn_playback_worker(
+    direction_id: AudioDirection,
+    playback_device: String,
+    playback_stream_name: &'static str,
+    mut playback: Option<PulsePcmPlayback>,
+    buffer: PlaybackBuffer,
+    observer: Arc<dyn DuplexRuntimeObserver>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    oneshot::Receiver<DuplexRuntimeError>,
+) {
+    let (error_tx, error_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        while let Some((frame, metadata)) = buffer.pop_next().await {
+            if playback.is_none() {
+                match PulsePcmPlayback::spawn(&PulsePcmCommand::playback_provider_output(
+                    &playback_device,
+                    playback_stream_name,
+                )) {
+                    Ok(spawned) => playback = Some(spawned),
+                    Err(_) => {
+                        let _ = error_tx
+                            .send(direction_runtime_error(direction_id, "playback_respawn"));
+                        break;
+                    }
+                }
+            }
+            let write_result = playback
+                .as_mut()
+                .expect("playback is present")
+                .write_frame(&frame)
+                .await;
+            if observe_playback_write(
+                write_result,
+                direction_id,
+                metadata,
+                monotonic_ns(),
+                observer.as_ref(),
+            )
+            .is_err()
+            {
+                let _ = error_tx.send(direction_runtime_error(direction_id, "playback_write"));
+                break;
+            }
+        }
+        if let Some(mut handle) = playback.take() {
+            let _ = handle.stop().await;
+        }
+    });
+    (handle, error_rx)
+}
+
 async fn run_direction(
     mut direction: PreparedDirection,
     mut stop: watch::Receiver<bool>,
@@ -915,69 +1072,108 @@ async fn run_direction(
     store: Option<RuntimeStore>,
 ) -> Result<DirectionExit, DuplexRuntimeError> {
     let mut capture_sequence = 0;
-    let mut speech_started_emitted = false;
-    let mut playback_queue = BoundedPcmQueue::with_capacity_ms(PLAYBACK_QUEUE_CAPACITY_MS);
-    let mut playback_metadata = VecDeque::new();
+    let mut onset_detector = SpeechOnsetDetector::default();
+    let playback_buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
+    let initial_playback = direction.playback.take();
+    let (playback_task, mut playback_error_rx) = spawn_playback_worker(
+        direction.launch.runtime.direction,
+        direction.launch.playback_device.clone(),
+        direction.launch.playback_stream_name,
+        initial_playback,
+        playback_buffer.clone(),
+        Arc::clone(&observer),
+    );
+    let mut playback_task = Some(playback_task);
+
     let mut debug_text_rx = store.as_ref().map(RuntimeStore::subscribe_debug_text);
-    let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
-    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    if let Some(enabled) = debug_text_rx.as_mut().map(|rx| *rx.borrow_and_update())
+        && enabled != direction.session.debug_text_enabled()
+    {
+        let request = direction.session.update_debug_text_request(enabled);
+        direction.provider.send(request).await.map_err(|_| {
+            direction_runtime_error(
+                direction.launch.runtime.direction,
+                "debug_text_initial_sync",
+            )
+        })?;
+    }
+
+    let exit_result: Result<DirectionExit, DuplexRuntimeError> = 'run_loop: loop {
         tokio::select! {
             biased;
             _ = wait_for_stop(&mut stop) => {
+                playback_buffer.close();
+                if let Some(task) = playback_task.take() {
+                    let _ = task.await;
+                }
                 let _ = close_direction(
                     &mut direction,
                     CloseRequestReason::DaemonShutdown,
                 )
                 .await;
-                return Ok(DirectionExit::Stopped);
+                break 'run_loop Ok(DirectionExit::Stopped);
             }
             _ = wait_for_stop(&mut generation_stop) => {
+                playback_buffer.close();
+                if let Some(task) = playback_task.take() {
+                    let _ = task.await;
+                }
                 close_direction(
                     &mut direction,
                     CloseRequestReason::ProviderSwitch,
                 )
                 .await?;
-                return Ok(DirectionExit::RestartRequired);
+                break 'run_loop Ok(DirectionExit::RestartRequired);
+            }
+            playback_result = &mut playback_error_rx => {
+                match playback_result {
+                    Ok(error) => break 'run_loop Err(error),
+                    Err(_) => break 'run_loop Err(direction_runtime_error(
+                        direction.launch.runtime.direction,
+                        "playback_worker_stopped",
+                    )),
+                }
             }
             changed = wait_debug_text_change(&mut debug_text_rx) => {
                 if changed && let Some(enabled) = debug_text_rx.as_ref().map(|rx| *rx.borrow()) {
                     let request = direction.session.update_debug_text_request(enabled);
-                    direction.provider.send(request).await.map_err(|_| {
-                        direction_runtime_error(
+                    if direction.provider.send(request).await.is_err() {
+                        break 'run_loop Err(direction_runtime_error(
                             direction.launch.runtime.direction,
                             "debug_text_update_send",
-                        )
-                    })?;
+                        ));
+                    }
                 }
             }
             event = direction.provider.next_event() => {
-                let event = event
-                    .map_err(|error| {
+                let event = match event {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break 'run_loop Err(direction_runtime_error(
+                        direction.launch.runtime.direction,
+                        "provider_event_closed",
+                    )),
+                    Err(error) => {
                         tracing::error!(
                             event = "direction_runtime_stage_failed",
                             direction = ?direction.launch.runtime.direction,
                             stage = "provider_event_receive",
                             error = ?error
                         );
-                        DuplexRuntimeError::StartFailed
-                    })?
-                    .ok_or_else(|| direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "provider_event_closed",
-                    ))?;
-                let effects = direction
-                    .session
-                    .handle_provider_event(&event, monotonic_ns())
-                    .map_err(|error| {
+                        break 'run_loop Err(DuplexRuntimeError::StartFailed);
+                    }
+                };
+                let effects = match direction.session.handle_provider_event(&event, monotonic_ns()) {
+                    Ok(effects) => effects,
+                    Err(error) => {
                         tracing::error!(
                             event = "direction_runtime_stage_failed",
                             direction = ?direction.launch.runtime.direction,
                             stage = "provider_event_validation",
                             error = ?error
                         );
-                        DuplexRuntimeError::StartFailed
-                    })?;
+                        break 'run_loop Err(DuplexRuntimeError::StartFailed);
+                    }
+                };
                 for effect in effects {
                     match effect {
                         DirectionEffect::Playback {
@@ -991,7 +1187,7 @@ async fn run_direction(
                                 provider_monotonic_ns: frame.capture_monotonic_ns(),
                                 enqueued_monotonic_ns: monotonic_ns(),
                             };
-                            push_playback_frame(&mut playback_queue, &mut playback_metadata, frame, metadata);
+                            playback_buffer.push_frame(frame, metadata);
                         }
                         DirectionEffect::DebugTranscript { text, .. } => {
                             if let Some(store) = store.as_ref() {
@@ -1031,7 +1227,7 @@ async fn run_direction(
                                 retryable,
                             });
                             if !retryable {
-                                return Ok(DirectionExit::RestartRequired);
+                                break 'run_loop Ok(DirectionExit::RestartRequired);
                             }
                         }
                         DirectionEffect::UtteranceTerminalOutcome {
@@ -1050,106 +1246,49 @@ async fn run_direction(
                                 utterance_id,
                             });
                         }
-                        DirectionEffect::SessionClosed => return Ok(DirectionExit::RestartRequired),
+                        DirectionEffect::SessionClosed => {
+                            break 'run_loop Ok(DirectionExit::RestartRequired);
+                        }
                     }
-                }
-                while let Some(frame) = playback_queue.pop() {
-                    let metadata = playback_metadata
-                        .pop_front()
-                        .ok_or(DuplexRuntimeError::StartFailed)?;
-                    if direction.playback.is_none() {
-                        direction.playback = Some(
-                            PulsePcmPlayback::spawn(&PulsePcmCommand::playback_provider_output(
-                                &direction.launch.playback_device,
-                                direction.launch.playback_stream_name,
-                            ))
-                            .map_err(|_| direction_runtime_error(
-                                direction.launch.runtime.direction,
-                                "playback_respawn",
-                            ))?,
-                        );
-                    }
-                    let write_result = direction
-                        .playback
-                        .as_mut()
-                        .expect("playback was restored")
-                        .write_frame(&frame)
-                        .await;
-                    observe_playback_write(
-                        write_result,
-                        direction.launch.runtime.direction,
-                        metadata,
-                        monotonic_ns(),
-                        observer.as_ref(),
-                    )
-                    .map_err(|_| direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "playback_write",
-                    ))?;
                 }
             }
             frame = direction.capture.read_frame(capture_sequence, monotonic_ns()) => {
-                let frame = frame.map_err(|_| direction_runtime_error(
-                    direction.launch.runtime.direction,
-                    "capture_read",
-                ))?;
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(_) => break 'run_loop Err(direction_runtime_error(
+                        direction.launch.runtime.direction,
+                        "capture_read",
+                    )),
+                };
                 capture_sequence = capture_sequence.saturating_add(1);
-                if !speech_started_emitted {
-                    speech_started_emitted = true;
+                if onset_detector.observe_pcm(frame.pcm()) {
                     observer.observe(DuplexRuntimeEvent::SpeechStarted {
                         direction: direction.launch.runtime.direction,
                         utterance_id: direction.session.utterance_id(),
                         capture_monotonic_ns: frame.capture_monotonic_ns(),
                     });
                 }
-                let request = direction
-                    .session
-                    .handle_capture_frame(frame)
-                    .map_err(|_| direction_runtime_error(
+                let request = match direction.session.handle_capture_frame(frame) {
+                    Ok(request) => request,
+                    Err(_) => break 'run_loop Err(direction_runtime_error(
                         direction.launch.runtime.direction,
                         "capture_session",
-                    ))?;
-                direction
-                    .provider
-                    .send(request)
-                    .await
-                    .map_err(|_| direction_runtime_error(
+                    )),
+                };
+                if direction.provider.send(request).await.is_err() {
+                    break 'run_loop Err(direction_runtime_error(
                         direction.launch.runtime.direction,
                         "capture_provider_send",
-                    ))?;
-            }
-            _ = watchdog.tick() => {
-                let effects = direction
-                    .session
-                    .poll(monotonic_ns())
-                    .map_err(|_| direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "watchdog_poll",
-                    ))?;
-                for effect in effects {
-                    match effect {
-                        DirectionWatchdogEffect::Send(request) => {
-                            direction.provider.send(request).await
-                                .map_err(|_| DuplexRuntimeError::StartFailed)?;
-                        }
-                        DirectionWatchdogEffect::PurgeAndSend(request) => {
-                            playback_queue.clear();
-                            playback_metadata.clear();
-                            if let Some(playback) = direction.playback.as_mut() {
-                                let _ = playback.stop().await;
-                            }
-                            direction.playback = None;
-                            direction.provider.send(request).await
-                                .map_err(|_| DuplexRuntimeError::StartFailed)?;
-                        }
-                        DirectionWatchdogEffect::RestartSidecar => {
-                            return Ok(DirectionExit::RestartRequired);
-                        }
-                    }
+                    ));
                 }
             }
         }
+    };
+    playback_buffer.close();
+    if let Some(task) = playback_task.take() {
+        let _ = task.await;
     }
+    exit_result
 }
 
 fn push_playback_frame(
@@ -1412,6 +1551,39 @@ mod tests {
         assert!(metadata.is_empty());
     }
 
+    #[tokio::test]
+    async fn playback_buffer_evicts_oldest_when_consumer_is_paused() {
+        let format = StreamPcmFormat::provider_output_default();
+        let buffer = PlaybackBuffer::new(40);
+        let uid = uuid::Uuid::new_v4();
+
+        for seq in 0..4_u64 {
+            let frame = translator_audio::PcmFrame::try_new(
+                seq,
+                seq * 20_000_000,
+                format,
+                vec![seq as u8; format.frame_bytes()],
+            )
+            .unwrap();
+            buffer.push_frame(
+                frame,
+                QueuedPlaybackMetadata {
+                    utterance_id: uid,
+                    sequence: seq,
+                    provider_monotonic_ns: seq * 20_000_000,
+                    enqueued_monotonic_ns: seq * 20_000_000,
+                },
+            );
+        }
+
+        let (f1, m1) = buffer.pop_next().await.unwrap();
+        let (f2, m2) = buffer.pop_next().await.unwrap();
+        assert_eq!((f1.sequence(), m1.sequence), (2, 2));
+        assert_eq!((f2.sequence(), m2.sequence), (3, 3));
+        buffer.close();
+        assert!(buffer.pop_next().await.is_none());
+    }
+
     #[test]
     fn fault_restart_budget_is_bounded_by_max_runtime_restarts() {
         let mut fault_restarts = 0;
@@ -1424,5 +1596,32 @@ mod tests {
             register_fault_restart(&mut fault_restarts, &observer),
             Err(DuplexRuntimeError::StartFailed)
         );
+    }
+
+    #[test]
+    fn speech_onset_detector_ignores_leading_silence_and_resets_after_pause() {
+        let mut detector = SpeechOnsetDetector::default();
+        let silent = vec![0_u8; 640];
+        let mut audible = Vec::with_capacity(640);
+        for _ in 0..320 {
+            audible.extend_from_slice(&2000_i16.to_le_bytes());
+        }
+
+        for _ in 0..30 {
+            assert!(!detector.observe_pcm(&silent));
+        }
+
+        assert!(detector.observe_pcm(&audible));
+        assert!(!detector.observe_pcm(&audible));
+
+        for _ in 0..24 {
+            assert!(!detector.observe_pcm(&silent));
+        }
+        assert!(!detector.observe_pcm(&audible));
+
+        for _ in 0..25 {
+            assert!(!detector.observe_pcm(&silent));
+        }
+        assert!(detector.observe_pcm(&audible));
     }
 }

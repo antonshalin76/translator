@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    time::Duration,
-};
+use std::collections::{HashMap, VecDeque};
 
 use thiserror::Error;
 use translator_ipc::{
@@ -10,26 +7,7 @@ use translator_ipc::{
 };
 use uuid::Uuid;
 
-use crate::CLOSE_ACK_TIMEOUT;
-
 pub const MAX_RECEIVE_BUFFERED_MS: u32 = 10_000;
-pub const CANCEL_FINAL_TIMEOUT: Duration = Duration::from_millis(250);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchdogAction {
-    CancelUtterance {
-        session_id: Uuid,
-        stream_id: Uuid,
-        utterance_id: Uuid,
-        purge_receive_buffer: bool,
-    },
-    CloseProviderSession {
-        session_id: Uuid,
-    },
-    RestartSidecar {
-        session_id: Uuid,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum WatchdogError {
@@ -39,40 +17,22 @@ pub enum WatchdogError {
     DuplicateUtterance,
     #[error("watchdog stream does not match")]
     StreamMismatch,
-    #[error("watchdog cancellation is pending")]
-    CancelPending,
-    #[error("watchdog expected a cancelled final")]
-    ExpectedCancelledFinal,
+    #[error("watchdog expected a completed or dropped final")]
+    InvalidOutcome,
     #[error("watchdog session is terminal")]
     SessionTerminal,
-    #[error("watchdog deadline expired")]
-    DeadlineExpired,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UtterancePhase {
-    Streaming,
-    CancelPending { deadline_ns: u64 },
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WatchedUtterance {
-    stream_id: Uuid,
-    phase: UtterancePhase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionPhase {
     Active,
-    ClosePending { deadline_ns: u64 },
-    RestartIssued,
     Terminal,
 }
 
 #[derive(Clone)]
 pub struct ProviderAudioWatchdog {
     session_id: Uuid,
-    utterances: HashMap<Uuid, WatchedUtterance>,
+    utterances: HashMap<Uuid, Uuid>,
     session_phase: SessionPhase,
 }
 
@@ -95,50 +55,7 @@ impl ProviderAudioWatchdog {
         if self.utterances.contains_key(&utterance_id) {
             return Err(WatchdogError::DuplicateUtterance);
         }
-        self.utterances.insert(
-            utterance_id,
-            WatchedUtterance {
-                stream_id,
-                phase: UtterancePhase::Streaming,
-            },
-        );
-        Ok(())
-    }
-
-    pub fn cancel_utterance(
-        &mut self,
-        stream_id: Uuid,
-        utterance_id: Uuid,
-        now_ns: u64,
-    ) -> Result<WatchdogAction, WatchdogError> {
-        self.require_active_session()?;
-        let watched = self
-            .utterances
-            .get_mut(&utterance_id)
-            .ok_or(WatchdogError::UnknownUtterance)?;
-        if watched.stream_id != stream_id {
-            return Err(WatchdogError::StreamMismatch);
-        }
-        if matches!(watched.phase, UtterancePhase::CancelPending { .. }) {
-            return Err(WatchdogError::CancelPending);
-        }
-        watched.phase = UtterancePhase::CancelPending {
-            deadline_ns: now_ns.saturating_add(CANCEL_FINAL_TIMEOUT.as_nanos() as u64),
-        };
-        Ok(WatchdogAction::CancelUtterance {
-            session_id: self.session_id,
-            stream_id,
-            utterance_id,
-            purge_receive_buffer: true,
-        })
-    }
-
-    pub fn begin_close(&mut self, now_ns: u64) -> Result<(), WatchdogError> {
-        self.require_active_session()?;
-        self.utterances.clear();
-        self.session_phase = SessionPhase::ClosePending {
-            deadline_ns: now_ns.saturating_add(CLOSE_ACK_TIMEOUT.as_nanos() as u64),
-        };
+        self.utterances.insert(utterance_id, stream_id);
         Ok(())
     }
 
@@ -147,15 +64,17 @@ impl ProviderAudioWatchdog {
         stream_id: Uuid,
         utterance_id: Uuid,
     ) -> Result<(), WatchdogError> {
-        self.finish_utterance(stream_id, utterance_id, false)
-    }
-
-    pub fn record_cancelled_final(
-        &mut self,
-        stream_id: Uuid,
-        utterance_id: Uuid,
-    ) -> Result<(), WatchdogError> {
-        self.finish_utterance(stream_id, utterance_id, true)
+        self.require_active_session()?;
+        let watched_stream = self
+            .utterances
+            .get(&utterance_id)
+            .copied()
+            .ok_or(WatchdogError::UnknownUtterance)?;
+        if watched_stream != stream_id {
+            return Err(WatchdogError::StreamMismatch);
+        }
+        self.utterances.remove(&utterance_id);
+        Ok(())
     }
 
     pub fn disarm_utterance(
@@ -163,11 +82,12 @@ impl ProviderAudioWatchdog {
         stream_id: Uuid,
         utterance_id: Uuid,
     ) -> Result<(), WatchdogError> {
-        let watched = self
+        let watched_stream = self
             .utterances
             .get(&utterance_id)
+            .copied()
             .ok_or(WatchdogError::UnknownUtterance)?;
-        if watched.stream_id != stream_id {
+        if watched_stream != stream_id {
             return Err(WatchdogError::StreamMismatch);
         }
         self.utterances.remove(&utterance_id);
@@ -187,28 +107,19 @@ impl ProviderAudioWatchdog {
         Ok(())
     }
 
-    pub fn cancel_pending(&self, stream_id: Uuid, utterance_id: Uuid) -> bool {
-        self.utterances.get(&utterance_id).is_some_and(|watched| {
-            watched.stream_id == stream_id
-                && matches!(watched.phase, UtterancePhase::CancelPending { .. })
-        })
-    }
-
     pub fn active_utterance_count(&self) -> usize {
         self.utterances.len()
     }
 
     fn check_audio_delta(&self, stream_id: Uuid, utterance_id: Uuid) -> Result<(), WatchdogError> {
         self.require_active_session()?;
-        let watched = self
+        let watched_stream = self
             .utterances
             .get(&utterance_id)
+            .copied()
             .ok_or(WatchdogError::UnknownUtterance)?;
-        if watched.stream_id != stream_id {
+        if watched_stream != stream_id {
             return Err(WatchdogError::StreamMismatch);
-        }
-        if matches!(watched.phase, UtterancePhase::CancelPending { .. }) {
-            return Err(WatchdogError::CancelPending);
         }
         Ok(())
     }
@@ -218,90 +129,26 @@ impl ProviderAudioWatchdog {
         stream_id: Uuid,
         utterance_id: Uuid,
         outcome: UtteranceOutcome,
-        now_ns: u64,
     ) -> Result<(), WatchdogError> {
         self.require_active_session()?;
-        let watched = self
+        let watched_stream = self
             .utterances
             .get(&utterance_id)
+            .copied()
             .ok_or(WatchdogError::UnknownUtterance)?;
-        if watched.stream_id != stream_id {
+        if watched_stream != stream_id {
             return Err(WatchdogError::StreamMismatch);
         }
-        match (watched.phase, outcome) {
-            (UtterancePhase::CancelPending { deadline_ns }, UtteranceOutcome::Cancelled)
-                if now_ns <= deadline_ns =>
-            {
-                Ok(())
+        match outcome {
+            UtteranceOutcome::Completed | UtteranceOutcome::Dropped => Ok(()),
+            UtteranceOutcome::Cancelled | UtteranceOutcome::Unspecified => {
+                Err(WatchdogError::InvalidOutcome)
             }
-            (UtterancePhase::CancelPending { .. }, UtteranceOutcome::Cancelled) => {
-                Err(WatchdogError::DeadlineExpired)
-            }
-            (UtterancePhase::CancelPending { .. }, _) => Err(WatchdogError::ExpectedCancelledFinal),
-            (
-                UtterancePhase::Streaming,
-                UtteranceOutcome::Completed | UtteranceOutcome::Dropped,
-            ) => Ok(()),
-            (
-                UtterancePhase::Streaming,
-                UtteranceOutcome::Cancelled | UtteranceOutcome::Unspecified,
-            ) => Err(WatchdogError::ExpectedCancelledFinal),
         }
     }
 
     fn session_accepts_events(&self) -> bool {
         self.session_phase == SessionPhase::Active
-    }
-
-    pub fn poll(&mut self, now_ns: u64) -> Vec<WatchdogAction> {
-        match self.session_phase {
-            SessionPhase::ClosePending { deadline_ns } if now_ns >= deadline_ns => {
-                self.session_phase = SessionPhase::RestartIssued;
-                return vec![WatchdogAction::RestartSidecar {
-                    session_id: self.session_id,
-                }];
-            }
-            SessionPhase::Active => {}
-            _ => return Vec::new(),
-        }
-
-        let close_required = self.utterances.values().any(|watched| {
-            matches!(
-                watched.phase,
-                UtterancePhase::CancelPending { deadline_ns } if now_ns > deadline_ns
-            )
-        });
-        if close_required {
-            self.session_phase = SessionPhase::ClosePending {
-                deadline_ns: now_ns.saturating_add(CLOSE_ACK_TIMEOUT.as_nanos() as u64),
-            };
-            return vec![WatchdogAction::CloseProviderSession {
-                session_id: self.session_id,
-            }];
-        }
-        Vec::new()
-    }
-
-    fn finish_utterance(
-        &mut self,
-        stream_id: Uuid,
-        utterance_id: Uuid,
-        cancelled: bool,
-    ) -> Result<(), WatchdogError> {
-        self.require_active_session()?;
-        let watched = self
-            .utterances
-            .get(&utterance_id)
-            .ok_or(WatchdogError::UnknownUtterance)?;
-        if watched.stream_id != stream_id {
-            return Err(WatchdogError::StreamMismatch);
-        }
-        let cancel_pending = matches!(watched.phase, UtterancePhase::CancelPending { .. });
-        if cancel_pending != cancelled {
-            return Err(WatchdogError::ExpectedCancelledFinal);
-        }
-        self.utterances.remove(&utterance_id);
-        Ok(())
     }
 
     fn require_active_session(&self) -> Result<(), WatchdogError> {
@@ -357,11 +204,6 @@ impl ProviderStreamCoordinator {
         self.validator.set_debug_text_enabled(enabled);
     }
 
-    pub fn begin_close(&mut self, now_ns: u64) -> Result<(), ProviderStreamCoordinatorError> {
-        self.watchdog.begin_close(now_ns)?;
-        Ok(())
-    }
-
     pub fn start_utterance(
         &mut self,
         stream_id: Uuid,
@@ -375,24 +217,6 @@ impl ProviderStreamCoordinator {
             return Err(error.into());
         }
         Ok(())
-    }
-
-    pub fn cancel_utterance(
-        &mut self,
-        stream_id: Uuid,
-        utterance_id: Uuid,
-        now_ns: u64,
-    ) -> Result<WatchdogAction, ProviderStreamCoordinatorError> {
-        let previous = self.watchdog.clone();
-        let action = self
-            .watchdog
-            .cancel_utterance(stream_id, utterance_id, now_ns)?;
-        if let Err(error) = self.validator.record_cancel_requested(utterance_id) {
-            self.watchdog = previous;
-            return Err(error.into());
-        }
-        self.receive_buffers.remove(&(stream_id, utterance_id));
-        Ok(action)
     }
 
     fn buffer_receive_audio(
@@ -473,10 +297,6 @@ impl ProviderStreamCoordinator {
             provider_event::Event::AudioDelta(value) => {
                 let stream_id = parse_uuid(&value.stream_id)?;
                 let utterance_id = parse_uuid(&value.utterance_id)?;
-                if self.watchdog.cancel_pending(stream_id, utterance_id) {
-                    self.validator.validate(event, now_ns)?;
-                    return Ok(());
-                }
                 self.watchdog.check_audio_delta(stream_id, utterance_id)?;
                 self.validator.validate(event, now_ns)?;
                 self.buffer_receive_audio(
@@ -492,17 +312,10 @@ impl ProviderStreamCoordinator {
                 let outcome = UtteranceOutcome::try_from(value.outcome)
                     .map_err(|_| ProviderValidationError::InvalidOutcome)?;
                 self.watchdog
-                    .check_final(stream_id, utterance_id, outcome, now_ns)?;
+                    .check_final(stream_id, utterance_id, outcome)?;
                 self.validator.validate(event, now_ns)?;
-                match outcome {
-                    UtteranceOutcome::Cancelled => self
-                        .watchdog
-                        .record_cancelled_final(stream_id, utterance_id)?,
-                    UtteranceOutcome::Completed | UtteranceOutcome::Dropped => self
-                        .watchdog
-                        .record_completed_final(stream_id, utterance_id)?,
-                    _ => {}
-                }
+                self.watchdog
+                    .record_completed_final(stream_id, utterance_id)?;
                 if outcome != UtteranceOutcome::Completed {
                     self.receive_buffers.remove(&(stream_id, utterance_id));
                 }
@@ -516,26 +329,6 @@ impl ProviderStreamCoordinator {
             _ => self.validator.validate(event, now_ns)?,
         }
         Ok(())
-    }
-
-    pub fn poll(
-        &mut self,
-        now_ns: u64,
-    ) -> Result<Vec<WatchdogAction>, ProviderStreamCoordinatorError> {
-        let actions = self.watchdog.poll(now_ns);
-        if actions.iter().any(|action| {
-            matches!(
-                action,
-                WatchdogAction::CloseProviderSession { .. } | WatchdogAction::RestartSidecar { .. }
-            )
-        }) {
-            self.receive_buffers.clear();
-        }
-        Ok(actions)
-    }
-
-    pub fn validator_cancel_pending(&self, utterance_id: Uuid) -> bool {
-        self.validator.cancel_pending(utterance_id)
     }
 
     pub fn watchdog(&self) -> &ProviderAudioWatchdog {

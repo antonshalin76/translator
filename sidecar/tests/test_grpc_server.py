@@ -155,25 +155,25 @@ def test_authenticated_probe_and_gemini_runtime_burst_over_uds(tmp_path: Path) -
         def __init__(self) -> None:
             self.sent: list[bytes] = []
             self.q: asyncio.Queue[object] = asyncio.Queue()
-            # 32 frames = 2 batches of 16, well below CHANNEL_CAPACITY=64
+
+        async def send_realtime_input(self, *, audio) -> None:
+            assert audio.mime_type == "audio/pcm;rate=16000"
+            assert len(audio.data) == 640
+            self.sent.append(audio.data)
+            # Only release 24 kHz output once expected 16 kHz 640-byte input arrives
             self.q.put_nowait(
                 SimpleNamespace(
                     server_content=SimpleNamespace(
                         model_turn=SimpleNamespace(
                             parts=[
                                 SimpleNamespace(
-                                    inline_data=SimpleNamespace(
-                                        data=b"\x77" * (GEMINI_OUTPUT_FRAME_BYTES * 32)
-                                    )
+                                    inline_data=SimpleNamespace(data=b"\x77" * (960 * 32))
                                 )
                             ]
                         )
                     )
                 )
             )
-
-        async def send_realtime_input(self, *, audio) -> None:
-            self.sent.append(audio.data)
 
         async def receive(self):
             while True:
@@ -205,7 +205,7 @@ def test_authenticated_probe_and_gemini_runtime_burst_over_uds(tmp_path: Path) -
                 now_ns=lambda: 123,
             ),
             gemini_provider=provider,
-            provider_ready=True,
+            provider_ready=provider.credential_present,
         )
         await server.start()
         try:
@@ -241,10 +241,13 @@ def test_authenticated_probe_and_gemini_runtime_burst_over_uds(tmp_path: Path) -
                     kind = event.WhichOneof("event")
                     if kind == "session_opened":
                         opened_seen = True
+                        assert event.session_opened.capabilities.cancellation is False
                     elif kind == "audio_delta":
                         audio_count += 1
                         assert event.audio_delta.sample_rate_hz == 24_000
-                        assert len(event.audio_delta.pcm) == GEMINI_OUTPUT_FRAME_BYTES
+                        assert event.audio_delta.channels == 1
+                        assert event.audio_delta.frame_duration_ms == 20
+                        assert len(event.audio_delta.pcm) == 960
                         if audio_count == 32:
                             fake_live.q.put_nowait(None)
                             await req_q.put(close_request(sid))
@@ -253,6 +256,7 @@ def test_authenticated_probe_and_gemini_runtime_burst_over_uds(tmp_path: Path) -
                         closed_seen = True
                         break
                 assert opened_seen
+                assert len(fake_live.sent) == 1
                 assert audio_count == 32
                 assert closed_seen
         finally:
@@ -261,19 +265,23 @@ def test_authenticated_probe_and_gemini_runtime_burst_over_uds(tmp_path: Path) -
     run(scenario())
 
 
-def test_main_builds_server_ready_immediately(tmp_path: Path, monkeypatch) -> None:
+def test_main_builds_gemini_server_and_probe_tracks_credential(
+    tmp_path: Path, monkeypatch
+) -> None:
     cfg = SidecarServerConfig(
         socket_path=tmp_path / "sidecar.sock",
         token=TOKEN,
         generation_id=uuid4(),
         now_ns=lambda: 0,
     )
-    monkeypatch.delenv("TRANSLATOR_SIDECAR_TEST_BACKEND", raising=False)
-    server = main_module._build_server(cfg)
-    assert server.provider_ready is True
-    assert isinstance(server.gemini_provider, GeminiLiveProvider)
-
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("TRANSLATOR_SIDECAR_TEST_BACKEND", "mock")
-    mock_server = main_module._build_server(cfg)
-    assert mock_server.provider_ready is True
-    assert mock_server.gemini_provider is None
+    server_missing = main_module._build_server(cfg)
+    assert isinstance(server_missing.gemini_provider, GeminiLiveProvider)
+    assert callable(server_missing.provider_ready)
+    assert server_missing.provider_ready() is False
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaPresent")
+    server_ready = main_module._build_server(cfg)
+    assert isinstance(server_ready.gemini_provider, GeminiLiveProvider)
+    assert server_ready.provider_ready() is True
