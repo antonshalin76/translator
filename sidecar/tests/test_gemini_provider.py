@@ -85,7 +85,7 @@ def test_build_live_connect_config_sets_translation_and_resumption() -> None:
 
 def test_config_rejects_invalid_batch_sizes() -> None:
     with pytest.raises(ValueError):
-        GeminiLiveConfig(model="gemini-2.0-flash")
+        GeminiLiveConfig(credential_env_name="")
     with pytest.raises(ValueError):
         GeminiLiveConfig(input_batch_ms=0)
     with pytest.raises(ValueError):
@@ -196,6 +196,26 @@ def test_event_mapper_respects_debug_text_privacy_gate() -> None:
     assert events[0].text == "Привет"
     assert isinstance(events[1], ProviderTranslationDelta)
     assert events[1].text == "Hello"
+
+    final_only = SimpleNamespace(
+        server_content=SimpleNamespace(
+            model_turn=None,
+            input_transcription=SimpleNamespace(text="", finished=True),
+            output_transcription=SimpleNamespace(text=None, finished=True),
+        )
+    )
+    final_events = mapper.map_message(
+        final_only,
+        stream_id=stream_id,
+        utterance_id=utterance_id,
+        debug_text_enabled=True,
+        now_ns=3,
+    )
+    assert len(final_events) == 2
+    assert isinstance(final_events[0], ProviderTranscriptDelta)
+    assert (final_events[0].text, final_events[0].is_final) == ("", True)
+    assert isinstance(final_events[1], ProviderTranslationDelta)
+    assert (final_events[1].text, final_events[1].is_final) == ("", True)
 
 
 def test_resumption_and_go_away_helpers_and_error_classification() -> None:

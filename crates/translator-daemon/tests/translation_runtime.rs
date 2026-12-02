@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::http::StatusCode;
@@ -9,8 +9,9 @@ use translator_audio::{
     DeviceState, OutputMode, PhysicalDevice,
 };
 use translator_daemon::{
-    ActiveDuplexRuntime, AudioOperationGate, DuplexRunner, DuplexRuntimeError, DuplexRuntimeHandle,
-    RuntimeSnapshot, RuntimeStore, TranslationController, resolve_duplex_audio_targets,
+    ActiveDuplexRuntime, AudioOperationGate, AudioOperationLease, DuplexRunner, DuplexRuntimeError,
+    DuplexRuntimeHandle, RuntimeSnapshot, RuntimeStore, TranslationController,
+    resolve_duplex_audio_targets,
 };
 use uuid::Uuid;
 
@@ -211,6 +212,7 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
     store.set_debug_text_enabled(true);
     assert!(sub.has_changed().unwrap());
     assert!(*sub.borrow_and_update());
+    // 1. Streaming deltas accumulate and empty finished=True closes turn cleanly.
     assert!(store.record_live_debug_text(
         translator_core::AudioDirection::Microphone,
         Some(("При".to_owned(), false)),
@@ -223,17 +225,24 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
     ));
     assert!(store.record_live_debug_text(
         translator_core::AudioDirection::Microphone,
-        None,
+        Some((String::new(), true)),
         Some((" world".to_owned(), true)),
+    ));
+    // 2. Simultaneous turn: finalized transcript followed by Turn 2 opens a new row when
+    //    Turn 1 has already finished translation, OR preserves Turn 1 row on new turn.
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Speaker,
+        Some(("First".to_owned(), true)),
+        Some(("Первый".to_owned(), false)),
     ));
     assert!(store.record_live_debug_text(
         translator_core::AudioDirection::Speaker,
-        Some(("Thanks".to_owned(), true)),
-        Some(("Спасибо".to_owned(), true)),
+        Some(("Second".to_owned(), false)),
+        None,
     ));
     let (enabled, events) = store.debug_text_snapshot();
     assert!(enabled);
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 3);
     assert_eq!(
         events[0],
         translator_daemon::DebugTextEvent::for_direction(
@@ -246,10 +255,31 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
         events[1],
         translator_daemon::DebugTextEvent::for_direction(
             translator_core::AudioDirection::Speaker,
-            "Thanks",
-            "Спасибо",
+            "First",
+            "Первый",
         )
     );
+    assert_eq!(
+        events[2],
+        translator_daemon::DebugTextEvent::for_direction(
+            translator_core::AudioDirection::Speaker,
+            "Second",
+            "",
+        )
+    );
+    // 3. Partial chunks exceeding 1 MiB roll over cleanly instead of stalling forever.
+    let big_chunk = "x".repeat(700 * 1024);
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some((big_chunk.clone(), false)),
+        None,
+    ));
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some((big_chunk, false)),
+        None,
+    ));
+
     let serialized_status = serde_json::to_value(store.snapshot()).unwrap();
     assert!(serialized_status.get("latest_debug_text").is_none());
 
@@ -258,30 +288,76 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
 }
 
 #[test]
-fn translation_stop_after_runtime_start_failure_never_strands_controller() {
-    struct CrashedAfterAckRunner;
-    impl DuplexRunner for CrashedAfterAckRunner {
+fn fatal_background_exit_releases_gate_and_allows_restart_without_stop() {
+    struct CrashableRunner {
+        starts: AtomicUsize,
+        finished: Arc<AtomicBool>,
+        held_lease: Arc<Mutex<Option<AudioOperationLease>>>,
+    }
+
+    impl DuplexRunner for CrashableRunner {
         fn start(
             &self,
             _snapshot: RuntimeSnapshot,
         ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
-            struct CrashedActive;
-            impl ActiveDuplexRuntime for CrashedActive {
+            unreachable!("controller calls start_with_lease");
+        }
+
+        fn start_with_lease(
+            &self,
+            _snapshot: RuntimeSnapshot,
+            lease: AudioOperationLease,
+        ) -> Result<(Box<dyn ActiveDuplexRuntime>, Option<AudioOperationLease>), DuplexRuntimeError>
+        {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            *self.held_lease.lock().unwrap() = Some(lease);
+            self.finished.store(false, Ordering::Release);
+            struct CrashableActive {
+                finished: Arc<AtomicBool>,
+            }
+            impl ActiveDuplexRuntime for CrashableActive {
                 fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
                     Ok(())
                 }
+
+                fn is_finished(&self) -> bool {
+                    self.finished.load(Ordering::Acquire)
+                }
             }
-            Ok(Box::new(CrashedActive))
+            Ok((
+                Box::new(CrashableActive {
+                    finished: Arc::clone(&self.finished),
+                }),
+                None,
+            ))
         }
     }
 
-    let runner = Arc::new(CrashedAfterAckRunner);
-    let controller = DuplexRuntimeHandle::with_runner(runner);
+    let gate = AudioOperationGate::new();
+    let finished = Arc::new(AtomicBool::new(false));
+    let held_lease = Arc::new(Mutex::new(None));
+    let runner = Arc::new(CrashableRunner {
+        starts: AtomicUsize::new(0),
+        finished: Arc::clone(&finished),
+        held_lease: Arc::clone(&held_lease),
+    });
+    let controller = DuplexRuntimeHandle::with_runner_and_gate(runner.clone(), gate.clone());
+
     controller.start(RuntimeSnapshot::default()).unwrap();
-    controller.stop().unwrap();
-    // Stopping twice returns translation_not_running cleanly; starting again succeeds cleanly.
-    let err = controller.stop().unwrap_err();
-    assert_eq!(err.code, "translation_not_running");
+    assert!(controller.is_running());
+
+    // Simulate background thread fatal crash: lease is released and finished flips true without stop().
+    if let Some(mut lease) = held_lease.lock().unwrap().take() {
+        assert!(lease.release());
+    }
+    finished.store(true, Ordering::Release);
+
+    assert!(!controller.is_running());
+    // Round-trip self-test can acquire the shared gate immediately.
+    let round_trip_lease = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
+    drop(round_trip_lease);
+    // Starting production again reaps any finished handle cleanly without returning 409.
     controller.start(RuntimeSnapshot::default()).unwrap();
+    assert_eq!(runner.starts.load(Ordering::SeqCst), 2);
     controller.stop().unwrap();
 }

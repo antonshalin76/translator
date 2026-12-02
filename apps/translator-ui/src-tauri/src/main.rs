@@ -709,6 +709,7 @@ fn daemon_request_timeout(command: DaemonCommand) -> Duration {
     match command {
         DaemonCommand::StartTranslation => TRANSLATION_START_TIMEOUT,
         DaemonCommand::StopTranslation => TRANSLATION_STOP_TIMEOUT,
+        DaemonCommand::PatchDirection => TRANSLATION_STOP_TIMEOUT + TRANSLATION_START_TIMEOUT,
         _ => FAST_REQUEST_TIMEOUT,
     }
 }
@@ -954,6 +955,7 @@ mod tests {
             daemon_request_timeout(DaemonCommand::StartTranslation) >= Duration::from_secs(130)
         );
         assert!(daemon_request_timeout(DaemonCommand::StopTranslation) >= Duration::from_secs(10));
+        assert!(daemon_request_timeout(DaemonCommand::PatchDirection) >= Duration::from_secs(140));
         assert_eq!(
             daemon_request_timeout(DaemonCommand::Status),
             FAST_REQUEST_TIMEOUT

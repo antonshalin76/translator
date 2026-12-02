@@ -827,8 +827,8 @@ async fn main() -> ExitCode {
     {
         tracing::error!(event = "round_trip_shutdown_failed", code = error.code);
     }
-    if store.snapshot().translation_running
-        && let Some(controller) = translation.as_ref()
+    if let Some(controller) = translation.as_ref()
+        && controller.is_running()
         && let Err(error) = controller.stop()
     {
         tracing::error!(event = "translation_shutdown_failed", code = error.code);

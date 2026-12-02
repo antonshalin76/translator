@@ -18,7 +18,7 @@ use crate::secure_state::{open_directory, open_regular, secure_directory};
 use crate::{SecureRuntimeError, SecureRuntimeErrorCode};
 
 const MAX_DEBUG_TEXT_EVENTS: usize = 200;
-const MAX_DEBUG_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_DEBUG_TEXT_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_DURATION_MS: u64 = 10 * 60 * 1_000;
 const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024;
 const DEFAULT_MINIMUM_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -50,10 +50,6 @@ impl DebugTextEvent {
             transcript: transcript.into(),
             translation: translation.into(),
         }
-    }
-
-    pub const fn direction_id(&self) -> Option<AudioDirection> {
-        self.direction_id
     }
 
     fn bytes(&self) -> usize {

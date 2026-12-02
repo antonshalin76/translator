@@ -248,32 +248,41 @@ class GeminiLiveProvider:
                 await self._publish_closed(session, SessionCloseReason.CLOSE_TIMEOUT)
 
     async def wait_publications(self, session_id: UUID) -> None:
-        session = self._sessions.get(session_id)
-        if session is None:
+        try:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return
+            if (
+                session.runner_task is not None
+                and session.runner_task is not asyncio.current_task()
+            ):
+                try:
+                    await asyncio.wait_for(session.runner_task, timeout=2.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    session.runner_task.cancel()
+                    await asyncio.gather(session.runner_task, return_exceptions=True)
+                except Exception:
+                    # Transport may already have aborted before runner_task exited cleanly.
+                    pass
+        finally:
+            self._sessions.pop(session_id, None)
             self._event_sequences.pop(session_id, None)
-            return
-        if (
-            session.runner_task is not None
-            and session.runner_task is not asyncio.current_task()
-        ):
-            try:
-                await asyncio.wait_for(session.runner_task, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                session.runner_task.cancel()
-                await asyncio.gather(session.runner_task, return_exceptions=True)
-        self._sessions.pop(session_id, None)
-        self._event_sequences.pop(session_id, None)
 
     async def shutdown(self) -> None:
         self._closed = True
         for session_id in tuple(self._sessions):
-            await self.close_session(
-                CloseProviderSession(
-                    session_id=session_id,
-                    reason=CloseRequestReason.DAEMON_SHUTDOWN,
+            try:
+                await self.close_session(
+                    CloseProviderSession(
+                        session_id=session_id,
+                        reason=CloseRequestReason.DAEMON_SHUTDOWN,
+                    )
                 )
-            )
-            await self.wait_publications(session_id)
+            except Exception:
+                pass
+            finally:
+                with contextlib.suppress(Exception):
+                    await self.wait_publications(session_id)
 
     async def _session_loop(self, session_id: UUID) -> None:
         session = self._sessions.get(session_id)
@@ -324,6 +333,15 @@ class GeminiLiveProvider:
                             close_wait_task.cancel()
                             with contextlib.suppress(asyncio.CancelledError):
                                 await close_wait_task
+                        if not entered:
+                            if not enter_task.done():
+                                enter_task.cancel()
+                                await asyncio.gather(enter_task, return_exceptions=True)
+                            elif (
+                                not enter_task.cancelled()
+                                and enter_task.exception() is None
+                            ):
+                                entered = True
                     if first_connect:
                         first_connect = False
                         session.ready_event.set()

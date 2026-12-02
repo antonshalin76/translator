@@ -322,3 +322,74 @@ def test_open_session_with_empty_model_id_fails_closed(tmp_path: Path) -> None:
             await server.stop()
 
     run(scenario())
+
+
+def test_ungraceful_client_stream_abort_cleans_up_session_registry(tmp_path: Path) -> None:
+    class BlockingLive:
+        def __init__(self) -> None:
+            self.q: asyncio.Queue[object] = asyncio.Queue()
+
+        async def send_realtime_input(self, *, audio) -> None:
+            pass
+
+        async def receive(self):
+            while True:
+                item = await self.q.get()
+                if item is None:
+                    return
+                yield item
+
+    live = BlockingLive()
+
+    @asynccontextmanager
+    async def factory(req, api_key, resumption_handle):
+        yield live
+
+    async def scenario() -> None:
+        tmp_path.chmod(0o700)
+        sock = tmp_path / "sidecar.sock"
+        gen_id = uuid4()
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        server = ProviderGrpcServer(
+            SidecarServerConfig(
+                socket_path=sock,
+                token=TOKEN,
+                generation_id=gen_id,
+                now_ns=lambda: 0,
+            ),
+            gemini_provider=provider,
+            provider_ready=True,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(f"unix:{sock}") as channel:
+                stub = provider_pb2_grpc.ProviderTransportStub(channel)
+                meta = ((AUTH_METADATA_KEY, f"Bearer {TOKEN}"),)
+                sid = uuid4()
+                req_q: asyncio.Queue[provider_pb2.ProviderRequest | None] = asyncio.Queue()
+                await req_q.put(open_request(sid))
+
+                async def req_gen():
+                    while True:
+                        item = await req_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                stream = stub.Stream(req_gen(), metadata=meta)
+                first_event = await stream.read()
+                assert first_event.WhichOneof("event") == "session_opened"
+                # Cancel client stream abruptly without close_session
+                stream.cancel()
+                await asyncio.sleep(0.1)
+                assert provider._sessions == {}
+                assert provider._event_sequences == {}
+                await provider.shutdown()
+        finally:
+            await server.stop()
+
+    run(scenario())

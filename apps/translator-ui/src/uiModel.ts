@@ -171,7 +171,7 @@ export interface RuntimeSnapshot {
   directions?: DirectionState[];
   audio_mix?: AudioMixVolumes;
   provider_id: ProviderId;
-  provider_ready?: boolean;
+  provider_ready: boolean;
   model_id?: string;
   audio_leaves_machine?: boolean;
   audio_graph?: AudioGraphState | null;
@@ -260,22 +260,7 @@ export function formatProviderHealth(
   if (!connected) {
     return "offline";
   }
-  if (typeof snapshot.provider_ready === "boolean") {
-    return snapshot.provider_ready ? "ready" : "unavailable";
-  }
-  const preconditions = snapshot.self_test?.preconditions;
-  if (!preconditions) {
-    return "not probed";
-  }
-  const outgoing = preconditions["outgoing_provider_ready"];
-  const incoming = preconditions["incoming_provider_ready"];
-  if (outgoing === true && incoming === true) {
-    return "ready";
-  }
-  if (outgoing === false || incoming === false) {
-    return "unavailable";
-  }
-  return "unknown";
+  return snapshot.provider_ready ? "ready" : "unavailable";
 }
 
 export function buildUiModel(snapshot: RuntimeSnapshot): UiModel {

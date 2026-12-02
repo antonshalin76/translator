@@ -265,6 +265,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
             if not failure:
                 failure.append((code, detail))
             opened_enqueued.set()
+            event_drained.set()
             signal.set()
 
         async def produce_requests() -> None:
@@ -446,6 +447,7 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
         finally:
             transport_closed.set()
             opened_enqueued.set()
+            event_drained.set()
             producer_task.cancel()
             consumer_task.cancel()
             await asyncio.gather(
@@ -609,9 +611,13 @@ class _ProviderServicer(provider_pb2_grpc.ProviderTransportServicer):
                         reason=CloseRequestReason.DAEMON_SHUTDOWN,
                     )
                 )
-                await provider.wait_publications(state.session_id)
             except Exception:
                 pass
+            finally:
+                try:
+                    await provider.wait_publications(state.session_id)
+                except Exception:
+                    pass
             return
         try:
             if not state.closed:

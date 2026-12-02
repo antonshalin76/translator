@@ -820,6 +820,7 @@ function defaultSnapshot(): RuntimeSnapshot {
     debug_text_enabled: false,
     debug_capture_enabled: false,
     provider_id: "gemini",
+    provider_ready: false,
     model_id: DEFAULT_GEMINI_MODEL_ID,
     audio_leaves_machine: true,
     audio_mix: { ...DEFAULT_AUDIO_MIX },

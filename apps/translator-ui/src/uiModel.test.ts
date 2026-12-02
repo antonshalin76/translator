@@ -253,18 +253,11 @@ describe("direction controls", () => {
     });
   });
 
-  test("provider health reflects runtime provider_ready and falls back cleanly", () => {
+  test("provider health reflects runtime provider_ready and offline state", () => {
     expect(formatProviderHealth(false, baseSnapshot)).toBe("offline");
     expect(formatProviderHealth(true, { ...baseSnapshot, provider_ready: true })).toBe("ready");
     expect(formatProviderHealth(true, { ...baseSnapshot, provider_ready: false })).toBe(
       "unavailable",
     );
-    expect(
-      formatProviderHealth(true, {
-        ...baseSnapshot,
-        provider_ready: undefined,
-        self_test: { availability: "available", status: { recursion_count: 0, latency: {} } },
-      }),
-    ).toBe("not probed");
   });
 });

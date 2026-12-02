@@ -4,27 +4,9 @@ use uuid::Uuid;
 
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-3.5-live-translate-preview";
 
-pub const SUPPORTED_TARGET_LANGUAGES: &[(&str, &str)] = &[
-    ("en", "English"),
-    ("ru", "Русский"),
-    ("de", "Deutsch"),
-    ("es", "Español"),
-    ("fr", "Français"),
-    ("it", "Italiano"),
-    ("pt-BR", "Português (BR)"),
-    ("pl", "Polski"),
-    ("uk", "Українська"),
-    ("tr", "Türkçe"),
-    ("zh-Hans", "中文 (简体)"),
-    ("ja", "日本語"),
-    ("ko", "한국어"),
-    ("ar", "العربية"),
-    ("hi", "हिन्दी"),
-    ("nl", "Nederlands"),
-    ("sv", "Svenska"),
-    ("cs", "Čeština"),
-    ("he", "עברית"),
-    ("vi", "Tiếng Việt"),
+pub const SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
+    "en", "ru", "de", "es", "fr", "it", "pt-BR", "pl", "uk", "tr", "zh-Hans", "ja", "ko", "ar",
+    "hi", "nl", "sv", "cs", "he", "vi",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,7 +51,7 @@ pub fn canonical_supported_target_language(code: &str) -> Option<&'static str> {
     let trimmed = code.trim();
     SUPPORTED_TARGET_LANGUAGES
         .iter()
-        .map(|(candidate, _)| *candidate)
+        .copied()
         .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
 }
 

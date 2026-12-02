@@ -485,31 +485,47 @@ impl RuntimeStore {
             .lock()
             .expect("live debug partials mutex poisoned");
         let partial = &mut partials[slot];
-        if let Some((chunk, is_final)) = transcript {
+        let max_bytes = crate::debug::MAX_DEBUG_TEXT_BYTES;
+
+        if let Some((chunk, is_final)) = transcript
+            && !(partial.transcript_final && chunk.is_empty() && is_final)
+        {
             if partial.transcript_final {
-                partial.transcript.clear();
-                partial.transcript_final = false;
-                if partial.translation_final || partial.translation.is_empty() {
-                    partial.translation.clear();
-                    partial.translation_final = false;
-                    partial.active_in_buffer = false;
-                }
+                // New speech turn must open a fresh row instead of overwriting an earlier turn.
+                *partial = LiveDebugPartial::default();
             }
-            partial.transcript.push_str(&chunk);
+            if !chunk.is_empty() {
+                if partial.transcript.len() + partial.translation.len() + chunk.len() > max_bytes {
+                    *partial = LiveDebugPartial::default();
+                }
+                let remaining = max_bytes.saturating_sub(partial.translation.len());
+                partial
+                    .transcript
+                    .push_str(truncate_utf8(&chunk, remaining));
+            }
             partial.transcript_final = is_final;
         }
-        if let Some((chunk, is_final)) = translation {
+
+        if let Some((chunk, is_final)) = translation
+            && !(partial.translation_final && chunk.is_empty() && is_final)
+        {
             if partial.translation_final {
-                partial.translation.clear();
-                partial.translation_final = false;
-                if partial.transcript_final || partial.transcript.is_empty() {
-                    partial.transcript.clear();
-                    partial.transcript_final = false;
-                    partial.active_in_buffer = false;
-                }
+                *partial = LiveDebugPartial::default();
             }
-            partial.translation.push_str(&chunk);
+            if !chunk.is_empty() {
+                if partial.transcript.len() + partial.translation.len() + chunk.len() > max_bytes {
+                    *partial = LiveDebugPartial::default();
+                }
+                let remaining = max_bytes.saturating_sub(partial.transcript.len());
+                partial
+                    .translation
+                    .push_str(truncate_utf8(&chunk, remaining));
+            }
             partial.translation_final = is_final;
+        }
+
+        if partial.transcript.is_empty() && partial.translation.is_empty() {
+            return false;
         }
         let event = DebugTextEvent::for_direction(
             direction_id,
@@ -679,6 +695,17 @@ fn direction_mut(
         .iter_mut()
         .find(|direction| direction.direction_id == direction_id)
         .expect("both runtime directions always exist")
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 #[cfg(test)]

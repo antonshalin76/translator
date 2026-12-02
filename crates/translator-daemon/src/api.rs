@@ -130,6 +130,10 @@ pub trait TranslationController: Send + Sync {
     fn start(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure>;
     fn stop(&self) -> Result<(), ControlFailure>;
 
+    fn is_running(&self) -> bool {
+        true
+    }
+
     fn reconfigure(&self, snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
         self.stop()?;
         self.start(snapshot)
@@ -323,9 +327,12 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
         }
         None => state.store.snapshot(),
     };
+    let controller_check = controller.clone();
     match tokio::task::spawn_blocking(move || controller.start(snapshot)).await {
         Ok(Ok(())) => {
-            state.store.set_translation_running(true);
+            if controller_check.is_running() {
+                state.store.set_translation_running(true);
+            }
             Json(state.store.snapshot()).into_response()
         }
         Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),

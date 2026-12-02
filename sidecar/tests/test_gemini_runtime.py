@@ -941,3 +941,95 @@ def test_close_session_interrupts_backoff_and_connecting_handshake() -> None:
         await provider2.wait_publications(req2.session_id)
 
     asyncio.run(run())
+
+
+def test_publication_error_and_cancelled_connect_still_cleanup_sessions() -> None:
+    async def run() -> None:
+        # 1. Broken publish during close must still remove session & let shutdown clean remaining ones.
+        live_1 = FakeLiveSession([])
+        live_2 = FakeLiveSession([])
+        connect_count = 0
+
+        @asynccontextmanager
+        async def two_sessions(req, api_key, resumption_handle):
+            nonlocal connect_count
+            connect_count += 1
+            yield live_1 if connect_count == 1 else live_2
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=two_sessions,
+        )
+        req1 = make_open_request()
+        req2 = make_open_request()
+
+        async def broken_publish(batch, commit):
+            raise RuntimeError("provider transport is closed")
+
+        async def ok_publish(batch, commit):
+            commit()
+
+        await provider.open_session(req1, broken_publish)
+        await provider.open_session(req2, ok_publish)
+
+        live_1.push(_STOP)
+        await asyncio.sleep(0.05)
+        await provider.wait_publications(req1.session_id)
+        assert req1.session_id not in provider._sessions
+        assert req1.session_id not in provider._event_sequences
+
+        live_2.push(_STOP)
+        await provider.shutdown()
+        assert provider._sessions == {}
+        assert provider._event_sequences == {}
+
+        # 2. Cancelling runner_task during a pending __aenter__ cancels enter_task and exits cleanly.
+        enter_cancelled = asyncio.Event()
+        entered_gate = asyncio.Event()
+
+        @asynccontextmanager
+        async def slow_enter(req, api_key, resumption_handle):
+            nonlocal enter_cancelled
+            entered_gate.set()
+            try:
+                await asyncio.sleep(10.0)
+                yield FakeLiveSession([])
+            except asyncio.CancelledError:
+                enter_cancelled.set()
+                raise
+
+        first = True
+        in_slow = asyncio.Event()
+
+        @asynccontextmanager
+        async def drop_then_slow(req, api_key, resumption_handle):
+            nonlocal first
+            if first:
+                first = False
+                yield FakeLiveSession([ConnectionError("drop")])
+            else:
+                in_slow.set()
+                try:
+                    await asyncio.sleep(10.0)
+                    yield FakeLiveSession([])
+                except asyncio.CancelledError:
+                    enter_cancelled.set()
+                    raise
+
+        provider_cancel = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=10.0, reconnect_backoff_base_s=0.01),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=drop_then_slow,
+        )
+        req3 = make_open_request()
+        await provider_cancel.open_session(req3, ok_publish)
+        await asyncio.wait_for(in_slow.wait(), timeout=2.0)
+        session = provider_cancel._sessions[req3.session_id]
+        assert session.runner_task is not None
+        session.runner_task.cancel()
+        await asyncio.wait_for(enter_cancelled.wait(), timeout=2.0)
+        await provider_cancel.wait_publications(req3.session_id)
+        assert req3.session_id not in provider_cancel._sessions
+
+    asyncio.run(run())
