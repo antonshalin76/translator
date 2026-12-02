@@ -186,12 +186,21 @@ impl EventBus {
     }
 }
 
+#[derive(Debug, Default)]
+struct LiveDebugPartial {
+    transcript: String,
+    transcript_final: bool,
+    translation: String,
+    translation_final: bool,
+    active_in_buffer: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeStore {
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     events: Arc<EventBus>,
     debug_text: Arc<Mutex<DebugTextBuffer>>,
-    live_debug_partials: Arc<Mutex<[(String, String); 2]>>,
+    live_debug_partials: Arc<Mutex<[LiveDebugPartial; 2]>>,
     debug_text_watch: watch::Sender<bool>,
     debug_capture: Arc<Mutex<DebugCaptureRuntime>>,
     debug_capture_deadline: watch::Sender<Option<u64>>,
@@ -219,8 +228,8 @@ impl RuntimeStore {
             events: Arc::new(EventBus::new(capacity)),
             debug_text: Arc::new(Mutex::new(DebugTextBuffer::default())),
             live_debug_partials: Arc::new(Mutex::new([
-                (String::new(), String::new()),
-                (String::new(), String::new()),
+                LiveDebugPartial::default(),
+                LiveDebugPartial::default(),
             ])),
             debug_text_watch,
             debug_capture: Arc::new(Mutex::new(DebugCaptureRuntime::default())),
@@ -434,16 +443,16 @@ impl RuntimeStore {
     }
 
     pub fn set_debug_text_enabled(&self, enabled: bool) {
-        self.debug_text
-            .lock()
-            .expect("debug text mutex poisoned")
-            .set_enabled(enabled);
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.debug_text_enabled = enabled;
         if !enabled {
             snapshot.self_test.status.debug_text = None;
             self.clear_live_debug_partials();
         }
+        self.debug_text
+            .lock()
+            .expect("debug text mutex poisoned")
+            .set_enabled(enabled);
         drop(snapshot);
         let _ = self.debug_text_watch.send(enabled);
         self.publish_snapshot_changed();
@@ -455,24 +464,19 @@ impl RuntimeStore {
             .live_debug_partials
             .lock()
             .expect("live debug partials mutex poisoned");
-        for pair in partials.iter_mut() {
-            pair.0.clear();
-            pair.1.clear();
+        for partial in partials.iter_mut() {
+            *partial = LiveDebugPartial::default();
         }
     }
 
     pub fn record_live_debug_text(
         &self,
         direction_id: AudioDirection,
-        transcript: Option<String>,
-        translation: Option<String>,
+        transcript: Option<(String, bool)>,
+        translation: Option<(String, bool)>,
     ) -> bool {
-        if !self
-            .snapshot
-            .read()
-            .expect("runtime state lock poisoned")
-            .debug_text_enabled
-        {
+        let snapshot = self.snapshot.read().expect("runtime state lock poisoned");
+        if !snapshot.debug_text_enabled {
             return false;
         }
         let slot = usize::from(direction_id == AudioDirection::Speaker);
@@ -480,31 +484,52 @@ impl RuntimeStore {
             .live_debug_partials
             .lock()
             .expect("live debug partials mutex poisoned");
-        let (next_transcript, next_translation) = (
-            transcript.unwrap_or_else(|| partials[slot].0.clone()),
-            translation.unwrap_or_else(|| partials[slot].1.clone()),
+        let partial = &mut partials[slot];
+        if let Some((chunk, is_final)) = transcript {
+            if partial.transcript_final {
+                partial.transcript.clear();
+                partial.transcript_final = false;
+                if partial.translation_final || partial.translation.is_empty() {
+                    partial.translation.clear();
+                    partial.translation_final = false;
+                    partial.active_in_buffer = false;
+                }
+            }
+            partial.transcript.push_str(&chunk);
+            partial.transcript_final = is_final;
+        }
+        if let Some((chunk, is_final)) = translation {
+            if partial.translation_final {
+                partial.translation.clear();
+                partial.translation_final = false;
+                if partial.transcript_final || partial.transcript.is_empty() {
+                    partial.transcript.clear();
+                    partial.transcript_final = false;
+                    partial.active_in_buffer = false;
+                }
+            }
+            partial.translation.push_str(&chunk);
+            partial.translation_final = is_final;
+        }
+        let event = DebugTextEvent::for_direction(
+            direction_id,
+            partial.transcript.clone(),
+            partial.translation.clone(),
         );
         let pushed = self
             .debug_text
             .lock()
             .expect("debug text mutex poisoned")
-            .push(DebugTextEvent::new(
-                next_transcript.clone(),
-                next_translation.clone(),
-            ));
+            .upsert_for_direction(direction_id, event, partial.active_in_buffer);
         if pushed {
-            partials[slot] = (next_transcript, next_translation);
+            partial.active_in_buffer = !(partial.transcript_final && partial.translation_final);
         }
         pushed
     }
 
     pub fn debug_text_snapshot(&self) -> (bool, Vec<DebugTextEvent>) {
-        if !self
-            .snapshot
-            .read()
-            .expect("runtime state lock poisoned")
-            .debug_text_enabled
-        {
+        let snapshot = self.snapshot.read().expect("runtime state lock poisoned");
+        if !snapshot.debug_text_enabled {
             return (false, Vec::new());
         }
         self.debug_text

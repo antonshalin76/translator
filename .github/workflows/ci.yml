@@ -30,7 +30,7 @@ jobs:
       - name: Secret pattern scan
         run: |
           set -euo pipefail
-          tracked_env=$(git ls-files -- '.env' '.env.*' ':(exclude).env.example')
+          tracked_env=$(git ls-files -- '.env' '.env.*' '**/.env' '**/.env.*' ':(exclude).env.example')
           if [ -n "$tracked_env" ]; then
             echo "Tracked environment file found: $tracked_env"
             exit 1

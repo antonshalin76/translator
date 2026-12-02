@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  BusyTracker,
   DEFAULT_GEMINI_MODEL_ID,
   SUPPORTED_TARGET_LANGUAGES,
   SnapshotGuard,
@@ -11,6 +12,7 @@ import {
   directionEchoIntent,
   directionTargetIntent,
   directionToggleIntent,
+  formatProviderHealth,
   lifecycleEventClearsDebugText,
   roundTripControlState,
   type RuntimeSnapshot,
@@ -95,6 +97,22 @@ describe("UI privacy contracts", () => {
 
     const freshPoll = guard.beginPoll();
     expect(guard.acceptPoll(freshPoll)).toBe(true);
+  });
+
+  test("busy tracker clears active busy key even if SnapshotGuard superseded the mutation", () => {
+    const busy = new BusyTracker();
+    const guard = new SnapshotGuard();
+
+    const actionBusy = busy.begin("translation");
+    const actionMutation = guard.beginMutation();
+    expect(busy.current).toBe("translation");
+
+    const overlapMutation = guard.beginMutation();
+    expect(guard.finishMutation(actionMutation)).toBe(false);
+    // Busy ownership is independent of SnapshotGuard so UI never freezes permanently
+    expect(busy.finish(actionBusy)).toBe(true);
+    expect(busy.current).toBeNull();
+    expect(guard.finishMutation(overlapMutation)).toBe(true);
   });
 });
 
@@ -233,5 +251,20 @@ describe("direction controls", () => {
       command: "translator_set_direction",
       args: { directionId: "speaker", echoTargetLanguage: true },
     });
+  });
+
+  test("provider health reflects runtime provider_ready and falls back cleanly", () => {
+    expect(formatProviderHealth(false, baseSnapshot)).toBe("offline");
+    expect(formatProviderHealth(true, { ...baseSnapshot, provider_ready: true })).toBe("ready");
+    expect(formatProviderHealth(true, { ...baseSnapshot, provider_ready: false })).toBe(
+      "unavailable",
+    );
+    expect(
+      formatProviderHealth(true, {
+        ...baseSnapshot,
+        provider_ready: undefined,
+        self_test: { availability: "available", status: { recursion_count: 0, latency: {} } },
+      }),
+    ).toBe("not probed");
   });
 });

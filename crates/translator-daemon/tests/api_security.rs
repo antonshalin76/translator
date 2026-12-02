@@ -355,8 +355,8 @@ async fn debug_text_endpoint_isolates_live_text_from_status_and_events() {
     store.set_debug_text_enabled(true);
     assert!(store.record_live_debug_text(
         translator_core::AudioDirection::Microphone,
-        Some("raw-mic".to_owned()),
-        Some("translated-mic".to_owned()),
+        Some(("raw-mic".to_owned(), true)),
+        Some(("translated-mic".to_owned(), true)),
     ));
 
     let status_res = router

@@ -203,8 +203,8 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
 
     assert!(!store.record_live_debug_text(
         translator_core::AudioDirection::Microphone,
-        Some("secret".to_owned()),
-        Some("secret translation".to_owned()),
+        Some(("secret".to_owned(), true)),
+        Some(("secret translation".to_owned(), true)),
     ));
     assert_eq!(store.debug_text_snapshot(), (false, Vec::new()));
 
@@ -213,15 +213,75 @@ fn live_debug_text_privacy_gate_clears_on_disable_or_stop() {
     assert!(*sub.borrow_and_update());
     assert!(store.record_live_debug_text(
         translator_core::AudioDirection::Microphone,
-        Some("Привет".to_owned()),
-        Some("Hello".to_owned()),
+        Some(("При".to_owned(), false)),
+        None,
+    ));
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        Some(("вет".to_owned(), true)),
+        Some(("Hello".to_owned(), false)),
+    ));
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Microphone,
+        None,
+        Some((" world".to_owned(), true)),
+    ));
+    assert!(store.record_live_debug_text(
+        translator_core::AudioDirection::Speaker,
+        Some(("Thanks".to_owned(), true)),
+        Some(("Спасибо".to_owned(), true)),
     ));
     let (enabled, events) = store.debug_text_snapshot();
     assert!(enabled);
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0],
+        translator_daemon::DebugTextEvent::for_direction(
+            translator_core::AudioDirection::Microphone,
+            "Привет",
+            "Hello world",
+        )
+    );
+    assert_eq!(
+        events[1],
+        translator_daemon::DebugTextEvent::for_direction(
+            translator_core::AudioDirection::Speaker,
+            "Thanks",
+            "Спасибо",
+        )
+    );
     let serialized_status = serde_json::to_value(store.snapshot()).unwrap();
     assert!(serialized_status.get("latest_debug_text").is_none());
 
     store.set_debug_text_enabled(false);
     assert_eq!(store.debug_text_snapshot(), (false, Vec::new()));
+}
+
+#[test]
+fn translation_stop_after_runtime_start_failure_never_strands_controller() {
+    struct CrashedAfterAckRunner;
+    impl DuplexRunner for CrashedAfterAckRunner {
+        fn start(
+            &self,
+            _snapshot: RuntimeSnapshot,
+        ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
+            struct CrashedActive;
+            impl ActiveDuplexRuntime for CrashedActive {
+                fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
+                    Ok(())
+                }
+            }
+            Ok(Box::new(CrashedActive))
+        }
+    }
+
+    let runner = Arc::new(CrashedAfterAckRunner);
+    let controller = DuplexRuntimeHandle::with_runner(runner);
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    controller.stop().unwrap();
+    // Stopping twice returns translation_not_running cleanly; starting again succeeds cleanly.
+    let err = controller.stop().unwrap_err();
+    assert_eq!(err.code, "translation_not_running");
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    controller.stop().unwrap();
 }

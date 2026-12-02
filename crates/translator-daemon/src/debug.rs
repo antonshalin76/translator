@@ -12,6 +12,7 @@ use std::sync::{
 use rustix::fs::{Mode, OFlags, mkdirat};
 use rustix::io::Errno;
 use serde::Serialize;
+use translator_core::AudioDirection;
 
 use crate::secure_state::{open_directory, open_regular, secure_directory};
 use crate::{SecureRuntimeError, SecureRuntimeErrorCode};
@@ -24,6 +25,8 @@ const DEFAULT_MINIMUM_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct DebugTextEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direction_id: Option<AudioDirection>,
     transcript: String,
     translation: String,
 }
@@ -31,9 +34,26 @@ pub struct DebugTextEvent {
 impl DebugTextEvent {
     pub fn new(transcript: impl Into<String>, translation: impl Into<String>) -> Self {
         Self {
+            direction_id: None,
             transcript: transcript.into(),
             translation: translation.into(),
         }
+    }
+
+    pub fn for_direction(
+        direction_id: AudioDirection,
+        transcript: impl Into<String>,
+        translation: impl Into<String>,
+    ) -> Self {
+        Self {
+            direction_id: Some(direction_id),
+            transcript: transcript.into(),
+            translation: translation.into(),
+        }
+    }
+
+    pub const fn direction_id(&self) -> Option<AudioDirection> {
+        self.direction_id
     }
 
     fn bytes(&self) -> usize {
@@ -99,6 +119,27 @@ impl DebugTextBuffer {
         self.bytes_used += event_bytes;
         self.events.push_back(event);
         true
+    }
+
+    pub fn upsert_for_direction(
+        &mut self,
+        direction_id: AudioDirection,
+        event: DebugTextEvent,
+        update_existing: bool,
+    ) -> bool {
+        if !self.enabled || event.bytes() > MAX_DEBUG_TEXT_BYTES {
+            return false;
+        }
+        if update_existing
+            && let Some(pos) = self
+                .events
+                .iter()
+                .rposition(|existing| existing.direction_id == Some(direction_id))
+            && let Some(removed) = self.events.remove(pos)
+        {
+            self.bytes_used -= removed.bytes();
+        }
+        self.push(event)
     }
 
     pub fn len(&self) -> usize {

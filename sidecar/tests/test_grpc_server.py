@@ -285,3 +285,40 @@ def test_main_builds_gemini_server_and_probe_tracks_credential(
     server_ready = main_module._build_server(cfg)
     assert isinstance(server_ready.gemini_provider, GeminiLiveProvider)
     assert server_ready.provider_ready() is True
+
+
+def test_open_session_with_empty_model_id_fails_closed(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        tmp_path.chmod(0o700)
+        sock = tmp_path / "sidecar.sock"
+        gen_id = uuid4()
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+        )
+        server = ProviderGrpcServer(
+            SidecarServerConfig(
+                socket_path=sock,
+                token=TOKEN,
+                generation_id=gen_id,
+                now_ns=lambda: 0,
+            ),
+            gemini_provider=provider,
+            provider_ready=True,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(f"unix:{sock}") as channel:
+                stub = provider_pb2_grpc.ProviderTransportStub(channel)
+                meta = ((AUTH_METADATA_KEY, f"Bearer {TOKEN}"),)
+                bad_open = open_request(uuid4())
+                bad_open.open_session.model_id = ""
+                stream = stub.Stream(iter([bad_open]), metadata=meta)
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    async for _ in stream:
+                        pass
+                assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        finally:
+            await server.stop()
+
+    run(scenario())

@@ -1,4 +1,4 @@
-use translator_core::{DEFAULT_GEMINI_MODEL_ID, TargetLanguageCode};
+use translator_core::TargetLanguageCode;
 use translator_ipc::{
     MAX_ACTIVE_UTTERANCES, MAX_TERMINAL_UTTERANCES, ProviderEventValidator,
     ProviderSessionContract, ProviderValidationError, authenticated_request,
@@ -40,7 +40,6 @@ fn contract(session_id: Uuid, debug_text_enabled: bool) -> ProviderSessionContra
         direction_id: AudioDirection::Microphone,
         target_language_code: TargetLanguageCode::try_new("en").unwrap(),
         echo_target_language: false,
-        model_id: Some(DEFAULT_GEMINI_MODEL_ID.to_owned()),
         input_format: input_pcm_format(),
         output_format: output_pcm_format(),
         debug_text_enabled,

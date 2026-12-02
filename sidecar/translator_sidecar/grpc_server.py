@@ -17,7 +17,6 @@ import grpc
 from .gemini_runtime import GeminiProviderProtocolError
 from .generated.translator.provider.v1 import provider_pb2, provider_pb2_grpc
 from .provider_contract import (
-    DEFAULT_GEMINI_MODEL_ID,
     AudioDirection,
     CancelReason,
     CancelUtterance,
@@ -839,7 +838,7 @@ def _open_from_proto(value) -> OpenProviderSession:
     return OpenProviderSession(
         session_id=_uuid(value.session_id),
         provider_id=_enum(_PROVIDER_FROM_PROTO, value.provider_id),
-        model_id=value.model_id or DEFAULT_GEMINI_MODEL_ID,
+        model_id=value.model_id,
         direction_id=_enum(_DIRECTION_FROM_PROTO, value.direction_id),
         target_language_code=value.target_language_code,
         echo_target_language=value.echo_target_language,

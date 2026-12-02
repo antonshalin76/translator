@@ -87,6 +87,7 @@ class _GeminiSession:
     pinned_utterance_id: UUID | None = None
     runner_task: asyncio.Task[None] | None = None
     close_requested: bool = False
+    close_requested_event: asyncio.Event = field(default_factory=asyncio.Event)
     requested_close_reason: SessionCloseReason | None = None
     closed: bool = False
     closed_published: bool = False
@@ -195,6 +196,7 @@ class GeminiLiveProvider:
 
     async def _abort_opening_session(self, session: _GeminiSession) -> None:
         session.close_requested = True
+        session.close_requested_event.set()
         with contextlib.suppress(asyncio.QueueFull):
             session.input_queue.put_nowait(None)
         if session.runner_task is not None and not session.runner_task.done():
@@ -234,6 +236,7 @@ class GeminiLiveProvider:
         if not session.close_requested:
             session.close_requested = True
             session.requested_close_reason = _close_reason(request.reason)
+            session.close_requested_event.set()
             with contextlib.suppress(asyncio.QueueFull):
                 session.input_queue.put_nowait(None)
         if session.runner_task is not None and not session.runner_task.done():
@@ -280,6 +283,8 @@ class GeminiLiveProvider:
         first_connect = True
         try:
             while not session.close_requested:
+                # Clear before snapshotting debug_text_enabled so toggles arriving during connect trigger a fresh reload.
+                session.config_reload_event.clear()
                 resumption_handle = session.resumption_handle
                 active_request = session.request.model_copy(
                     update={"debug_text_enabled": session.debug_text_enabled}
@@ -291,12 +296,34 @@ class GeminiLiveProvider:
                 )
                 entered = False
                 try:
-                    live_session = await asyncio.wait_for(
-                        ctx.__aenter__(),
-                        timeout=self._config.connect_timeout_s,
-                    )
-                    entered = True
-                    session.config_reload_event.clear()
+                    enter_task = asyncio.create_task(ctx.__aenter__())
+                    close_wait_task = asyncio.create_task(session.close_requested_event.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            (enter_task, close_wait_task),
+                            timeout=self._config.connect_timeout_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        if not done:
+                            raise asyncio.TimeoutError
+                        if close_wait_task in done and session.close_requested:
+                            if (
+                                enter_task in done
+                                and not enter_task.cancelled()
+                                and enter_task.exception() is None
+                            ):
+                                entered = True
+                            break
+                        live_session = enter_task.result()
+                        entered = True
+                    finally:
+                        if not close_wait_task.done():
+                            close_wait_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await close_wait_task
                     if first_connect:
                         first_connect = False
                         session.ready_event.set()
@@ -316,6 +343,11 @@ class GeminiLiveProvider:
                     if session.close_requested:
                         break
                     if config_reload:
+                        if (
+                            session.resumption_handle is None
+                            and session.mapper is not None
+                        ):
+                            session.mapper.reset_partial_audio()
                         continue
                     if go_away:
                         if (
@@ -375,7 +407,11 @@ class GeminiLiveProvider:
                     delay = self._config.reconnect_backoff_base_s * (
                         2 ** (fault_attempts - 1)
                     )
-                    await asyncio.sleep(delay)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(
+                            session.close_requested_event.wait(),
+                            timeout=delay,
+                        )
                 finally:
                     if entered:
                         await ctx.__aexit__(None, None, None)

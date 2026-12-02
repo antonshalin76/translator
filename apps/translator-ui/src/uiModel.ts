@@ -227,6 +227,57 @@ export class SnapshotGuard {
   }
 }
 
+export class BusyTracker {
+  #nextToken = 0;
+  #activeToken: number | null = null;
+  #current: string | null = null;
+
+  get current(): string | null {
+    return this.#current;
+  }
+
+  begin(key: string): number {
+    this.#nextToken += 1;
+    this.#activeToken = this.#nextToken;
+    this.#current = key;
+    return this.#activeToken;
+  }
+
+  finish(token: number): boolean {
+    if (this.#activeToken !== token) {
+      return false;
+    }
+    this.#activeToken = null;
+    this.#current = null;
+    return true;
+  }
+}
+
+export function formatProviderHealth(
+  connected: boolean,
+  snapshot: RuntimeSnapshot,
+): string {
+  if (!connected) {
+    return "offline";
+  }
+  if (typeof snapshot.provider_ready === "boolean") {
+    return snapshot.provider_ready ? "ready" : "unavailable";
+  }
+  const preconditions = snapshot.self_test?.preconditions;
+  if (!preconditions) {
+    return "not probed";
+  }
+  const outgoing = preconditions["outgoing_provider_ready"];
+  const incoming = preconditions["incoming_provider_ready"];
+  if (outgoing === true && incoming === true) {
+    return "ready";
+  }
+  if (outgoing === false || incoming === false) {
+    return "unavailable";
+  }
+  return "unknown";
+}
+
 export function buildUiModel(snapshot: RuntimeSnapshot): UiModel {
   const status = snapshot.self_test?.status;
   return {

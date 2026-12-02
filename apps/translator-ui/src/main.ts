@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  BusyTracker,
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
   SUPPORTED_TARGET_LANGUAGES,
@@ -12,6 +13,7 @@ import {
   directionTargetIntent,
   directionToggleIntent,
   formatMs,
+  formatProviderHealth,
   labelLanguage,
   lifecycleEventClearsDebugText,
   roundTripControlState,
@@ -43,6 +45,7 @@ interface AppState {
 
 const root = document.querySelector<HTMLDivElement>("#app");
 const snapshotGuard = new SnapshotGuard();
+const busyTracker = new BusyTracker();
 const audioMixTimers: Partial<Record<AudioMixField, number>> = {};
 let wasDisconnected = true;
 
@@ -563,6 +566,15 @@ function debugTextSection(model: ReturnType<typeof buildUiModel>): HTMLElement {
   }
   for (const event of events) {
     const row = element("div", "debug-row");
+    const directionLabel =
+      event.direction_id === "microphone"
+        ? "Микрофон"
+        : event.direction_id === "speaker"
+          ? "Динамики"
+          : null;
+    if (directionLabel) {
+      row.append(detailBlock("Direction", directionLabel));
+    }
     row.append(
       detailBlock("Transcript", event.transcript),
       detailBlock("Translation", event.translation),
@@ -593,6 +605,16 @@ function commandButton(
   return button;
 }
 
+function clearPendingAudioMixTimers(): void {
+  for (const field of Object.keys(audioMixTimers) as AudioMixField[]) {
+    const timer = audioMixTimers[field];
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      delete audioMixTimers[field];
+    }
+  }
+}
+
 async function invokeAction(
   command: string | null,
   args: Record<string, unknown> | null | undefined,
@@ -601,8 +623,10 @@ async function invokeAction(
   if (!command) {
     return;
   }
+  clearPendingAudioMixTimers();
   const token = snapshotGuard.beginMutation();
-  state.busy = busyKey;
+  const busyToken = busyTracker.begin(busyKey);
+  state.busy = busyTracker.current;
   state.error = null;
   if (
     command === "translator_stop" ||
@@ -611,11 +635,9 @@ async function invokeAction(
     clearDebugText(command === "translator_stop" ? "session_stop" : undefined);
   }
   render();
-  let accepted = false;
   try {
     const snapshot = await invokeDaemon<RuntimeSnapshot>(command, args ?? undefined);
-    accepted = snapshotGuard.finishMutation(token);
-    if (!accepted) {
+    if (!snapshotGuard.finishMutation(token)) {
       return;
     }
     if (command === "translator_stop") {
@@ -626,15 +648,14 @@ async function invokeAction(
       void refreshDebugText();
     }
   } catch (error) {
-    accepted = snapshotGuard.finishMutation(token);
-    if (!accepted) {
+    if (!snapshotGuard.finishMutation(token)) {
       return;
     }
     state.error = safeErrorMessage(error);
     render();
   } finally {
-    if (accepted && state.busy === busyKey) {
-      state.busy = null;
+    if (busyTracker.finish(busyToken)) {
+      state.busy = busyTracker.current;
       render();
     }
   }
@@ -661,7 +682,7 @@ function flushAudioMixChange(field: AudioMixField, value: number): void {
 }
 
 async function invokeAudioMixChange(field: AudioMixField, value: number): Promise<void> {
-  if (!state.connected) {
+  if (!state.connected || state.busy !== null) {
     return;
   }
   const intent = currentAudioMixPatchIntent(field, value, state.snapshot);
@@ -897,19 +918,7 @@ function selectedRouteText(): string {
 }
 
 function providerHealthText(): string {
-  const preconditions = state.snapshot.self_test?.preconditions;
-  if (!preconditions) {
-    return state.connected ? "not probed" : "offline";
-  }
-  const outgoing = preconditions["outgoing_provider_ready"];
-  const incoming = preconditions["incoming_provider_ready"];
-  if (outgoing === true && incoming === true) {
-    return "ready";
-  }
-  if (outgoing === false || incoming === false) {
-    return "unavailable";
-  }
-  return "unknown";
+  return formatProviderHealth(state.connected, state.snapshot);
 }
 
 function graphSummary(): string {

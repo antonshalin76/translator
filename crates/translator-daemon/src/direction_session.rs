@@ -196,7 +196,6 @@ impl DirectionSession {
             direction_id: provider_direction(config.direction),
             target_language_code: config.target_language.clone(),
             echo_target_language: config.echo_target_language,
-            model_id: Some(config.model_id.clone()),
             input_format: provider_input_pcm_format(),
             output_format: provider_output_pcm_format(),
             debug_text_enabled: config.debug_text_enabled,

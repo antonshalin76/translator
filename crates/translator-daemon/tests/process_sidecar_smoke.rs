@@ -45,7 +45,6 @@ fn session_contract(session_id: Uuid, direction: AudioDirection) -> ProviderSess
         direction_id: direction,
         target_language_code,
         echo_target_language: false,
-        model_id: Some(DEFAULT_GEMINI_MODEL_ID.to_owned()),
         input_format: PcmFormat {
             sample_rate_hz: 16_000,
             channels: 1,
@@ -71,10 +70,7 @@ fn open_request(contract: &ProviderSessionContract) -> ProviderRequest {
                 schema_version: "translator.provider.open_session.v1".into(),
                 session_id: contract.session_id.to_string(),
                 provider_id: contract.provider_id.into(),
-                model_id: contract
-                    .model_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GEMINI_MODEL_ID.to_owned()),
+                model_id: DEFAULT_GEMINI_MODEL_ID.to_owned(),
                 direction_id: contract.direction_id.into(),
                 target_language_code: contract.target_language_code.as_str().to_owned(),
                 echo_target_language: contract.echo_target_language,

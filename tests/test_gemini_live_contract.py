@@ -5,6 +5,8 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
+import textwrap
 import tomllib
 import unittest
 from pathlib import Path
@@ -31,6 +33,86 @@ def _declared_env_keys(path: Path) -> set[str]:
 def _pep508_package_name(requirement: str) -> str:
     head = re.split(r"[<>=!~;\[\s]", requirement.strip(), maxsplit=1)[0]
     return re.sub(r"[-_.]+", "-", head).lower()
+
+
+def _extract_ci_steps(ci_path: Path) -> dict[str, dict[str, str]]:
+    """Parse `.github/workflows/ci.yml` jobs -> step name -> `run` script body."""
+    lines = ci_path.read_text(encoding="utf-8").splitlines()
+    jobs: dict[str, dict[str, str]] = {}
+    in_jobs = False
+    current_job: str | None = None
+    in_steps = False
+    current_step: str | None = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            current_job = None
+            in_steps = False
+            current_step = None
+            i += 1
+            continue
+        if not in_jobs:
+            i += 1
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current_job = stripped[:-1]
+            jobs[current_job] = {}
+            in_steps = False
+            current_step = None
+            i += 1
+            continue
+        if current_job is not None and indent == 4:
+            in_steps = stripped == "steps:"
+            current_step = None
+            i += 1
+            continue
+        if not (in_steps and current_job is not None):
+            i += 1
+            continue
+        if stripped.startswith("- name:"):
+            current_step = stripped.split(":", 1)[1].strip()
+            i += 1
+            continue
+        if current_step is not None and stripped.startswith("run:"):
+            rhs = stripped.split(":", 1)[1].strip()
+            if rhs in {"|", ">"}:
+                block_indent: int | None = None
+                body: list[str] = []
+                i += 1
+                while i < len(lines):
+                    nxt = lines[i]
+                    if nxt.strip() == "":
+                        body.append("")
+                        i += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                    if nxt_indent <= indent:
+                        break
+                    if block_indent is None:
+                        block_indent = nxt_indent
+                    body.append(nxt[block_indent:] if len(nxt) >= block_indent else nxt.lstrip(" "))
+                    i += 1
+                jobs[current_job][current_step] = "\n".join(body).strip()
+                continue
+            jobs[current_job][current_step] = rhs
+        i += 1
+    return jobs
+
+
+def _init_fixture_repo(repo_dir: Path, files: dict[str, str]) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    for rel, content in files.items():
+        target = repo_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
 
 
 class GeminiLiveContractTests(unittest.TestCase):
@@ -65,24 +147,62 @@ class GeminiLiveContractTests(unittest.TestCase):
             )
 
     def test_ci_scans_git_tracked_files_and_runs_gemini_tests(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("git ls-files -- '.env' '.env.*' ':(exclude).env.example'", ci)
-        self.assertIn("git grep -nI -E", ci)
-        self.assertIn("AIza[0-9A-Za-z_-]{35}", ci)
-        self.assertNotIn("--exclude='.env'", ci)
-        self.assertIn("uv run pytest", ci)
-        self.assertIn("tests.test_gemini_live_contract", ci)
-        self.assertNotIn("test_task11_openai_adapter_preflight", ci)
-        self.assertNotIn("test_translator_ui_compact_layout", ci)
+        jobs = _extract_ci_steps(ROOT / ".github/workflows/ci.yml")
+        scan_script = jobs["hygiene"]["Secret pattern scan"]
 
-        tracked_env = subprocess.run(
-            ["git", "ls-files", "--", ".env", ".env.*", ":(exclude).env.example"],
+        # 1. Scan script passes cleanly on the real translator repository
+        real_res = subprocess.run(
+            ["bash", "-c", scan_script],
             cwd=ROOT,
-            check=True,
             capture_output=True,
             text=True,
-        ).stdout.strip()
-        self.assertEqual(tracked_env, "")
+        )
+        self.assertEqual(real_res.returncode, 0, real_res.stderr or real_res.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 2. Clean repo with .env.example passes
+            clean_repo = tmp_path / "clean"
+            clean_repo.mkdir()
+            _init_fixture_repo(clean_repo, {".env.example": "GEMINI_API_KEY=\n"})
+            self.assertEqual(
+                subprocess.run(["bash", "-c", scan_script], cwd=clean_repo, capture_output=True).returncode,
+                0,
+            )
+
+            # 3. Tracked root .env fails
+            root_env_repo = tmp_path / "root-env"
+            root_env_repo.mkdir()
+            _init_fixture_repo(root_env_repo, {".env": "FOO=bar\n"})
+            self.assertNotEqual(
+                subprocess.run(["bash", "-c", scan_script], cwd=root_env_repo, capture_output=True).returncode,
+                0,
+            )
+
+            # 4. Tracked nested .env in subdirectory also fails
+            sub_env_repo = tmp_path / "sub-env"
+            sub_env_repo.mkdir()
+            _init_fixture_repo(sub_env_repo, {"sidecar/.env": "FOO=bar\n"})
+            self.assertNotEqual(
+                subprocess.run(["bash", "-c", scan_script], cwd=sub_env_repo, capture_output=True).returncode,
+                0,
+            )
+
+            # 5. Tracked synthetic Gemini API key fails
+            key_repo = tmp_path / "key-leak"
+            key_repo.mkdir()
+            _init_fixture_repo(key_repo, {"notes.txt": "GEMINI_API_KEY=AIza" + "A" * 35 + "\n"})
+            self.assertNotEqual(
+                subprocess.run(["bash", "-c", scan_script], cwd=key_repo, capture_output=True).returncode,
+                0,
+            )
+
+        self.assertIn("uv run pytest", jobs["python"]["Offline sidecar tests"])
+        contract_cmd = jobs["contract-docs"]["Run non-live repository checks"]
+        self.assertIn("tests.test_gemini_live_contract", contract_cmd)
+        self.assertNotIn("test_task11_openai_adapter_preflight", contract_cmd)
+        self.assertNotIn("test_translator_ui_compact_layout", contract_cmd)
 
     def test_sidecar_pyproject_uses_google_genai_without_local_ml_or_openai(self) -> None:
         pyproject = tomllib.loads((ROOT / "sidecar/pyproject.toml").read_text())

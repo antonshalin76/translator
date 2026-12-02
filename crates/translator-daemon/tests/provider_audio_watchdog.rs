@@ -1,4 +1,4 @@
-use translator_core::{DEFAULT_GEMINI_MODEL_ID, TargetLanguageCode};
+use translator_core::TargetLanguageCode;
 use translator_daemon::{
     MAX_RECEIVE_BUFFERED_MS, ProviderAudioWatchdog, ProviderStreamCoordinator, WatchdogError,
 };
@@ -32,7 +32,6 @@ fn provider_contract(session_id: Uuid, stream_id: Uuid) -> ProviderSessionContra
         direction_id: AudioDirection::Microphone,
         target_language_code: TargetLanguageCode::try_new("en").unwrap(),
         echo_target_language: false,
-        model_id: Some(DEFAULT_GEMINI_MODEL_ID.to_owned()),
         input_format: pcm_format(16_000),
         output_format: pcm_format(24_000),
         debug_text_enabled: false,

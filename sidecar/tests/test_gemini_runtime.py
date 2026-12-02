@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -741,5 +742,202 @@ def test_cancelled_open_session_and_invalid_frame_admission() -> None:
             CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
         )
         await provider2.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_config_reload_during_connect_triggers_follow_up_and_resets_cold_partial_audio() -> None:
+    async def run() -> None:
+        # Part 1: cold config_reload (resumption_handle is None) resets partial remainder PCM.
+        cold_flags: list[bool] = []
+        live_a = FakeLiveSession(
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x11" * 500))]
+                        )
+                    )
+                )
+            ]
+        )
+        live_b = FakeLiveSession(
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x22" * 960))]
+                        )
+                    )
+                )
+            ]
+        )
+
+        @asynccontextmanager
+        async def cold_factory(req, api_key, resumption_handle):
+            cold_flags.append(req.debug_text_enabled)
+            yield live_a if len(cold_flags) == 1 else live_b
+
+        cold_provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=cold_factory,
+        )
+        cold_req = make_open_request().model_copy(update={"debug_text_enabled": True})
+        cold_batches: list[tuple[object, ...]] = []
+
+        async def publish_cold(batch, commit):
+            cold_batches.append(batch)
+            commit()
+
+        await cold_provider.open_session(cold_req, publish_cold)
+        await asyncio.sleep(0.05)  # allow live_a to consume the 500-byte remainder
+        await cold_provider.update_debug_text(
+            UpdateDebugText(session_id=cold_req.session_id, enabled=False)
+        )
+        for _ in range(40):
+            if any(hasattr(e, "pcm") for b in cold_batches for e in b):
+                break
+            await asyncio.sleep(0.02)
+        assert cold_flags == [True, False]
+        cold_audio = [e for b in cold_batches for e in b if hasattr(e, "pcm")]
+        assert len(cold_audio) == 1
+        assert cold_audio[0].pcm == b"\x22" * 960
+        live_b.push(_STOP)
+        await cold_provider.close_session(
+            CloseProviderSession(session_id=cold_req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await cold_provider.wait_publications(cold_req.session_id)
+
+        # Part 2: toggle arriving mid-reconnect-handshake is not lost by config_reload_event.clear().
+        connect_flags: list[bool] = []
+        second_connect_entered = asyncio.Event()
+        release_second_connect = asyncio.Event()
+        live_1 = FakeLiveSession([ConnectionError("drop-1")])
+        live_2 = FakeLiveSession([])
+        live_3 = FakeLiveSession([])
+        sessions = [live_1, live_2, live_3]
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            connect_flags.append(req.debug_text_enabled)
+            idx = len(connect_flags)
+            if idx == 2:
+                second_connect_entered.set()
+                await release_second_connect.wait()
+            yield sessions[idx - 1]
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=2.0, reconnect_backoff_base_s=0.01),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+        )
+        req = make_open_request().model_copy(update={"debug_text_enabled": True})
+
+        async def publish(batch, commit):
+            commit()
+
+        await provider.open_session(req, publish)
+        await asyncio.wait_for(second_connect_entered.wait(), timeout=2.0)
+        await provider.update_debug_text(UpdateDebugText(session_id=req.session_id, enabled=False))
+        release_second_connect.set()
+
+        for _ in range(50):
+            if len(connect_flags) >= 3:
+                break
+            await asyncio.sleep(0.02)
+
+        assert connect_flags[:3] == [True, True, False]
+        live_3.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_close_session_interrupts_backoff_and_connecting_handshake() -> None:
+    async def run() -> None:
+        connect_gate = asyncio.Event()
+
+        @asynccontextmanager
+        async def hang_on_reconnect(req, api_key, resumption_handle):
+            if not connect_gate.is_set():
+                connect_gate.set()
+                yield FakeLiveSession([ConnectionError("drop")])
+            else:
+                await asyncio.sleep(10.0)
+                yield FakeLiveSession([])
+
+        # Case 1: close arrives during long reconnect backoff
+        provider1 = GeminiLiveProvider(
+            GeminiLiveConfig(
+                connect_timeout_s=10.0,
+                max_reconnect_attempts=3,
+                reconnect_backoff_base_s=5.0,
+            ),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=hang_on_reconnect,
+        )
+        req1 = make_open_request()
+        batches1: list[tuple[object, ...]] = []
+
+        async def publish1(batch, commit):
+            batches1.append(batch)
+            commit()
+
+        await provider1.open_session(req1, publish1)
+        await asyncio.sleep(0.05)  # now sleeping in 5s backoff
+        started = time.monotonic()
+        await provider1.close_session(
+            CloseProviderSession(session_id=req1.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        assert time.monotonic() - started < 0.5
+        closed1 = [e for b in batches1 for e in b if isinstance(e, ProviderSessionClosed)]
+        assert closed1[0].reason is SessionCloseReason.USER_STOP
+        await provider1.wait_publications(req1.session_id)
+
+        # Case 2: close arrives while reconnect ctx.__aenter__() is hanging
+        first_call = True
+        entered_second = asyncio.Event()
+
+        @asynccontextmanager
+        async def hang_after_first(req, api_key, resumption_handle):
+            nonlocal first_call
+            if first_call:
+                first_call = False
+                yield FakeLiveSession([ConnectionError("drop-immediately")])
+            else:
+                entered_second.set()
+                await asyncio.sleep(10.0)
+                yield FakeLiveSession([])
+
+        provider2 = GeminiLiveProvider(
+            GeminiLiveConfig(
+                connect_timeout_s=10.0,
+                max_reconnect_attempts=3,
+                reconnect_backoff_base_s=0.01,
+            ),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=hang_after_first,
+        )
+        req2 = make_open_request()
+        batches2: list[tuple[object, ...]] = []
+
+        async def publish2(batch, commit):
+            batches2.append(batch)
+            commit()
+
+        await provider2.open_session(req2, publish2)
+        await asyncio.wait_for(entered_second.wait(), timeout=2.0)
+        started2 = time.monotonic()
+        await provider2.close_session(
+            CloseProviderSession(session_id=req2.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        assert time.monotonic() - started2 < 0.5
+        closed2 = [e for b in batches2 for e in b if isinstance(e, ProviderSessionClosed)]
+        assert closed2[0].reason is SessionCloseReason.USER_STOP
+        await provider2.wait_publications(req2.session_id)
 
     asyncio.run(run())

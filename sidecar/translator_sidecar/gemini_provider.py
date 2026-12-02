@@ -12,7 +12,6 @@ from google.genai import types
 from .provider_contract import (
     DEFAULT_GEMINI_MODEL_ID,
     OpenProviderSession,
-    PcmFormat,
     ProviderAudioDelta,
     ProviderTranscriptDelta,
     ProviderTranslationDelta,
@@ -60,24 +59,6 @@ class GeminiLiveConfig:
             raise ValueError("max_reconnect_attempts must be non-negative")
         if self.connect_timeout_s <= 0:
             raise ValueError("connect_timeout_s must be positive")
-
-
-def gemini_input_pcm_format() -> PcmFormat:
-    return PcmFormat(
-        sample_rate_hz=GEMINI_INPUT_RATE_HZ,
-        channels=1,
-        sample_format=SampleFormat.S16LE,
-        frame_duration_ms=GEMINI_FRAME_DURATION_MS,
-    )
-
-
-def gemini_output_pcm_format() -> PcmFormat:
-    return PcmFormat(
-        sample_rate_hz=GEMINI_OUTPUT_RATE_HZ,
-        channels=1,
-        sample_format=SampleFormat.S16LE,
-        frame_duration_ms=GEMINI_FRAME_DURATION_MS,
-    )
 
 
 def build_live_connect_config(

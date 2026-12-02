@@ -73,10 +73,6 @@ pub fn canonical_supported_target_language(code: &str) -> Option<&'static str> {
         .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
 }
 
-pub fn is_valid_bcp47_target_code(code: &str) -> bool {
-    canonical_supported_target_language(code).is_some()
-}
-
 pub fn is_pinned_gemini_model_id(model_id: &str) -> bool {
     model_id == DEFAULT_GEMINI_MODEL_ID
 }

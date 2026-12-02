@@ -20,7 +20,6 @@ pub struct ProviderSessionContract {
     pub direction_id: AudioDirection,
     pub target_language_code: TargetLanguageCode,
     pub echo_target_language: bool,
-    pub model_id: Option<String>,
     pub input_format: PcmFormat,
     pub output_format: PcmFormat,
     pub debug_text_enabled: bool,
