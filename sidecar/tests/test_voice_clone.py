@@ -41,7 +41,6 @@ from translator_sidecar.provider_contract import (
 )
 from translator_sidecar import voice_clone_tts
 from translator_sidecar.voice_clone_tts import (
-    DEFAULT_TTS_HTTP_TIMEOUT_MS,
     TranslationSegmenter,
     extract_output_transcription,
     open_default_tts_stream_factory,
@@ -400,7 +399,7 @@ def test_open_default_tts_stream_factory_sets_timeout_and_closes_aio_client(monk
         "api_key": "fake-api-key",
         "http_options": {
             "api_version": "v1beta",
-            "timeout": DEFAULT_TTS_HTTP_TIMEOUT_MS,
+            "timeout": 15_000,
         },
     }
 

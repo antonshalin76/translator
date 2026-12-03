@@ -10,8 +10,7 @@ import pytest
 from translator_sidecar import __main__ as sidecar_main
 from translator_sidecar import voice_keepalive
 from translator_sidecar.voice_keepalive import (
-    DEFAULT_HTTP_TIMEOUT_MS,
-    KEEPALIVE_TTS_MODEL,
+    _load_dotenv_fallback,
     async_ensure_voice_keepalive,
     ensure_voice_keepalive,
     main,
@@ -85,7 +84,7 @@ def test_keepalive_renews_when_below_threshold_or_forced() -> None:
     assert result.renewed is True
     assert result.days_remaining == 365
     assert len(client.models.generate_calls) == 1
-    assert client.models.generate_calls[0]["model"] == KEEPALIVE_TTS_MODEL
+    assert client.models.generate_calls[0]["model"] == "gemini-3.8-flash-lite-tts"
     assert len(client.voices.get_calls) == 2
 
     forced_client = _FakeClient(["2027-12-03T00:00:00Z", "2027-12-04T00:00:00Z"])
@@ -201,8 +200,8 @@ def test_async_keepalive_sets_bounded_timeout_renews_and_closes_client(monkeypat
     assert created == {
         "api_key": "fake-api-key",
         "http_options": {
-            "api_version": voice_keepalive.GEMINI_API_VERSION,
-            "timeout": DEFAULT_HTTP_TIMEOUT_MS,
+            "api_version": "v1beta",
+            "timeout": 15_000,
         },
     }
     assert fake_client.aio.aclose_called is True
@@ -227,3 +226,50 @@ def test_startup_keepalive_cancellation_does_not_hang(monkeypatch) -> None:
             await asyncio.wait_for(task, timeout=0.2)
 
     asyncio.run(run())
+
+
+def test_keepalive_dotenv_fallback_honors_explicit_empty_env_override(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    import os
+
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text(
+        "GEMINI_API_KEY=fake-key-from-dotenv\nVOICE_ID=voice_from_dotenv\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("VOICE_ID", "")
+    _load_dotenv_fallback(env_path=dotenv_file)
+    assert os.environ["GEMINI_API_KEY"] == "fake-key-from-dotenv"
+    assert os.environ["VOICE_ID"] == ""
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("VOICE_ID", raising=False)
+    _load_dotenv_fallback(env_path=dotenv_file)
+    assert os.environ["GEMINI_API_KEY"] == "fake-key-from-dotenv"
+    assert os.environ["VOICE_ID"] == "voice_from_dotenv"
+
+    called = False
+
+    def _unexpected_client(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("genai.Client should not be constructed when VOICE_ID=''")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key-from-env")
+    monkeypatch.setenv("VOICE_ID", "")
+    monkeypatch.setattr(voice_keepalive.genai, "Client", _unexpected_client)
+    rc = main([])
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    assert called is False
+    assert json.loads(captured.out) == {
+        "event": "voice_keepalive",
+        "status": "skipped_unconfigured",
+        "days_remaining": None,
+        "expire_time": None,
+        "renewed": False,
+    }

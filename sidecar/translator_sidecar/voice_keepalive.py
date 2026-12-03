@@ -245,21 +245,21 @@ async def async_ensure_voice_keepalive(
                 await active_client.aio.aclose()
 
 
-def _load_dotenv_fallback() -> None:
+def _load_dotenv_fallback(env_path: Path | None = None) -> None:
     """Populate missing GEMINI_API_KEY / VOICE_ID from repo .env for direct CLI runs."""
     needed = {DEFAULT_API_KEY_ENV, DEFAULT_VOICE_ID_ENV}
-    if all(os.environ.get(key, "").strip() for key in needed):
+    if all(key in os.environ for key in needed):
         return
-    env_path = Path(__file__).resolve().parents[2] / ".env"
-    if not env_path.is_file():
+    resolved_path = env_path if env_path is not None else Path(__file__).resolve().parents[2] / ".env"
+    if not resolved_path.is_file():
         return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in resolved_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
-        if key not in needed or os.environ.get(key, "").strip():
+        if key not in needed or key in os.environ:
             continue
         cleaned = value.strip()
         if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
