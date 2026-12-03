@@ -176,6 +176,9 @@ class GeminiLiveContractTests(unittest.TestCase):
             "systemd/translator-voice-keepalive.service",
         ):
             unit_text = (ROOT / rel).read_text(encoding="utf-8")
+            unit_entries = _parse_systemd_section_entries(unit_text, "Unit")
+            for key, value in unit_entries:
+                self.assertNotIn("network-online.target", value.lower(), f"{rel} [{key}]")
             entries = _parse_systemd_section_entries(unit_text, "Service")
             self.assertGreater(len(entries), 0)
             self.assertIn(("EnvironmentFile", "-%h/Source/translator/.env"), entries)

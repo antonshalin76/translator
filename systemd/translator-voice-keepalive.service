@@ -1,8 +1,6 @@
 [Unit]
 Description=Extend Gemini stored replicated voice retention TTL
 Documentation=file:%h/.local/share/doc/translator/
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=oneshot

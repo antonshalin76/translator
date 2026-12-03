@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ from .gemini_provider import GEMINI_API_VERSION, classify_gemini_error
 DEFAULT_VOICE_ID_ENV = "VOICE_ID"
 DEFAULT_API_KEY_ENV = "GEMINI_API_KEY"
 DEFAULT_KEEPALIVE_THRESHOLD_DAYS = 90
+DEFAULT_HTTP_TIMEOUT_MS = 15_000
 KEEPALIVE_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 KEEPALIVE_PROMPT = "ok"
 
@@ -71,41 +73,32 @@ def _format_expire_time(expire_dt: datetime | None, raw: Any) -> str | None:
     return None
 
 
-def ensure_voice_keepalive(
-    api_key: str,
-    voice_id: str,
-    *,
-    threshold_days: int = DEFAULT_KEEPALIVE_THRESHOLD_DAYS,
-    force: bool = False,
-    client: Any | None = None,
-    now: datetime | None = None,
-) -> VoiceKeepaliveResult:
-    """Extend Gemini stored replicated voice TTL when fewer than threshold_days remain."""
-    if threshold_days < 1:
-        raise ValueError("threshold_days must be at least 1")
-    clean_api_key = api_key.strip()
-    clean_voice_id = voice_id.strip()
-    if not clean_api_key or not clean_voice_id:
-        return VoiceKeepaliveResult(
-            status="skipped_unconfigured",
-            days_remaining=None,
-            expire_time=None,
-            renewed=False,
-        )
-
-    active_client = client or genai.Client(
-        api_key=clean_api_key,
-        http_options={"api_version": GEMINI_API_VERSION},
-    )
+def _normalize_now(now: datetime | None) -> datetime:
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
-        current_time = current_time.replace(tzinfo=timezone.utc)
+        return current_time.replace(tzinfo=timezone.utc)
+    return current_time
 
-    voice_info = active_client.voices.get(clean_voice_id)
+
+def _build_keepalive_config(voice_id: str) -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(voice=voice_id)
+        ),
+    )
+
+
+def _evaluate_healthy_result(
+    voice_info: Any,
+    current_time: datetime,
+    *,
+    threshold_days: int,
+    force: bool,
+) -> VoiceKeepaliveResult | None:
     raw_expire = getattr(voice_info, "expire_time", None)
     expire_dt = _parse_expire_time(raw_expire)
     days_remaining = _days_until(expire_dt, current_time)
-
     if not force and days_remaining is not None and days_remaining >= threshold_days:
         return VoiceKeepaliveResult(
             status="healthy",
@@ -113,18 +106,10 @@ def ensure_voice_keepalive(
             expire_time=_format_expire_time(expire_dt, raw_expire),
             renewed=False,
         )
+    return None
 
-    active_client.models.generate_content(
-        model=KEEPALIVE_TTS_MODEL,
-        contents=KEEPALIVE_PROMPT,
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(voice=clean_voice_id)
-            ),
-        ),
-    )
-    refreshed = active_client.voices.get(clean_voice_id)
+
+def _build_renewed_result(refreshed: Any, current_time: datetime) -> VoiceKeepaliveResult:
     refreshed_raw_expire = getattr(refreshed, "expire_time", None)
     refreshed_expire_dt = _parse_expire_time(refreshed_raw_expire)
     return VoiceKeepaliveResult(
@@ -133,6 +118,131 @@ def ensure_voice_keepalive(
         expire_time=_format_expire_time(refreshed_expire_dt, refreshed_raw_expire),
         renewed=True,
     )
+
+
+def _validate_keepalive_args(
+    api_key: str,
+    voice_id: str,
+    *,
+    threshold_days: int,
+    timeout_ms: int,
+) -> tuple[str, str]:
+    if threshold_days < 1:
+        raise ValueError("threshold_days must be at least 1")
+    if timeout_ms < 1:
+        raise ValueError("timeout_ms must be at least 1")
+    return api_key.strip(), voice_id.strip()
+
+
+def _new_keepalive_client(api_key: str, *, timeout_ms: int) -> genai.Client:
+    return genai.Client(
+        api_key=api_key,
+        http_options={"api_version": GEMINI_API_VERSION, "timeout": timeout_ms},
+    )
+
+
+def ensure_voice_keepalive(
+    api_key: str,
+    voice_id: str,
+    *,
+    threshold_days: int = DEFAULT_KEEPALIVE_THRESHOLD_DAYS,
+    force: bool = False,
+    timeout_ms: int = DEFAULT_HTTP_TIMEOUT_MS,
+    client: Any | None = None,
+    now: datetime | None = None,
+) -> VoiceKeepaliveResult:
+    """Extend Gemini stored replicated voice TTL when fewer than threshold_days remain."""
+    clean_api_key, clean_voice_id = _validate_keepalive_args(
+        api_key,
+        voice_id,
+        threshold_days=threshold_days,
+        timeout_ms=timeout_ms,
+    )
+    if not clean_api_key or not clean_voice_id:
+        return VoiceKeepaliveResult(
+            status="skipped_unconfigured",
+            days_remaining=None,
+            expire_time=None,
+            renewed=False,
+        )
+
+    owns_client = client is None
+    active_client = client or _new_keepalive_client(clean_api_key, timeout_ms=timeout_ms)
+    current_time = _normalize_now(now)
+    try:
+        voice_info = active_client.voices.get(clean_voice_id)
+        healthy = _evaluate_healthy_result(
+            voice_info,
+            current_time,
+            threshold_days=threshold_days,
+            force=force,
+        )
+        if healthy is not None:
+            return healthy
+
+        active_client.models.generate_content(
+            model=KEEPALIVE_TTS_MODEL,
+            contents=KEEPALIVE_PROMPT,
+            config=_build_keepalive_config(clean_voice_id),
+        )
+        refreshed = active_client.voices.get(clean_voice_id)
+        return _build_renewed_result(refreshed, current_time)
+    finally:
+        if owns_client:
+            with contextlib.suppress(Exception):
+                active_client.close()
+
+
+async def async_ensure_voice_keepalive(
+    api_key: str,
+    voice_id: str,
+    *,
+    threshold_days: int = DEFAULT_KEEPALIVE_THRESHOLD_DAYS,
+    force: bool = False,
+    timeout_ms: int = DEFAULT_HTTP_TIMEOUT_MS,
+    client: Any | None = None,
+    now: datetime | None = None,
+) -> VoiceKeepaliveResult:
+    """Async counterpart of ensure_voice_keepalive using native cancellable asyncio I/O."""
+    clean_api_key, clean_voice_id = _validate_keepalive_args(
+        api_key,
+        voice_id,
+        threshold_days=threshold_days,
+        timeout_ms=timeout_ms,
+    )
+    if not clean_api_key or not clean_voice_id:
+        return VoiceKeepaliveResult(
+            status="skipped_unconfigured",
+            days_remaining=None,
+            expire_time=None,
+            renewed=False,
+        )
+
+    owns_client = client is None
+    active_client = client or _new_keepalive_client(clean_api_key, timeout_ms=timeout_ms)
+    current_time = _normalize_now(now)
+    try:
+        voice_info = await active_client.aio.voices.get(clean_voice_id)
+        healthy = _evaluate_healthy_result(
+            voice_info,
+            current_time,
+            threshold_days=threshold_days,
+            force=force,
+        )
+        if healthy is not None:
+            return healthy
+
+        await active_client.aio.models.generate_content(
+            model=KEEPALIVE_TTS_MODEL,
+            contents=KEEPALIVE_PROMPT,
+            config=_build_keepalive_config(clean_voice_id),
+        )
+        refreshed = await active_client.aio.voices.get(clean_voice_id)
+        return _build_renewed_result(refreshed, current_time)
+    finally:
+        if owns_client:
+            with contextlib.suppress(Exception):
+                await active_client.aio.aclose()
 
 
 def _load_dotenv_fallback() -> None:

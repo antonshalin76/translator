@@ -1487,10 +1487,35 @@ fn is_call_like(
     })
 }
 
+fn canonical_app_binary(application: AllowedApplication, process_binary: &str) -> String {
+    let binary = process_binary.trim().to_ascii_lowercase();
+    let live_binary = binary.strip_suffix(" (deleted)").unwrap_or(&binary);
+    if live_binary.is_empty() {
+        return match application {
+            AllowedApplication::Telegram => "telegram".to_owned(),
+            AllowedApplication::Firefox => "firefox".to_owned(),
+            AllowedApplication::Chromium => "chromium".to_owned(),
+            AllowedApplication::Chrome => "chrome".to_owned(),
+            AllowedApplication::Zoom => "zoom".to_owned(),
+            AllowedApplication::SyntheticValidation => String::new(),
+        };
+    }
+    match application {
+        AllowedApplication::Telegram if live_binary.contains("telegram") => "telegram".to_owned(),
+        AllowedApplication::Chrome if matches!(live_binary, "google-chrome" | "chrome") => {
+            "chrome".to_owned()
+        }
+        AllowedApplication::Zoom if matches!(live_binary, "zoom" | "zoomwebviewhost") => {
+            "zoom".to_owned()
+        }
+        _ => live_binary.to_owned(),
+    }
+}
+
 fn stable_app_key(application: AllowedApplication, process_binary: &str) -> String {
     format!(
         "{application:?}:{}",
-        process_binary.trim().to_ascii_lowercase()
+        canonical_app_binary(application, process_binary)
     )
 }
 

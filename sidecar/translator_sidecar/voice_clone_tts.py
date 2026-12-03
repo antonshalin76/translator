@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from google import genai
@@ -11,6 +13,11 @@ from google.genai import types
 _SENTENCE_ENDINGS = frozenset(".!?。！？")
 _CLOSING_PUNCTUATION = frozenset(".!?。！？\"')]}»”’")
 _CLAUSE_SEPARATORS = (",", ";", ":", "—", "–", " ")
+DEFAULT_TTS_HTTP_TIMEOUT_MS = 15_000
+
+
+def _has_speakable_text(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
 
 
 class TranslationSegmenter:
@@ -23,7 +30,7 @@ class TranslationSegmenter:
         self._buffer = ""
 
     def has_buffered_text(self) -> bool:
-        return bool(self._buffer.strip())
+        return _has_speakable_text(self._buffer)
 
     def clear(self) -> None:
         self._buffer = ""
@@ -39,14 +46,14 @@ class TranslationSegmenter:
                 break
             chunk = self._buffer[:split_idx].strip()
             self._buffer = self._buffer[split_idx:].lstrip()
-            if chunk:
+            if _has_speakable_text(chunk):
                 segments.append(chunk)
         return segments
 
     def flush(self) -> str | None:
         chunk = self._buffer.strip()
         self._buffer = ""
-        return chunk or None
+        return chunk if _has_speakable_text(chunk) else None
 
     def _find_split_index(self) -> int | None:
         buf = self._buffer
@@ -116,15 +123,19 @@ async def stream_voice_clone_tts(
                     yield bytes(data)
 
 
-def make_default_tts_stream_factory(
+@asynccontextmanager
+async def open_default_tts_stream_factory(
     *,
     api_key: str,
     api_version: str,
-) -> TtsStreamFactory:
-    """Create a session-scoped TTS streamer reusing one genai.Client."""
+    timeout_ms: int = DEFAULT_TTS_HTTP_TIMEOUT_MS,
+) -> AsyncIterator[TtsStreamFactory]:
+    """Yield a session-scoped TTS streamer reusing one bounded-timeout genai.Client."""
+    if timeout_ms < 1:
+        raise ValueError("timeout_ms must be at least 1")
     client = genai.Client(
         api_key=api_key,
-        http_options={"api_version": api_version},
+        http_options={"api_version": api_version, "timeout": timeout_ms},
     )
 
     async def _stream(
@@ -141,4 +152,8 @@ def make_default_tts_stream_factory(
         ):
             yield pcm_chunk
 
-    return _stream
+    try:
+        yield _stream
+    finally:
+        with contextlib.suppress(Exception):
+            await client.aio.aclose()

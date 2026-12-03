@@ -15,7 +15,7 @@ from uuid import UUID
 from .gemini_provider import GeminiLiveConfig, classify_gemini_error
 from .gemini_runtime import GeminiLiveProvider
 from .grpc_server import ProviderGrpcServer, SidecarServerConfig
-from .voice_keepalive import DEFAULT_VOICE_ID_ENV, ensure_voice_keepalive
+from .voice_keepalive import DEFAULT_VOICE_ID_ENV, async_ensure_voice_keepalive
 
 
 def _required_environment(name: str) -> str:
@@ -43,7 +43,7 @@ async def _run_startup_keepalive() -> None:
     if not api_key or not voice_id:
         return
     try:
-        result = await asyncio.to_thread(ensure_voice_keepalive, api_key, voice_id)
+        result = await async_ensure_voice_keepalive(api_key, voice_id)
         print(json.dumps(result.to_safe_dict()), file=sys.stderr, flush=True)
     except Exception as exc:
         print(

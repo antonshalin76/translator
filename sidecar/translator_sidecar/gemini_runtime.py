@@ -61,7 +61,7 @@ from .voice_clone_tts import (
     TranslationSegmenter,
     TtsStreamFactory,
     extract_output_transcription,
-    make_default_tts_stream_factory,
+    open_default_tts_stream_factory,
 )
 
 PublishEvents = Callable[[tuple[object, ...], Callable[[], None]], Any]
@@ -105,6 +105,10 @@ class _GeminiSession:
     pinned_stream_id: UUID | None = None
     pinned_utterance_id: UUID | None = None
     runner_task: asyncio.Task[None] | None = None
+    tts_queue: asyncio.Queue[_TtsSegment] | None = None
+    tts_worker_task: asyncio.Task[None] | None = None
+    tts_error: BaseException | None = None
+    tts_failed_event: asyncio.Event = field(default_factory=asyncio.Event)
     committed_audio_sequence: int = 0
     close_requested: bool = False
     close_requested_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -185,6 +189,11 @@ class GeminiLiveProvider:
             voice_clone_enabled=request.voice_clone_enabled,
             voice_clone_tts_model=request.voice_clone_tts_model,
             voice_id=voice_id,
+            tts_queue=(
+                asyncio.Queue(maxsize=self._config.voice_clone_queue_max_segments)
+                if request.voice_clone_enabled
+                else None
+            ),
         )
         session.mapper = GeminiEventMapper(
             request,
@@ -388,6 +397,12 @@ class GeminiLiveProvider:
                                 session,
                                 (self._health(session, ProviderState.READY),),
                             )
+                    if session.voice_clone_enabled:
+                        self._raise_if_tts_failed(session)
+                        if session.tts_worker_task is None or session.tts_worker_task.done():
+                            session.tts_worker_task = asyncio.create_task(
+                                self._tts_worker(session)
+                            )
                     go_away, config_reload, healthy_traffic = (
                         await self._run_live_connection(
                             session,
@@ -399,11 +414,11 @@ class GeminiLiveProvider:
                     if session.close_requested:
                         break
                     if config_reload:
-                        if session.mapper is not None:
+                        if session.mapper is not None and not session.voice_clone_enabled:
                             session.mapper.reset_partial_audio()
                         continue
                     if go_away:
-                        if session.mapper is not None:
+                        if session.mapper is not None and not session.voice_clone_enabled:
                             session.mapper.reset_partial_audio()
                         async with session.publish_lock:
                             await self._publish_events(
@@ -429,6 +444,7 @@ class GeminiLiveProvider:
                         SafeErrorCode.PROVIDER_AUTH_FAILED,
                         SafeErrorCode.UNSUPPORTED_LANGUAGE,
                     }:
+                        await self._stop_tts_worker(session)
                         await self._publish_error(session, code, retryable=False)
                         await self._publish_closed(
                             session,
@@ -437,13 +453,14 @@ class GeminiLiveProvider:
                         return
                     fault_attempts += 1
                     if fault_attempts > self._config.max_reconnect_attempts:
+                        await self._stop_tts_worker(session)
                         await self._publish_error(session, code, retryable=True)
                         await self._publish_closed(
                             session,
                             SessionCloseReason.PROVIDER_FAILURE,
                         )
                         return
-                    if session.mapper is not None:
+                    if session.mapper is not None and not session.voice_clone_enabled:
                         session.mapper.reset_partial_audio()
                     async with session.publish_lock:
                         await self._publish_events(
@@ -468,14 +485,145 @@ class GeminiLiveProvider:
                     if entered:
                         await ctx.__aexit__(None, None, None)
 
+            await self._stop_tts_worker(session)
             await self._publish_closed(
                 session,
                 session.requested_close_reason or SessionCloseReason.USER_STOP,
             )
         finally:
+            await self._stop_tts_worker(session)
             session.closed = True
             session.ready_event.set()
             session.closed_event.set()
+
+    def _enqueue_tts_segment(self, session: _GeminiSession, text: str) -> None:
+        tts_queue = session.tts_queue
+        if tts_queue is None or not text:
+            return
+        segment = _TtsSegment(
+            text=text,
+            stream_id=session.stream_id,
+            utterance_id=session.utterance_id,
+        )
+        try:
+            tts_queue.put_nowait(segment)
+        except asyncio.QueueFull:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                tts_queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                tts_queue.put_nowait(segment)
+
+    @staticmethod
+    def _raise_if_tts_failed(session: _GeminiSession) -> None:
+        if not session.tts_failed_event.is_set():
+            return
+        exc = session.tts_error
+        session.tts_error = None
+        session.tts_failed_event.clear()
+        if exc is not None:
+            raise exc
+
+    async def _stop_tts_worker(self, session: _GeminiSession) -> None:
+        task = session.tts_worker_task
+        session.tts_worker_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def _publish_batch_events(
+        self,
+        session: _GeminiSession,
+        events: tuple[object, ...],
+    ) -> None:
+        step = self._config.publish_batch_frames
+        for offset in range(0, len(events), step):
+            chunk = events[offset : offset + step]
+            audio_events = [
+                item
+                for item in chunk
+                if isinstance(item, ProviderAudioDelta)
+            ]
+            next_audio_seq = (
+                audio_events[-1].sequence + 1 if audio_events else None
+            )
+
+            def _advance_committed_audio(
+                seq: int | None = next_audio_seq,
+            ) -> None:
+                if seq is not None:
+                    session.committed_audio_sequence = seq
+
+            await self._publish_events(
+                session,
+                chunk,
+                on_commit=_advance_committed_audio,
+            )
+
+    async def _tts_worker(self, session: _GeminiSession) -> None:
+        tts_queue = session.tts_queue
+        mapper = session.mapper
+        assert tts_queue is not None
+        assert mapper is not None
+        assert session.voice_id is not None
+        factory_ctx = (
+            contextlib.nullcontext(self._tts_stream_factory)
+            if self._tts_stream_factory is not None
+            else open_default_tts_stream_factory(
+                api_key=session.api_key,
+                api_version=self._config.api_version,
+            )
+        )
+        try:
+            async with factory_ctx as stream_factory:
+                while not session.close_requested:
+                    segment = await tts_queue.get()
+                    if session.close_requested:
+                        return
+                    async for raw_pcm in stream_factory(
+                        segment.text,
+                        session.voice_clone_tts_model,
+                        session.voice_id,
+                        session.api_key,
+                    ):
+                        if session.close_requested:
+                            return
+                        if not raw_pcm:
+                            continue
+                        async with session.publish_lock:
+                            if session.closed_published or session.close_requested:
+                                return
+                            audio_events = mapper.slice_pcm(
+                                raw_pcm,
+                                stream_id=segment.stream_id,
+                                utterance_id=segment.utterance_id,
+                                now_ns=self._now_ns(),
+                            )
+                            if audio_events:
+                                await self._publish_batch_events(session, audio_events)
+                    if not session.close_requested:
+                        async with session.publish_lock:
+                            if session.closed_published or session.close_requested:
+                                return
+                            tail_events = mapper.slice_pcm(
+                                b"",
+                                stream_id=segment.stream_id,
+                                utterance_id=segment.utterance_id,
+                                now_ns=self._now_ns(),
+                                pad_final=True,
+                            )
+                            if tail_events:
+                                await self._publish_batch_events(session, tail_events)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not session.close_requested:
+                session.tts_error = exc
+                session.tts_failed_event.set()
+        finally:
+            mapper.reset_partial_audio()
+            mapper.rollback_audio_sequence(session.committed_audio_sequence)
 
     async def _run_live_connection(
         self,
@@ -487,11 +635,6 @@ class GeminiLiveProvider:
         healthy_traffic = False
         stop_connection = asyncio.Event()
         loop = asyncio.get_running_loop()
-        tts_queue: asyncio.Queue[_TtsSegment] | None = (
-            asyncio.Queue(maxsize=self._config.voice_clone_queue_max_segments)
-            if session.voice_clone_enabled
-            else None
-        )
         segmenter = TranslationSegmenter() if session.voice_clone_enabled else None
         idle_timer: asyncio.TimerHandle | None = None
 
@@ -501,22 +644,6 @@ class GeminiLiveProvider:
                 idle_timer.cancel()
                 idle_timer = None
 
-        def enqueue_tts_segment(text: str) -> None:
-            if tts_queue is None or not text:
-                return
-            segment = _TtsSegment(
-                text=text,
-                stream_id=session.stream_id,
-                utterance_id=session.utterance_id,
-            )
-            try:
-                tts_queue.put_nowait(segment)
-            except asyncio.QueueFull:
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    tts_queue.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    tts_queue.put_nowait(segment)
-
         def on_idle_flush() -> None:
             nonlocal idle_timer
             idle_timer = None
@@ -524,7 +651,7 @@ class GeminiLiveProvider:
                 return
             flushed = segmenter.flush()
             if flushed:
-                enqueue_tts_segment(flushed)
+                self._enqueue_tts_segment(session, flushed)
 
         def arm_idle_timer() -> None:
             nonlocal idle_timer
@@ -538,34 +665,6 @@ class GeminiLiveProvider:
                 idle_timer = loop.call_later(
                     self._config.voice_clone_idle_flush_ms / 1000.0,
                     on_idle_flush,
-                )
-
-        async def publish_batch_events(
-            session_obj: _GeminiSession,
-            events: tuple[object, ...],
-        ) -> None:
-            step = self._config.publish_batch_frames
-            for offset in range(0, len(events), step):
-                chunk = events[offset : offset + step]
-                audio_events = [
-                    item
-                    for item in chunk
-                    if isinstance(item, ProviderAudioDelta)
-                ]
-                next_audio_seq = (
-                    audio_events[-1].sequence + 1 if audio_events else None
-                )
-
-                def _advance_committed_audio(
-                    seq: int | None = next_audio_seq,
-                ) -> None:
-                    if seq is not None:
-                        session_obj.committed_audio_sequence = seq
-
-                await self._publish_events(
-                    session_obj,
-                    chunk,
-                    on_commit=_advance_committed_audio,
                 )
 
         async def send_pending() -> None:
@@ -629,13 +728,13 @@ class GeminiLiveProvider:
                             healthy_traffic = True
                             cancel_idle_timer()
                             for seg in segmenter.push(out_text):
-                                enqueue_tts_segment(seg)
+                                self._enqueue_tts_segment(session, seg)
                             arm_idle_timer()
                         if out_finished or _is_interaction_complete(server_content) or go_away_seen:
                             cancel_idle_timer()
                             flushed = segmenter.flush()
                             if flushed:
-                                enqueue_tts_segment(flushed)
+                                self._enqueue_tts_segment(session, flushed)
                         if session.debug_text_enabled:
                             async with session.publish_lock:
                                 mapped = mapper.map_message(
@@ -648,7 +747,7 @@ class GeminiLiveProvider:
                                 )
                                 if mapped:
                                     healthy_traffic = True
-                                    await publish_batch_events(session, mapped)
+                                    await self._publish_batch_events(session, mapped)
                     else:
                         async with session.publish_lock:
                             mapped = mapper.map_message(
@@ -660,7 +759,7 @@ class GeminiLiveProvider:
                             )
                             if mapped:
                                 healthy_traffic = True
-                                await publish_batch_events(session, mapped)
+                                await self._publish_batch_events(session, mapped)
 
                     if go_away_seen:
                         return
@@ -669,64 +768,21 @@ class GeminiLiveProvider:
                 if not yielded_any or not interaction_complete:
                     return
 
-        async def tts_worker() -> None:
-            nonlocal healthy_traffic
-            assert tts_queue is not None
-            assert session.voice_id is not None
-            mapper = session.mapper
-            assert mapper is not None
-            stream_factory = self._tts_stream_factory or make_default_tts_stream_factory(
-                api_key=session.api_key,
-                api_version=self._config.api_version,
-            )
-            while not session.close_requested and not stop_connection.is_set():
-                segment = await tts_queue.get()
-                if session.close_requested or stop_connection.is_set():
-                    return
-                async for raw_pcm in stream_factory(
-                    segment.text,
-                    session.voice_clone_tts_model,
-                    session.voice_id,
-                    session.api_key,
-                ):
-                    if session.close_requested or stop_connection.is_set():
-                        return
-                    if not raw_pcm:
-                        continue
-                    async with session.publish_lock:
-                        audio_events = mapper.slice_pcm(
-                            raw_pcm,
-                            stream_id=segment.stream_id,
-                            utterance_id=segment.utterance_id,
-                            now_ns=self._now_ns(),
-                        )
-                        if audio_events:
-                            healthy_traffic = True
-                            await publish_batch_events(session, audio_events)
-                if not session.close_requested and not stop_connection.is_set():
-                    async with session.publish_lock:
-                        tail_events = mapper.slice_pcm(
-                            b"",
-                            stream_id=segment.stream_id,
-                            utterance_id=segment.utterance_id,
-                            now_ns=self._now_ns(),
-                            pad_final=True,
-                        )
-                        if tail_events:
-                            healthy_traffic = True
-                            await publish_batch_events(session, tail_events)
-
         async def watch_reload() -> None:
             nonlocal config_reload_seen
             await session.config_reload_event.wait()
             config_reload_seen = True
+
+        async def watch_tts_failure() -> None:
+            await session.tts_failed_event.wait()
+            self._raise_if_tts_failed(session)
 
         send_task = asyncio.create_task(sender())
         recv_task = asyncio.create_task(receiver())
         reload_task = asyncio.create_task(watch_reload())
         tasks: list[asyncio.Task[None]] = [send_task, recv_task, reload_task]
         if session.voice_clone_enabled:
-            tasks.append(asyncio.create_task(tts_worker()))
+            tasks.append(asyncio.create_task(watch_tts_failure()))
         try:
             done, pending = await asyncio.wait(
                 tasks,
@@ -745,12 +801,16 @@ class GeminiLiveProvider:
             stop_connection.set()
             cancel_idle_timer()
             if segmenter is not None:
+                if not session.close_requested:
+                    flushed = segmenter.flush()
+                    if flushed:
+                        self._enqueue_tts_segment(session, flushed)
                 segmenter.clear()
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if session.mapper is not None:
+            if session.mapper is not None and not session.voice_clone_enabled:
                 session.mapper.rollback_audio_sequence(session.committed_audio_sequence)
 
         return go_away_seen, config_reload_seen, healthy_traffic

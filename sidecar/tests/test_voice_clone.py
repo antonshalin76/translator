@@ -27,17 +27,24 @@ from translator_sidecar.provider_contract import (
     CloseRequestReason,
     OpenProviderSession,
     PcmFormat,
+    PrivacySafeProviderError,
     ProviderAudioDelta,
     ProviderSessionClosed,
+    ProviderState,
     ProviderTranscriptDelta,
     ProviderTranslationDelta,
     ProviderId,
+    SafeErrorCode,
     SampleFormat,
+    SessionCloseReason,
     UpdateDebugText,
 )
+from translator_sidecar import voice_clone_tts
 from translator_sidecar.voice_clone_tts import (
+    DEFAULT_TTS_HTTP_TIMEOUT_MS,
     TranslationSegmenter,
     extract_output_transcription,
+    open_default_tts_stream_factory,
 )
 
 
@@ -92,7 +99,13 @@ def test_translation_segmenter_handles_incremental_sentences_decimals_and_caps()
     assert segmenter.push("Wait...\nMore.") == ["Wait...", "More."]
     assert segmenter.push("Line one\nLine two") == ["Line one"]
     assert segmenter.flush() == "Line two"
-    assert segmenter.push("。") == ["。"]
+    assert segmenter.push("Hello.") == ["Hello."]
+    assert segmenter.push("..") == []
+    assert segmenter.push('"') == []
+    assert segmenter.push("。") == []
+    assert not segmenter.has_buffered_text()
+    assert segmenter.flush() is None
+    assert segmenter.push("Привет! 你好。") == ["Привет!", "你好。"]
     segmenter.clear()
     assert segmenter.flush() is None
 
@@ -352,5 +365,205 @@ def test_voice_clone_debug_text_and_tts_keep_event_sequences_monotonic() -> None
         assert any(isinstance(ev, ProviderAudioDelta) for ev in published)
         sequences = [getattr(ev, "event_sequence") for ev in published]
         assert sequences == sorted(sequences) and len(sequences) == len(set(sequences))
+
+    asyncio.run(run())
+
+
+def test_open_default_tts_stream_factory_sets_timeout_and_closes_aio_client(monkeypatch) -> None:
+    created: dict[str, object] = {}
+    closed_called = False
+
+    class _FakeAio:
+        async def aclose(self) -> None:
+            nonlocal closed_called
+            closed_called = True
+
+    class _FakeGenaiClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, object]) -> None:
+            created["api_key"] = api_key
+            created["http_options"] = http_options
+            self.aio = _FakeAio()
+
+    monkeypatch.setattr(voice_clone_tts.genai, "Client", _FakeGenaiClient)
+
+    async def run() -> None:
+        async with open_default_tts_stream_factory(
+            api_key="fake-api-key",
+            api_version="v1beta",
+        ) as factory:
+            assert callable(factory)
+            assert not closed_called
+        assert closed_called
+
+    asyncio.run(run())
+    assert created == {
+        "api_key": "fake-api-key",
+        "http_options": {
+            "api_version": "v1beta",
+            "timeout": DEFAULT_TTS_HTTP_TIMEOUT_MS,
+        },
+    }
+
+
+def test_voice_clone_go_away_preserves_flushed_tts_across_reconnect() -> None:
+    async def run() -> None:
+        conn_index = 0
+        resumption_handles: list[str | None] = []
+        keep_open_conn2 = asyncio.Event()
+        second_tts_done = asyncio.Event()
+
+        class _ConnectionSession:
+            def __init__(self, messages: list[Any], *, wait_event: asyncio.Event | None) -> None:
+                self._messages = messages
+                self._wait_event = wait_event
+
+            async def send_realtime_input(self, *, audio: Any) -> None:
+                return None
+
+            async def receive(self) -> AsyncIterator[Any]:
+                for msg in self._messages:
+                    await asyncio.sleep(0.01)
+                    yield msg
+                if self._wait_event is not None:
+                    await self._wait_event.wait()
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            nonlocal conn_index
+            conn_index += 1
+            resumption_handles.append(resumption)
+            if conn_index == 1:
+                msgs = [
+                    SimpleNamespace(
+                        session_resumption_update=SimpleNamespace(new_handle="resume-1"),
+                        server_content=SimpleNamespace(
+                            model_turn=None,
+                            input_transcription=None,
+                            output_transcription=SimpleNamespace(
+                                text="Pending phrase before reconnect",
+                                finished=False,
+                            ),
+                        ),
+                    ),
+                    SimpleNamespace(go_away=SimpleNamespace(time_left="1s")),
+                ]
+                yield _ConnectionSession(msgs, wait_event=None)
+            else:
+                msgs = [
+                    SimpleNamespace(
+                        server_content=SimpleNamespace(
+                            model_turn=None,
+                            input_transcription=None,
+                            output_transcription=SimpleNamespace(
+                                text="After reconnect.",
+                                finished=True,
+                            ),
+                        )
+                    )
+                ]
+                yield _ConnectionSession(msgs, wait_event=keep_open_conn2)
+
+        tts_calls: list[str] = []
+
+        async def fake_tts_stream(text: str, tts_model: str, voice_id: str, api_key: str):
+            tts_calls.append(text)
+            await asyncio.sleep(0.06)
+            yield b"\x55" * GEMINI_OUTPUT_FRAME_BYTES
+            if len(tts_calls) >= 2:
+                second_tts_done.set()
+
+        published: list[object] = []
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            published.extend(batch)
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(voice_clone_idle_flush_ms=60, connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=fake_tts_stream,
+        )
+        request = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        await provider.open_session(request, publish)
+
+        await asyncio.wait_for(second_tts_done.wait(), timeout=2.0)
+        await asyncio.sleep(0.03)
+        keep_open_conn2.set()
+        await provider.close_session(
+            CloseProviderSession(
+                session_id=request.session_id,
+                reason=CloseRequestReason.USER_STOP,
+            )
+        )
+        await provider.wait_publications(request.session_id)
+
+        assert resumption_handles == [None, "resume-1"]
+        assert tts_calls == [
+            "Pending phrase before reconnect",
+            "After reconnect.",
+        ]
+        audio_events = [ev for ev in published if isinstance(ev, ProviderAudioDelta)]
+        assert len(audio_events) == 2
+        assert [ev.sequence for ev in audio_events] == [0, 1]
+        health_states = [ev.state for ev in published if hasattr(ev, "state")]
+        assert ProviderState.RESTARTING in health_states
+        assert ProviderState.READY in health_states
+        sequences = [getattr(ev, "event_sequence") for ev in published]
+        assert sequences == sorted(sequences) and len(sequences) == len(set(sequences))
+
+    asyncio.run(run())
+
+
+def test_voice_clone_tts_error_propagates_and_closes_session() -> None:
+    async def run() -> None:
+        keep_open = asyncio.Event()
+        messages = [
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    input_transcription=None,
+                    output_transcription=SimpleNamespace(text="Hello.", finished=True),
+                )
+            )
+        ]
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            yield _FakeLiveSession(messages, keep_open_event=keep_open)
+
+        async def failing_tts_stream(text: str, tts_model: str, voice_id: str, api_key: str):
+            raise RuntimeError("401 unauthorized")
+            yield b""
+
+        published: list[object] = []
+        closed_seen = asyncio.Event()
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            published.extend(batch)
+            commit()
+            if any(isinstance(ev, ProviderSessionClosed) for ev in batch):
+                closed_seen.set()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(voice_clone_idle_flush_ms=60, connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=failing_tts_stream,
+        )
+        request = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        await provider.open_session(request, publish)
+
+        await asyncio.wait_for(closed_seen.wait(), timeout=2.0)
+        await provider.wait_publications(request.session_id)
+
+        errors = [ev for ev in published if isinstance(ev, PrivacySafeProviderError)]
+        assert len(errors) == 1
+        assert errors[0].code is SafeErrorCode.PROVIDER_AUTH_FAILED
+        assert errors[0].retryable is False
+        closed = [ev for ev in published if isinstance(ev, ProviderSessionClosed)]
+        assert len(closed) == 1
+        assert closed[0].reason is SessionCloseReason.PROVIDER_FAILURE
+        assert not any(isinstance(ev, ProviderAudioDelta) for ev in published)
 
     asyncio.run(run())

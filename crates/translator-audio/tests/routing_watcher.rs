@@ -2313,3 +2313,155 @@ fn native_pipewire_telegram_falls_back_to_pipewire_links_when_pulse_move_fails()
     assert_eq!(restored.resolution, RouteResolution::AwaitingSelection);
     runner.assert_drained();
 }
+
+#[test]
+fn native_pipewire_telegram_active_route_and_restore_survive_clients_list_failure() {
+    let initial_sink_inputs =
+        serde_json::json!([pipewire_telegram_sink_input(159222, 55, "159221")]);
+    let routed_sink_inputs =
+        serde_json::json!([pipewire_telegram_sink_input(159222, 900, "159221")]);
+    let initial_source_outputs =
+        serde_json::json!([pipewire_telegram_source_output(159262, 503, "159261")]);
+    let routed_source_outputs =
+        serde_json::json!([pipewire_telegram_source_output(159262, 502, "159261")]);
+    let sources = sources_with_one_running_physical();
+    let sinks = sinks_with_one_running_physical();
+    let desktop_clients = serde_json::json!([
+        {
+            "index": 159221,
+            "properties": {
+                "application.name": "Telegram Desktop",
+                "application.process.binary": "telegram-desktop"
+            }
+        },
+        {
+            "index": 159261,
+            "properties": {
+                "application.name": "Telegram Desktop",
+                "application.process.binary": "telegram-desktop"
+            }
+        }
+    ])
+    .to_string();
+
+    let mut expected = discovery_with_io(
+        initial_sink_inputs,
+        initial_source_outputs,
+        sources.clone(),
+        sinks.clone(),
+    );
+    expected.push(command(
+        &["--format=json", "list", "clients"],
+        &desktop_clients,
+    ));
+    expected.push(move_stream(159222, REMOTE_IN_SINK));
+    expected.push(move_source_output(159262, "translator_virtual_mic"));
+
+    expected.extend(discovery_with_io(
+        routed_sink_inputs.clone(),
+        routed_source_outputs.clone(),
+        sources.clone(),
+        sinks.clone(),
+    ));
+    expected.push(failed_command(&["--format=json", "list", "clients"]));
+
+    expected.extend(discovery_with_io(
+        routed_sink_inputs,
+        routed_source_outputs,
+        sources,
+        sinks,
+    ));
+    expected.push(failed_command(&["--format=json", "list", "clients"]));
+    expected.push(move_stream(159222, "alsa_output.first"));
+    expected.push(move_source_output(159262, "alsa_input.second"));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    let first = watcher.reconcile(None).unwrap();
+    assert_eq!(first.resolution, RouteResolution::Routed);
+    assert_eq!(first.active_route.as_ref().unwrap().stream_id, 159222);
+
+    let second = watcher.reconcile(None).unwrap();
+    assert_eq!(second.resolution, RouteResolution::Routed);
+    assert!(second.conflicting_stream_ids.is_empty());
+    assert_eq!(second.active_route.as_ref().unwrap().stream_id, 159222);
+
+    let restored = watcher.restore_active().unwrap();
+    assert!(restored.active_route.is_none());
+    assert_eq!(restored.resolution, RouteResolution::AwaitingSelection);
+    runner.assert_drained();
+}
+
+#[test]
+fn native_pipewire_telegram_duplex_matching_survives_missing_capture_client() {
+    let partial_clients = serde_json::json!([
+        {
+            "index": 159221,
+            "properties": {
+                "application.name": "Telegram Desktop",
+                "application.process.binary": "telegram-desktop"
+            }
+        }
+    ])
+    .to_string();
+
+    let mut expected = discovery_with_io(
+        serde_json::json!([pipewire_telegram_sink_input(159222, 55, "159221")]),
+        serde_json::json!([pipewire_telegram_source_output(159262, 503, "159261")]),
+        sources_with_one_running_physical(),
+        sinks_with_one_running_physical(),
+    );
+    expected.push(command(
+        &["--format=json", "list", "clients"],
+        &partial_clients,
+    ));
+    expected.push(move_stream(159222, REMOTE_IN_SINK));
+    expected.push(move_source_output(159262, "translator_virtual_mic"));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    let state = watcher.reconcile(None).unwrap();
+    assert_eq!(state.resolution, RouteResolution::Routed);
+    assert_eq!(state.candidates.len(), 1);
+    assert!(state.candidates[0].call_like);
+    assert_eq!(state.active_route.unwrap().stream_id, 159222);
+    runner.assert_drained();
+}
+
+#[test]
+fn telegram_lookalike_binary_is_not_treated_as_same_route_identity() {
+    let first = serde_json::json!([pipewire_telegram_sink_input(159222, 55, "159221")]);
+    let reused = serde_json::json!([stream(
+        159222,
+        66,
+        "Telegram",
+        "lookalike-player",
+        "communication",
+        "Voice"
+    )]);
+    let mut expected = discovery_with_io(
+        first,
+        serde_json::json!([pipewire_telegram_source_output(159262, 503, "159261")]),
+        sources_with_one_running_physical(),
+        sinks_with_one_running_physical(),
+    );
+    expected.push(command(
+        &["--format=json", "list", "clients"],
+        &pipewire_telegram_clients().to_string(),
+    ));
+    expected.push(move_stream(159222, REMOTE_IN_SINK));
+    expected.push(move_source_output(159262, "translator_virtual_mic"));
+    expected.extend(discovery(reused));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    watcher.reconcile(None).unwrap();
+    let state = watcher.reconcile(None).unwrap();
+
+    assert_eq!(state.resolution, RouteResolution::RouteRemoved);
+    assert!(state.active_route.is_none());
+    runner.assert_drained();
+}
