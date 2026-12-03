@@ -137,7 +137,11 @@ def _validate_keepalive_args(
 def _new_keepalive_client(api_key: str, *, timeout_ms: int) -> genai.Client:
     return genai.Client(
         api_key=api_key,
-        http_options={"api_version": GEMINI_API_VERSION, "timeout": timeout_ms},
+        http_options={
+            "api_version": GEMINI_API_VERSION,
+            "timeout": timeout_ms,
+            "retry_options": {"attempts": 1},
+        },
     )
 
 

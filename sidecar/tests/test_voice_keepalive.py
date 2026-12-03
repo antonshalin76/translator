@@ -202,6 +202,7 @@ def test_async_keepalive_sets_bounded_timeout_renews_and_closes_client(monkeypat
         "http_options": {
             "api_version": "v1beta",
             "timeout": 15_000,
+            "retry_options": {"attempts": 1},
         },
     }
     assert fake_client.aio.aclose_called is True

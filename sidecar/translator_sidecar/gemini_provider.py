@@ -44,7 +44,13 @@ class GeminiLiveConfig:
     api_version: str = GEMINI_API_VERSION
     input_batch_ms: int = 100
     input_idle_flush_ms: int = 40
-    voice_clone_idle_flush_ms: int = 550
+    voice_clone_idle_flush_ms: int = 1400
+    voice_clone_turn_flush_ms: int = 900
+    voice_clone_min_segment_chars: int = 80
+    voice_clone_max_segment_chars: int = 480
+    voice_clone_max_coalesced_chars: int = 600
+    voice_clone_rpm_limit: int = 9
+    voice_clone_max_wait_s: float = 8.0
     voice_clone_queue_max_segments: int = 8
     publish_batch_frames: int = 16
     max_reconnect_attempts: int = 3
@@ -58,8 +64,20 @@ class GeminiLiveConfig:
             raise ValueError("voice_clone_env_name_required")
         if not 20 <= self.input_batch_ms <= 500:
             raise ValueError("input_batch_ms must be between 20 and 500")
-        if not 50 <= self.voice_clone_idle_flush_ms <= 5000:
-            raise ValueError("voice_clone_idle_flush_ms must be between 50 and 5000")
+        if not 50 <= self.voice_clone_idle_flush_ms <= 10000:
+            raise ValueError("voice_clone_idle_flush_ms must be between 50 and 10000")
+        if not 0 <= self.voice_clone_turn_flush_ms <= 10000:
+            raise ValueError("voice_clone_turn_flush_ms must be between 0 and 10000")
+        if not 20 <= self.voice_clone_max_segment_chars <= 2000:
+            raise ValueError("voice_clone_max_segment_chars must be between 20 and 2000")
+        if not 0 <= self.voice_clone_min_segment_chars <= self.voice_clone_max_segment_chars:
+            raise ValueError("voice_clone_min_segment_chars must be between 0 and voice_clone_max_segment_chars")
+        if not 40 <= self.voice_clone_max_coalesced_chars <= 4000:
+            raise ValueError("voice_clone_max_coalesced_chars must be between 40 and 4000")
+        if not 1 <= self.voice_clone_rpm_limit <= 100:
+            raise ValueError("voice_clone_rpm_limit must be between 1 and 100")
+        if not 0.0 <= self.voice_clone_max_wait_s <= 60.0:
+            raise ValueError("voice_clone_max_wait_s must be between 0.0 and 60.0")
         if not 1 <= self.voice_clone_queue_max_segments <= 64:
             raise ValueError("voice_clone_queue_max_segments must be between 1 and 64")
         if not 1 <= self.publish_batch_frames <= 32:
