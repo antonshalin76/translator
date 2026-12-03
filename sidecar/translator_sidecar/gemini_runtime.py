@@ -117,6 +117,7 @@ class _GeminiSession:
     tts_error: BaseException | None = None
     tts_failed_event: asyncio.Event = field(default_factory=asyncio.Event)
     tts_fallback_active: bool = False
+    tts_in_flight: bool = False
     committed_audio_sequence: int = 0
     close_requested: bool = False
     close_requested_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -800,71 +801,76 @@ class GeminiLiveProvider:
                     if session.close_requested:
                         return
                     if session.tts_fallback_active:
+                        session.tts_in_flight = False
                         continue
-                    segment, deferred_segment = self._drain_tts_coalesced(tts_queue, segment)
+                    session.tts_in_flight = True
+                    try:
+                        segment, deferred_segment = self._drain_tts_coalesced(tts_queue, segment)
 
-                    tried_models: set[str] = set()
-                    while not session.close_requested and not session.tts_fallback_active:
-                        decision = self._tts_scheduler.next_decision(
-                            session.voice_clone_tts_model,
-                            exclude=tried_models,
-                        )
-                        if decision.action == "wait":
-                            segment, deferred_segment = await self._wait_tts_budget(
-                                session,
-                                tts_queue,
-                                segment,
-                                deferred_segment,
-                                decision.wait_s,
+                        tried_models: set[str] = set()
+                        while not session.close_requested and not session.tts_fallback_active:
+                            decision = self._tts_scheduler.next_decision(
+                                session.voice_clone_tts_model,
+                                exclude=tried_models,
                             )
-                            continue
-                        if decision.action == "fallback" or decision.model_id is None:
-                            await self._activate_tts_fallback(session, tts_queue)
-                            deferred_segment = None
-                            break
+                            if decision.action == "wait":
+                                segment, deferred_segment = await self._wait_tts_budget(
+                                    session,
+                                    tts_queue,
+                                    segment,
+                                    deferred_segment,
+                                    decision.wait_s,
+                                )
+                                continue
+                            if decision.action == "fallback" or decision.model_id is None:
+                                await self._activate_tts_fallback(session, tts_queue)
+                                deferred_segment = None
+                                break
 
-                        model_id = decision.model_id
-                        try:
-                            await self._synthesize_tts_segment(
-                                session,
-                                stream_factory,
-                                mapper,
-                                segment,
-                                model_id,
-                            )
-                            break
-                        except _PartialAudioEmittedError as partial_exc:
-                            orig = partial_exc.__cause__
-                            if orig is not None:
-                                rate_limit = parse_tts_rate_limit(orig)
+                            model_id = decision.model_id
+                            try:
+                                await self._synthesize_tts_segment(
+                                    session,
+                                    stream_factory,
+                                    mapper,
+                                    segment,
+                                    model_id,
+                                )
+                                break
+                            except _PartialAudioEmittedError as partial_exc:
+                                orig = partial_exc.__cause__
+                                if orig is not None:
+                                    rate_limit = parse_tts_rate_limit(orig)
+                                    if rate_limit is not None:
+                                        self._tts_scheduler.record_rate_limit(
+                                            model_id,
+                                            cooldown_s=rate_limit.cooldown_s,
+                                        )
+                                        if (
+                                            self._tts_scheduler.next_decision(
+                                                session.voice_clone_tts_model
+                                            ).action
+                                            == "fallback"
+                                        ):
+                                            await self._activate_tts_fallback(
+                                                session, tts_queue
+                                            )
+                                            deferred_segment = None
+                                        break
+                                    raise orig from None
+                                break
+                            except Exception as exc:
+                                rate_limit = parse_tts_rate_limit(exc)
                                 if rate_limit is not None:
                                     self._tts_scheduler.record_rate_limit(
                                         model_id,
                                         cooldown_s=rate_limit.cooldown_s,
                                     )
-                                    if (
-                                        self._tts_scheduler.next_decision(
-                                            session.voice_clone_tts_model
-                                        ).action
-                                        == "fallback"
-                                    ):
-                                        await self._activate_tts_fallback(
-                                            session, tts_queue
-                                        )
-                                        deferred_segment = None
-                                    break
-                                raise orig from None
-                            break
-                        except Exception as exc:
-                            rate_limit = parse_tts_rate_limit(exc)
-                            if rate_limit is not None:
-                                self._tts_scheduler.record_rate_limit(
-                                    model_id,
-                                    cooldown_s=rate_limit.cooldown_s,
-                                )
-                                tried_models.add(model_id)
-                                continue
-                            raise
+                                    tried_models.add(model_id)
+                                    continue
+                                raise
+                    finally:
+                        session.tts_in_flight = deferred_segment is not None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -872,6 +878,7 @@ class GeminiLiveProvider:
                 session.tts_error = exc
                 session.tts_failed_event.set()
         finally:
+            session.tts_in_flight = False
             mapper.reset_partial_audio()
             mapper.rollback_audio_sequence(session.committed_audio_sequence)
 
@@ -992,6 +999,20 @@ class GeminiLiveProvider:
 
                     if session.voice_clone_enabled:
                         assert segmenter is not None
+                        tts_queue = session.tts_queue
+                        assert tts_queue is not None
+                        if (
+                            not session.tts_fallback_active
+                            and not session.tts_in_flight
+                            and tts_queue.empty()
+                            and not segmenter.has_buffered_text()
+                            and _has_turn_output(message, server_content)
+                            and self._tts_scheduler.next_decision(
+                                session.voice_clone_tts_model
+                            ).action
+                            == "fallback"
+                        ):
+                            await self._activate_tts_fallback(session, tts_queue)
                         if session.tts_fallback_active:
                             cancel_idle_timer()
                             segmenter.clear()
@@ -1330,6 +1351,16 @@ class GeminiLiveProvider:
         next_value = self._event_sequences.get(session_id, 0) + 1
         self._event_sequences[session_id] = next_value
         return next_value
+
+
+def _has_turn_output(message: Any, server_content: Any) -> bool:
+    if server_content is None:
+        return False
+    model_turn = getattr(server_content, "model_turn", None)
+    if model_turn is not None and getattr(model_turn, "parts", None):
+        return True
+    out_text, _ = extract_output_transcription(message)
+    return bool(out_text)
 
 
 def _is_interaction_complete(server_content: Any) -> bool:
