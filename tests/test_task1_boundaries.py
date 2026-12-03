@@ -148,7 +148,7 @@ class Task1BoundaryTests(unittest.TestCase):
         opened = provider_contract.OpenProviderSession.model_validate(fixture)
         self.assertEqual(opened.schema_version, "translator.provider.open_session.v1")
         self.assertEqual(opened.provider_id, provider_contract.ProviderId.GEMINI)
-        self.assertEqual(opened.model_id, "gemini-3.5-live-translate-preview")
+        self.assertEqual(opened.model_id, "gemini-4-live-translate")
         self.assertEqual(opened.direction_id, provider_contract.AudioDirection.MICROPHONE)
         self.assertEqual(opened.target_language_code, "en")
 

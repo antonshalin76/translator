@@ -56,7 +56,7 @@ fn provider_health_matches_the_versioned_wire_shape() {
         state: ProviderState::Ready,
         models: vec![ModelHealth {
             kind: ModelKind::SpeechToSpeech,
-            id: "gemini-3.5-live-translate-preview".to_owned(),
+            id: "gemini-4-live-translate".to_owned(),
             state: ModelState::Ready,
             device: Some(ComputeDevice::Cloud),
             safe_error_code: None,
@@ -90,7 +90,7 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
         schema_version: OpenSessionVersion::V1,
         session_id,
         provider_id: ProviderId::Gemini,
-        model_id: "gemini-3.5-live-translate-preview".to_owned(),
+        model_id: "gemini-4-live-translate".to_owned(),
         direction_id: AudioDirection::Microphone,
         target_language_code: TargetLanguageCode::try_new("en").unwrap(),
         echo_target_language: false,
@@ -146,6 +146,10 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
     let mut wrong_model = expected.clone();
     wrong_model["model_id"] = "gemini-2.0-flash".into();
     assert!(serde_json::from_value::<OpenProviderSession>(wrong_model).is_err());
+
+    let mut legacy_gemini_model = expected.clone();
+    legacy_gemini_model["model_id"] = "gemini-3.5-live-translate-preview".into();
+    assert!(serde_json::from_value::<OpenProviderSession>(legacy_gemini_model).is_err());
 
     let mut wrong_version = expected;
     wrong_version["schema_version"] = "translator.provider.health.v1".into();

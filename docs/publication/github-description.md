@@ -1,6 +1,6 @@
 # GitHub Description
 
-Linux desktop app for full-duplex speech-to-speech translation in live calls via Google Gemini Live Translate (`gemini-3.5-live-translate-preview`), with PipeWire audio routing, a Rust daemon, a slim Python Gemini sidecar, and a Tauri control UI.
+Linux desktop app for full-duplex speech-to-speech translation in live calls via Google Gemini Live Translate (`gemini-4-live-translate`), with PipeWire audio routing, a Rust daemon, a slim Python Gemini sidecar, and a Tauri control UI.
 
 ## Short Alternatives
 

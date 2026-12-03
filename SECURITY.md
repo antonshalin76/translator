@@ -15,7 +15,7 @@ Do not include real meeting audio, transcripts, translation text, API keys, bear
 - The control API is local-only and must bind to loopback addresses.
 - Control requests use a bearer token stored in the user runtime directory.
 - The Tauri frontend must not store provider credentials or raw PCM.
-- Cloud speech translation (`gemini-3.5-live-translate-preview` on Google Gemini Live API) runs only while the user explicitly starts a translation or round-trip session, and the UI/status always surfaces `audio_leaves_machine: true`.
+- Cloud speech translation (`gemini-4-live-translate` on Google Gemini Live API) runs only while the user explicitly starts a translation or round-trip session, and the UI/status always surfaces `audio_leaves_machine: true`.
 - Audio, transcripts, and translations are not persisted by default.
 - Debug capture and debug text are explicit opt-in modes (off by default) and must remain isolated from normal status/SSE responses.
 

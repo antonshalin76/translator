@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-3.5-live-translate-preview";
+pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-live-translate";
 
 pub const SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
     "en", "ru", "de", "es", "fr", "it", "pt-BR", "pl", "uk", "tr", "zh-Hans", "ja", "ko", "ar",

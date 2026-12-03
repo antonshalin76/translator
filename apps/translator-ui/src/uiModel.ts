@@ -7,7 +7,7 @@ export type DebugLifecycleEvent =
 export type ProviderId = "gemini";
 export type AudioMixField = keyof AudioMixVolumes;
 
-export const DEFAULT_GEMINI_MODEL_ID = "gemini-3.5-live-translate-preview";
+export const DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate";
 
 export const SUPPORTED_TARGET_LANGUAGES = [
   ["en", "English"],

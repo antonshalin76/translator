@@ -89,7 +89,7 @@ def test_provider_health_matches_the_versioned_wire_shape() -> None:
         models=[
             ModelHealth(
                 kind=ModelKind.SPEECH_TO_SPEECH,
-                id="gemini-3.5-live-translate-preview",
+                id="gemini-4-live-translate",
                 state=ModelState.READY,
                 device=ComputeDevice.CLOUD,
             )
@@ -116,7 +116,7 @@ def test_lifecycle_messages_use_distinct_versions_and_stable_identity() -> None:
     opened_request = OpenProviderSession(
         session_id=session_id,
         provider_id=ProviderId.GEMINI,
-        model_id="gemini-3.5-live-translate-preview",
+        model_id="gemini-4-live-translate",
         direction_id=AudioDirection.MICROPHONE,
         target_language_code="en",
         echo_target_language=False,
@@ -163,6 +163,10 @@ def test_lifecycle_messages_use_distinct_versions_and_stable_identity() -> None:
         OpenProviderSession.model_validate({**golden, "voice_profile": {"gender": "male"}})
     with pytest.raises(ValidationError):
         OpenProviderSession.model_validate({**golden, "model_id": "gemini-2.0-flash"})
+    with pytest.raises(ValidationError):
+        OpenProviderSession.model_validate(
+            {**golden, "model_id": "gemini-3.5-live-translate-preview"}
+        )
     with pytest.raises(ValidationError):
         OpenProviderSession.model_validate(
             {**golden, "schema_version": "translator.provider.health.v1"}

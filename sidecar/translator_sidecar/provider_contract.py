@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-DEFAULT_GEMINI_MODEL_ID = "gemini-3.5-live-translate-preview"
+DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate"
 
 SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "en",
@@ -92,7 +92,7 @@ class OpenProviderSession(ContractModel):
     )
     session_id: UUID
     provider_id: ProviderId
-    model_id: Literal["gemini-3.5-live-translate-preview"] = DEFAULT_GEMINI_MODEL_ID
+    model_id: Literal["gemini-4-live-translate"] = DEFAULT_GEMINI_MODEL_ID
     direction_id: AudioDirection
     target_language_code: TargetLanguageCode
     echo_target_language: bool = False

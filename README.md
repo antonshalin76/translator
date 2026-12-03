@@ -4,7 +4,7 @@ Linux desktop service for full-duplex speech-to-speech translation in live calls
 
 ## How It Works
 
-Translator translates both directions concurrently via Google Gemini Live Translate (`gemini-3.5-live-translate-preview` through `google-genai>=3.6.1`, `v1beta`):
+Translator translates both directions concurrently via Google Gemini Live Translate (`gemini-4-live-translate` through `google-genai>=3.6.1`, `v1beta`):
 
 - **Input audio:** continuous 16 kHz mono s16le PCM streamed from the physical microphone and routed call playback (`Translator_Remote_In`). Source language is detected automatically.
 - **Output audio:** native 24 kHz mono s16le translated speech from Gemini played to `Translator_Virtual_Mic` (for the call peer) and headphones (with independent original/translation mix levels).
@@ -19,7 +19,7 @@ Tauri desktop UI
   -> Rust translator-daemon
        -> PipeWire/Pulse virtual endpoints and app routing
        -> Python translator-sidecar over authenticated UDS gRPC
-            -> Google Gemini Live API (gemini-3.5-live-translate-preview, v1beta)
+            -> Google Gemini Live API (gemini-4-live-translate, v1beta)
 ```
 
 The daemon owns audio routing and device selection. The Python sidecar owns Gemini Live WebSocket streaming and transparent `goAway` / `sessionResumption` reconnects. The UI is a control plane and receives debug text only when `debug_text_enabled` is explicitly enabled.

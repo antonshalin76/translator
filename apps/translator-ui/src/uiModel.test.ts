@@ -121,7 +121,7 @@ describe("Gemini Live UI contract", () => {
     const model = buildUiModel(baseSnapshot);
 
     expect(model.audioLeavesMachine).toBe(true);
-    expect(model.modelId).toBe("gemini-3.5-live-translate-preview");
+    expect(model.modelId).toBe("gemini-4-live-translate");
   });
 
   test("target language catalog exposes all 20 canonical Gemini BCP-47 languages", () => {

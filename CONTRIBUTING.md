@@ -5,7 +5,7 @@
 Translator is split by ownership:
 
 - Rust daemon: audio graph, routing, device selection, local API, sidecar supervision, debug privacy buffers.
-- Python sidecar: Google Gemini Live Translate (`gemini-3.5-live-translate-preview`) streaming adapter and provider contracts over UDS gRPC.
+- Python sidecar: Google Gemini Live Translate (`gemini-4-live-translate`) streaming adapter and provider contracts over UDS gRPC.
 - Tauri UI: tray/menu/status controls only.
 - systemd user unit: logged-in user service lifecycle.
 

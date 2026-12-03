@@ -850,7 +850,7 @@ mod tests {
             "debug_text_enabled": true,
             "debug_capture_enabled": false,
             "provider_id": "gemini",
-            "model_id": "gemini-3.5-live-translate-preview",
+            "model_id": "gemini-4-live-translate",
             "audio_leaves_machine": true,
             "directions": [
                 {
