@@ -1,0 +1,518 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+
+import {
+  DEFAULT_AUDIO_MIX,
+  DEFAULT_GEMINI_MODEL_ID,
+  type DebugTextSnapshot,
+  type RuntimeSnapshot,
+} from "./uiModel";
+
+class FakeTextNode {
+  parentNode: FakeElement | null = null;
+  #text: string;
+
+  constructor(text: string) {
+    this.#text = text;
+  }
+
+  get textContent(): string {
+    return this.#text;
+  }
+
+  set textContent(value: string) {
+    this.#text = value;
+  }
+}
+
+class FakeElement {
+  readonly tagName: string;
+  parentNode: FakeElement | null = null;
+  children: Array<FakeElement | FakeTextNode> = [];
+  attributes = new Map<string, string>();
+  listeners = new Map<string, Array<(event: { preventDefault: () => void; target: FakeElement }) => void>>();
+  className = "";
+  id = "";
+  type = "";
+  disabled = false;
+  checked = false;
+  min = "";
+  max = "";
+  step = "";
+  detachCount = 0;
+  #value = "";
+  #text = "";
+  #attachedToRoot = false;
+
+  constructor(tagName: string, attachedToRoot = false) {
+    this.tagName = tagName.toLowerCase();
+    this.#attachedToRoot = attachedToRoot;
+  }
+
+  get isConnected(): boolean {
+    if (this.#attachedToRoot) {
+      return true;
+    }
+    return this.parentNode ? this.parentNode.isConnected : false;
+  }
+
+  get childElementCount(): number {
+    return this.children.filter((child): child is FakeElement => child instanceof FakeElement).length;
+  }
+
+  get textContent(): string {
+    if (this.children.length === 0) {
+      return this.#text;
+    }
+    return this.children.map((child) => child.textContent).join("");
+  }
+
+  set textContent(value: string) {
+    for (const child of this.children) {
+      this.#detachChild(child);
+    }
+    this.children = [];
+    this.#text = value;
+  }
+
+  get value(): string {
+    if (this.tagName === "select") {
+      if (this.#value) {
+        return this.#value;
+      }
+      const firstOption = this.children.find(
+        (child): child is FakeElement => child instanceof FakeElement && child.tagName === "option",
+      );
+      return firstOption ? firstOption.value : "";
+    }
+    return this.#value;
+  }
+
+  set value(next: string) {
+    this.#value = String(next);
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  append(...nodes: Array<FakeElement | FakeTextNode>): void {
+    for (const node of nodes) {
+      if (node.parentNode && node.parentNode !== this) {
+        node.parentNode.removeChildNode(node);
+      } else if (node.parentNode === this) {
+        this.children = this.children.filter((child) => child !== node);
+        this.#detachChild(node);
+      }
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+
+  replaceChildren(...nodes: Array<FakeElement | FakeTextNode>): void {
+    for (const child of this.children) {
+      if (!nodes.includes(child)) {
+        this.#detachChild(child);
+      } else {
+        child.parentNode = null;
+      }
+    }
+    this.children = [];
+    this.#text = "";
+    this.append(...nodes);
+  }
+
+  replaceWith(node: FakeElement): void {
+    const parent = this.parentNode;
+    if (!parent) {
+      return;
+    }
+    const index = parent.children.indexOf(this);
+    if (index === -1) {
+      return;
+    }
+    if (node.parentNode) {
+      node.parentNode.removeChildNode(node);
+    }
+    this.#detachChild(this);
+    node.parentNode = parent;
+    parent.children.splice(index, 1, node);
+  }
+
+  removeChildNode(node: FakeElement | FakeTextNode): void {
+    const index = this.children.indexOf(node);
+    if (index !== -1) {
+      this.children.splice(index, 1);
+      this.#detachChild(node);
+    }
+  }
+
+  #detachChild(node: FakeElement | FakeTextNode): void {
+    const wasConnected = node instanceof FakeElement && node.isConnected;
+    node.parentNode = null;
+    if (node instanceof FakeElement && wasConnected) {
+      markSubtreeDetached(node);
+    }
+  }
+
+  addEventListener(
+    type: string,
+    handler: (event: { preventDefault: () => void; target: FakeElement }) => void,
+  ): void {
+    const existing = this.listeners.get(type) ?? [];
+    existing.push(handler);
+    this.listeners.set(type, existing);
+  }
+
+  dispatchEvent(type: string): void {
+    const handlers = this.listeners.get(type) ?? [];
+    for (const handler of handlers) {
+      handler({
+        preventDefault: () => {},
+        target: this,
+      });
+    }
+  }
+
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const matches: FakeElement[] = [];
+    const visit = (node: FakeElement): void => {
+      if (predicate(node)) {
+        matches.push(node);
+      }
+      for (const child of node.children) {
+        if (child instanceof FakeElement) {
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return matches;
+  }
+
+  findOne(predicate: (el: FakeElement) => boolean): FakeElement {
+    const matches = this.findAll(predicate);
+    if (matches.length !== 1) {
+      throw new Error(`expected 1 matching element, found ${matches.length}`);
+    }
+    return matches[0]!;
+  }
+
+  scrollIntoView(): void {}
+}
+
+function markSubtreeDetached(node: FakeElement): void {
+  node.detachCount += 1;
+  for (const child of node.children) {
+    if (child instanceof FakeElement) {
+      markSubtreeDetached(child);
+    }
+  }
+}
+
+function makeSnapshot(overrides: Partial<RuntimeSnapshot> = {}): RuntimeSnapshot {
+  return {
+    translation_running: false,
+    debug_text_enabled: false,
+    debug_capture_enabled: false,
+    provider_id: "gemini",
+    provider_ready: true,
+    model_id: DEFAULT_GEMINI_MODEL_ID,
+    audio_leaves_machine: true,
+    audio_mix: { ...DEFAULT_AUDIO_MIX },
+    directions: [
+      {
+        direction_id: "microphone",
+        target_language: "en",
+        echo_target_language: false,
+        enabled: true,
+      },
+      {
+        direction_id: "speaker",
+        target_language: "ru",
+        echo_target_language: false,
+        enabled: true,
+      },
+    ],
+    routes: {
+      candidates: [],
+      source_outputs: [],
+      conflicting_stream_ids: [],
+      active_route: null,
+      resolution: "no_candidate",
+    },
+    self_test: {
+      availability: "ready",
+      preconditions: null,
+      status: {
+        checkpoint: null,
+        recursion_count: 0,
+        latency: {},
+      },
+    },
+    ...overrides,
+  };
+}
+
+let currentSnapshot = makeSnapshot();
+let currentDebugText: DebugTextSnapshot = { enabled: false, events: [] };
+const invokeCalls: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
+
+mock.module("@tauri-apps/api/core", () => ({
+  invoke: async (command: string, args?: Record<string, unknown>) => {
+    invokeCalls.push({ command, args });
+    if (command === "translator_status") {
+      return structuredClone(currentSnapshot);
+    }
+    if (command === "translator_debug_text") {
+      return structuredClone(currentDebugText);
+    }
+    if (command === "translator_set_direction") {
+      const directionId = args?.directionId;
+      const target = currentSnapshot.directions?.find((d) => d.direction_id === directionId);
+      if (target) {
+        if (typeof args?.targetLanguage === "string") {
+          target.target_language = args.targetLanguage as typeof target.target_language;
+        }
+        if (typeof args?.echoTargetLanguage === "boolean") {
+          target.echo_target_language = args.echoTargetLanguage;
+        }
+        if (typeof args?.enabled === "boolean") {
+          target.enabled = args.enabled;
+        }
+      }
+      return structuredClone(currentSnapshot);
+    }
+    return structuredClone(currentSnapshot);
+  },
+}));
+
+const { startApp } = await import("./main");
+
+let intervalCallback: (() => void) | null = null;
+let nextTimerId = 1;
+const originalWindow = globalThis.window;
+const originalDocument = globalThis.document;
+let stopApp: (() => void) | null = null;
+let rootEl: FakeElement;
+
+async function flushAsync(): Promise<void> {
+  for (let i = 0; i < 10; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+beforeEach(() => {
+  currentSnapshot = makeSnapshot();
+  currentDebugText = { enabled: false, events: [] };
+  invokeCalls.length = 0;
+  intervalCallback = null;
+  stopApp = null;
+  rootEl = new FakeElement("div", true);
+  rootEl.id = "app";
+
+  const fakeDoc = {
+    querySelector: () => null,
+    createElement: (tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => new FakeTextNode(text),
+    getElementById: (id: string) =>
+      rootEl.findAll((el) => el.id === id)[0] ?? null,
+  };
+  const fakeWin = {
+    __TAURI_INTERNALS__: {},
+    setInterval: (cb: () => void) => {
+      intervalCallback = cb;
+      return nextTimerId++;
+    },
+    clearInterval: () => {},
+    setTimeout: (_cb: () => void) => nextTimerId++,
+    clearTimeout: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestAnimationFrame: (cb: () => void) => {
+      cb();
+      return 1;
+    },
+  };
+
+  Object.assign(globalThis, { document: fakeDoc, window: fakeWin });
+});
+
+afterEach(() => {
+  stopApp?.();
+  Object.assign(globalThis, { document: originalDocument, window: originalWindow });
+});
+
+function getDirectionSelects(root: FakeElement): [FakeElement, FakeElement] {
+  const selects = root.findAll((el) => el.tagName === "select");
+  expect(selects.length).toBe(2);
+  return [selects[0]!, selects[1]!];
+}
+
+function getDirectionPanel(root: FakeElement, index: 0 | 1): FakeElement {
+  const panels = root.findAll((el) => el.tagName === "article" && el.className.includes("direction-panel"));
+  expect(panels.length).toBe(2);
+  return panels[index]!;
+}
+
+describe("DOM control stability across status polls", () => {
+  test("2s polls with identical snapshot keep language dropdowns and sliders attached", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const [micSelect, speakerSelect] = getDirectionSelects(rootEl);
+    const sliders = rootEl.findAll((el) => el.tagName === "input" && el.type === "range");
+    expect(sliders.length).toBe(4);
+
+    intervalCallback?.();
+    await flushAsync();
+    intervalCallback?.();
+    await flushAsync();
+
+    const [afterMicSelect, afterSpeakerSelect] = getDirectionSelects(rootEl);
+    expect(afterMicSelect).toBe(micSelect);
+    expect(afterSpeakerSelect).toBe(speakerSelect);
+    expect(micSelect.isConnected).toBe(true);
+    expect(speakerSelect.isConnected).toBe(true);
+    expect(micSelect.detachCount).toBe(0);
+    expect(speakerSelect.detachCount).toBe(0);
+
+    for (const slider of sliders) {
+      expect(slider.isConnected).toBe(true);
+      expect(slider.detachCount).toBe(0);
+    }
+  });
+
+  test("polls updating routes or debug text do not detach language dropdowns or sliders", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const [micSelect, speakerSelect] = getDirectionSelects(rootEl);
+    const sliders = rootEl.findAll((el) => el.tagName === "input" && el.type === "range");
+
+    currentSnapshot = makeSnapshot({
+      debug_text_enabled: true,
+      routes: {
+        candidates: [
+          {
+            stream_id: 42,
+            application: "zoom",
+            stable_app_key: "zoom",
+            application_name: "Zoom Workplace",
+            process_binary: "zoom",
+            current_sink_id: 1,
+            current_sink_name: "default",
+            call_like: true,
+          },
+        ],
+        source_outputs: [],
+        conflicting_stream_ids: [],
+        active_route: null,
+        resolution: "candidate_available",
+      },
+    });
+    currentDebugText = {
+      enabled: true,
+      events: [
+        {
+          direction_id: "microphone",
+          transcript: "Привет",
+          translation: "Hello",
+        },
+      ],
+    };
+
+    intervalCallback?.();
+    await flushAsync();
+
+    expect(micSelect.isConnected).toBe(true);
+    expect(speakerSelect.isConnected).toBe(true);
+    expect(micSelect.detachCount).toBe(0);
+    expect(speakerSelect.detachCount).toBe(0);
+    for (const slider of sliders) {
+      expect(slider.isConnected).toBe(true);
+      expect(slider.detachCount).toBe(0);
+    }
+    expect(rootEl.textContent).toContain("Zoom Workplace");
+    expect(rootEl.textContent).toContain("Hello");
+  });
+
+  test("direction select, channel toggle, and echo toggle update state in place without stale closures", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const speakerPanel = getDirectionPanel(rootEl, 1);
+    const micSelect = micPanel.findOne((el) => el.tagName === "select");
+    const speakerSelect = speakerPanel.findOne((el) => el.tagName === "select");
+    const micCheckboxes = micPanel.findAll((el) => el.tagName === "input" && el.type === "checkbox");
+    expect(micCheckboxes.length).toBe(2);
+    const micEnabledCheckbox = micCheckboxes[0]!;
+    const micEchoCheckbox = micCheckboxes[1]!;
+
+    micSelect.value = "de";
+    micSelect.dispatchEvent("change");
+    await flushAsync();
+
+    expect(micSelect.detachCount).toBe(0);
+    expect(micSelect.value).toBe("de");
+    expect(micPanel.findOne((el) => el.tagName === "h2").textContent).toBe("Авто → Deutsch");
+    expect(invokeCalls.some(
+      (c) =>
+        c.command === "translator_set_direction" &&
+        c.args?.directionId === "microphone" &&
+        c.args?.targetLanguage === "de",
+    )).toBe(true);
+
+    // Toggle channel off, then back on using the same persistent checkbox node
+    micEnabledCheckbox.checked = false;
+    micEnabledCheckbox.dispatchEvent("change");
+    await flushAsync();
+    expect(micPanel.className).toContain("inactive");
+
+    micEnabledCheckbox.checked = true;
+    micEnabledCheckbox.dispatchEvent("change");
+    await flushAsync();
+    expect(micPanel.className).toContain("active");
+    expect(
+      invokeCalls
+        .filter((c) => c.command === "translator_set_direction" && "enabled" in (c.args ?? {}))
+        .map((c) => c.args?.enabled),
+    ).toEqual([false, true]);
+
+    // Toggle echo on, then back off using the same persistent checkbox node
+    micEchoCheckbox.checked = true;
+    micEchoCheckbox.dispatchEvent("change");
+    await flushAsync();
+    micEchoCheckbox.checked = false;
+    micEchoCheckbox.dispatchEvent("change");
+    await flushAsync();
+    expect(
+      invokeCalls
+        .filter((c) => c.command === "translator_set_direction" && "echoTargetLanguage" in (c.args ?? {}))
+        .map((c) => c.args?.echoTargetLanguage),
+    ).toEqual([true, false]);
+
+    // Running translation disables both selects and echo checkbox in place, then re-enables on stop
+    currentSnapshot = makeSnapshot({ translation_running: true });
+    intervalCallback?.();
+    await flushAsync();
+    expect(micSelect.disabled).toBe(true);
+    expect(speakerSelect.disabled).toBe(true);
+    expect(micEchoCheckbox.disabled).toBe(true);
+    expect(micSelect.detachCount).toBe(0);
+    expect(speakerSelect.detachCount).toBe(0);
+
+    currentSnapshot = makeSnapshot({ translation_running: false });
+    intervalCallback?.();
+    await flushAsync();
+    expect(micSelect.disabled).toBe(false);
+    expect(speakerSelect.disabled).toBe(false);
+    expect(micEchoCheckbox.disabled).toBe(false);
+    expect(micSelect.detachCount).toBe(0);
+    expect(speakerSelect.detachCount).toBe(0);
+  });
+});

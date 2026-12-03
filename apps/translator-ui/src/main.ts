@@ -43,11 +43,58 @@ interface AppState {
   activeSection: UiSection;
 }
 
-const root = document.querySelector<HTMLDivElement>("#app");
-const snapshotGuard = new SnapshotGuard();
-const busyTracker = new BusyTracker();
+interface MountedSlot {
+  node: HTMLElement;
+  key: string;
+}
+
+interface MountedDirectionPanel {
+  root: HTMLElement;
+  headingTarget: HTMLElement;
+  stateBadge: HTMLElement;
+  quickEn: HTMLButtonElement;
+  quickRu: HTMLButtonElement;
+  enabledLabel: HTMLElement;
+  enabledInput: HTMLInputElement;
+  targetSelect: HTMLSelectElement;
+  echoInput: HTMLInputElement;
+}
+
+interface MountedAudioMixBand {
+  root: HTMLElement;
+  summary: HTMLElement;
+  sliders: Record<
+    AudioMixField,
+    { valueNode: HTMLElement; input: HTMLInputElement }
+  >;
+}
+
+interface MountedShell {
+  shell: HTMLElement;
+  slots: {
+    sidebar: MountedSlot;
+    topbar: MountedSlot;
+    warningBand: MountedSlot;
+    runtimeBand: MountedSlot;
+    controlsBand: MountedSlot;
+    routeSection: MountedSlot;
+    graphSection: MountedSlot;
+    diagnosticsSection: MountedSlot;
+    debugTextSection: MountedSlot;
+  };
+  audioMix: MountedAudioMixBand;
+  directions: Record<AudioDirection, MountedDirectionPanel>;
+}
+
+let snapshotGuard = new SnapshotGuard();
+let busyTracker = new BusyTracker();
 const audioMixTimers: Partial<Record<AudioMixField, number>> = {};
 let wasDisconnected = true;
+let appRoot: HTMLElement | null = null;
+let mountedShell: MountedShell | null = null;
+let lastRenderKey: string | null = null;
+let pollTimerId: number | null = null;
+let pageHideHandler: (() => void) | null = null;
 
 const state: AppState = {
   snapshot: defaultSnapshot(),
@@ -59,44 +106,271 @@ const state: AppState = {
   activeSection: "status",
 };
 
-if (!root) {
-  throw new Error("app root is missing");
-}
-const appRoot = root;
+export async function startApp(root: HTMLElement): Promise<() => void> {
+  clearPendingAudioMixTimers();
+  if (pollTimerId !== null) {
+    window.clearInterval(pollTimerId);
+    pollTimerId = null;
+  }
+  if (pageHideHandler !== null) {
+    window.removeEventListener("pagehide", pageHideHandler);
+    pageHideHandler = null;
+  }
 
-render();
-await refreshStatus();
-window.setInterval(() => {
-  void refreshStatus();
-}, 2000);
-window.addEventListener("pagehide", () => {
-  clearDebugText("ui_close");
-});
+  snapshotGuard = new SnapshotGuard();
+  busyTracker = new BusyTracker();
+  wasDisconnected = true;
+  state.snapshot = defaultSnapshot();
+  state.debugTextEvents = [];
+  state.connected = false;
+  state.busy = null;
+  state.error = null;
+  state.lastUpdated = null;
+  state.activeSection = "status";
+  appRoot = root;
+  mountedShell = null;
+  lastRenderKey = null;
+
+  render();
+  await refreshStatus();
+  pollTimerId = window.setInterval(() => {
+    void refreshStatus();
+  }, 2000);
+  pageHideHandler = () => {
+    clearDebugText("ui_close");
+  };
+  window.addEventListener("pagehide", pageHideHandler);
+
+  return () => {
+    clearPendingAudioMixTimers();
+    if (pollTimerId !== null) {
+      window.clearInterval(pollTimerId);
+      pollTimerId = null;
+    }
+    if (pageHideHandler !== null) {
+      window.removeEventListener("pagehide", pageHideHandler);
+      pageHideHandler = null;
+    }
+    appRoot = null;
+    mountedShell = null;
+    lastRenderKey = null;
+  };
+}
+
+const initialRoot =
+  typeof document !== "undefined" ? document.querySelector<HTMLDivElement>("#app") : null;
+if (initialRoot) {
+  void startApp(initialRoot);
+}
+
+function renderStateKey(): string {
+  return JSON.stringify({
+    connected: state.connected,
+    busy: state.busy,
+    error: state.error,
+    activeSection: state.activeSection,
+    snapshot: state.snapshot,
+    debugTextEvents: state.debugTextEvents,
+  });
+}
+
+function createSlot(build: () => HTMLElement, key: string): MountedSlot {
+  return { node: build(), key };
+}
+
+function replaceSlotIfChanged(
+  slot: MountedSlot,
+  nextKey: string,
+  build: () => HTMLElement,
+): void {
+  if (slot.key === nextKey) {
+    return;
+  }
+  const nextNode = build();
+  slot.node.replaceWith(nextNode);
+  slot.node = nextNode;
+  slot.key = nextKey;
+}
 
 function render(): void {
+  if (!appRoot) {
+    return;
+  }
+  const nextKey = renderStateKey();
+  if (mountedShell !== null && nextKey === lastRenderKey) {
+    return;
+  }
   const model = buildUiModel(state.snapshot);
-  appRoot.replaceChildren(appShell(model));
+  if (mountedShell === null) {
+    mountedShell = mountAppShell(model);
+    appRoot.replaceChildren(mountedShell.shell);
+  } else {
+    updateAppShell(mountedShell, model);
+  }
+  lastRenderKey = nextKey;
 }
 
-function appShell(model: ReturnType<typeof buildUiModel>): HTMLElement {
+function sidebarKey(): string {
+  return state.activeSection;
+}
+
+function topbarKey(): string {
+  return state.connected ? "1" : "0";
+}
+
+function warningBandKey(model: ReturnType<typeof buildUiModel>): string {
+  return JSON.stringify([
+    model.audioLeavesMachine,
+    model.debugTextWarning,
+    model.debugCaptureWarning,
+    model.acousticFeedbackWarning,
+    state.error,
+  ]);
+}
+
+function runtimeBandKey(model: ReturnType<typeof buildUiModel>): string {
+  return JSON.stringify([
+    state.connected,
+    state.snapshot.translation_running,
+    state.snapshot.provider_ready,
+    model.modelId,
+    model.diagnostics.checkpoint,
+  ]);
+}
+
+function controlsBandKey(model: ReturnType<typeof buildUiModel>): string {
+  return JSON.stringify([
+    state.connected,
+    state.busy,
+    state.snapshot.translation_running,
+    state.snapshot.debug_text_enabled,
+    state.snapshot.debug_capture_enabled,
+    model.modelId,
+  ]);
+}
+
+function routeSectionKey(): string {
+  return JSON.stringify([
+    state.connected,
+    state.busy,
+    state.snapshot.routes ?? null,
+  ]);
+}
+
+function graphSectionKey(): string {
+  return JSON.stringify([
+    state.snapshot.audio_graph ?? null,
+    state.snapshot.devices ?? null,
+  ]);
+}
+
+function diagnosticsSectionKey(model: ReturnType<typeof buildUiModel>): string {
+  return JSON.stringify([
+    state.connected,
+    state.busy,
+    state.snapshot.self_test ?? null,
+    model.diagnostics.teardownComplete,
+  ]);
+}
+
+function debugTextSectionKey(model: ReturnType<typeof buildUiModel>): string {
+  return JSON.stringify([
+    model.debugTextWarning,
+    state.debugTextEvents,
+    state.snapshot.self_test?.status.debug_text ?? null,
+  ]);
+}
+
+function mountAppShell(model: ReturnType<typeof buildUiModel>): MountedShell {
   const shell = element("div", "app-shell");
-  shell.append(sidebar());
+  const sidebarSlot = createSlot(() => sidebar(), sidebarKey());
+  shell.append(sidebarSlot.node);
+
+  const slots = {
+    sidebar: sidebarSlot,
+    topbar: createSlot(() => topbar(), topbarKey()),
+    warningBand: createSlot(() => warningBand(model), warningBandKey(model)),
+    runtimeBand: createSlot(() => runtimeBand(model), runtimeBandKey(model)),
+    controlsBand: createSlot(() => controlsBand(model), controlsBandKey(model)),
+    routeSection: createSlot(() => routeSection(), routeSectionKey()),
+    graphSection: createSlot(() => graphSection(), graphSectionKey()),
+    diagnosticsSection: createSlot(
+      () => diagnosticsSection(model),
+      diagnosticsSectionKey(model),
+    ),
+    debugTextSection: createSlot(
+      () => debugTextSection(model),
+      debugTextSectionKey(model),
+    ),
+  };
+
+  const audioMix = createAudioMixBand(model);
+  const micPanel = createDirectionPanel("microphone");
+  const speakerPanel = createDirectionPanel("speaker");
+  const directionsGrid = element("section", "direction-grid");
+  directionsGrid.setAttribute("aria-label", "Направления перевода");
+  directionsGrid.append(micPanel.root, speakerPanel.root);
 
   const main = element("main");
   main.append(
-    topbar(),
-    warningBand(model),
-    runtimeBand(model),
-    controlsBand(model),
-    audioMixBand(model),
-    directionGrid(),
-    routeSection(),
-    graphSection(),
-    diagnosticsSection(model),
-    debugTextSection(model),
+    slots.topbar.node,
+    slots.warningBand.node,
+    slots.runtimeBand.node,
+    slots.controlsBand.node,
+    audioMix.root,
+    directionsGrid,
+    slots.routeSection.node,
+    slots.graphSection.node,
+    slots.diagnosticsSection.node,
+    slots.debugTextSection.node,
   );
   shell.append(main);
-  return shell;
+
+  return {
+    shell,
+    slots,
+    audioMix,
+    directions: {
+      microphone: micPanel,
+      speaker: speakerPanel,
+    },
+  };
+}
+
+function updateAppShell(
+  mounted: MountedShell,
+  model: ReturnType<typeof buildUiModel>,
+): void {
+  replaceSlotIfChanged(mounted.slots.sidebar, sidebarKey(), () => sidebar());
+  replaceSlotIfChanged(mounted.slots.topbar, topbarKey(), () => topbar());
+  replaceSlotIfChanged(mounted.slots.warningBand, warningBandKey(model), () =>
+    warningBand(model),
+  );
+  replaceSlotIfChanged(mounted.slots.runtimeBand, runtimeBandKey(model), () =>
+    runtimeBand(model),
+  );
+  replaceSlotIfChanged(mounted.slots.controlsBand, controlsBandKey(model), () =>
+    controlsBand(model),
+  );
+  updateAudioMixBand(mounted.audioMix, model);
+  updateDirectionPanel(mounted.directions.microphone, "microphone");
+  updateDirectionPanel(mounted.directions.speaker, "speaker");
+  replaceSlotIfChanged(mounted.slots.routeSection, routeSectionKey(), () =>
+    routeSection(),
+  );
+  replaceSlotIfChanged(mounted.slots.graphSection, graphSectionKey(), () =>
+    graphSection(),
+  );
+  replaceSlotIfChanged(
+    mounted.slots.diagnosticsSection,
+    diagnosticsSectionKey(model),
+    () => diagnosticsSection(model),
+  );
+  replaceSlotIfChanged(
+    mounted.slots.debugTextSection,
+    debugTextSectionKey(model),
+    () => debugTextSection(model),
+  );
 }
 
 function sidebar(): HTMLElement {
@@ -274,47 +548,99 @@ function debugControl(control: DebugControl): HTMLElement {
   return button;
 }
 
-function audioMixBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
+function createAudioMixBand(
+  model: ReturnType<typeof buildUiModel>,
+): MountedAudioMixBand {
   const section = element("section", "section-band audio-mix-band");
   const mix = model.audioMix;
-  section.append(
-    sectionHeading(
-      "Громкость",
-      `Mic ${mix.microphone_original_percent}/${mix.microphone_translation_percent} · Speaker ${mix.speaker_original_percent}/${mix.speaker_translation_percent}`,
-    ),
+  const heading = sectionHeading("Громкость", audioMixSummaryText(mix));
+  const summary = heading.children[1] as HTMLElement;
+  section.append(heading);
+
+  const micOriginal = audioMixSlider(
+    "Микрофон original",
+    "microphone_original_percent",
+    mix.microphone_original_percent,
   );
+  const micTranslation = audioMixSlider(
+    "Микрофон translation",
+    "microphone_translation_percent",
+    mix.microphone_translation_percent,
+  );
+  const speakerOriginal = audioMixSlider(
+    "Динамики original",
+    "speaker_original_percent",
+    mix.speaker_original_percent,
+  );
+  const speakerTranslation = audioMixSlider(
+    "Динамики translation",
+    "speaker_translation_percent",
+    mix.speaker_translation_percent,
+  );
+
   const grid = element("div", "audio-mix-grid");
   grid.append(
-    audioMixSlider(
-      "Микрофон original",
-      "microphone_original_percent",
-      mix.microphone_original_percent,
-    ),
-    audioMixSlider(
-      "Микрофон translation",
-      "microphone_translation_percent",
-      mix.microphone_translation_percent,
-    ),
-    audioMixSlider(
-      "Динамики original",
-      "speaker_original_percent",
-      mix.speaker_original_percent,
-    ),
-    audioMixSlider(
-      "Динамики translation",
-      "speaker_translation_percent",
-      mix.speaker_translation_percent,
-    ),
+    micOriginal.label,
+    micTranslation.label,
+    speakerOriginal.label,
+    speakerTranslation.label,
   );
   section.append(grid);
-  return section;
+  return {
+    root: section,
+    summary,
+    sliders: {
+      microphone_original_percent: {
+        valueNode: micOriginal.valueNode,
+        input: micOriginal.input,
+      },
+      microphone_translation_percent: {
+        valueNode: micTranslation.valueNode,
+        input: micTranslation.input,
+      },
+      speaker_original_percent: {
+        valueNode: speakerOriginal.valueNode,
+        input: speakerOriginal.input,
+      },
+      speaker_translation_percent: {
+        valueNode: speakerTranslation.valueNode,
+        input: speakerTranslation.input,
+      },
+    },
+  };
+}
+
+function updateAudioMixBand(
+  band: MountedAudioMixBand,
+  model: ReturnType<typeof buildUiModel>,
+): void {
+  const mix = model.audioMix;
+  setTextIfChanged(band.summary, audioMixSummaryText(mix));
+  const disabled = state.busy !== null || !state.connected;
+  for (const field of Object.keys(band.sliders) as AudioMixField[]) {
+    const slider = band.sliders[field];
+    const nextValue = String(mix[field]);
+    if (audioMixTimers[field] === undefined) {
+      setTextIfChanged(slider.valueNode, `${mix[field]}%`);
+      if (slider.input.value !== nextValue) {
+        slider.input.value = nextValue;
+      }
+    }
+    if (slider.input.disabled !== disabled) {
+      slider.input.disabled = disabled;
+    }
+  }
+}
+
+function audioMixSummaryText(mix: AudioMixVolumes): string {
+  return `Mic ${mix.microphone_original_percent}/${mix.microphone_translation_percent} · Speaker ${mix.speaker_original_percent}/${mix.speaker_translation_percent}`;
 }
 
 function audioMixSlider(
   labelText: string,
   field: AudioMixField,
   value: number,
-): HTMLElement {
+): { label: HTMLElement; valueNode: HTMLElement; input: HTMLInputElement } {
   const label = element("label", "mix-slider");
   const caption = element("div", "mix-caption");
   const valueNode = element("strong", "", `${value}%`);
@@ -336,40 +662,27 @@ function audioMixSlider(
   });
 
   label.append(caption, input);
-  return label;
+  return { label, valueNode, input };
 }
 
-function directionGrid(): HTMLElement {
-  const section = element("section", "direction-grid");
-  section.setAttribute("aria-label", "Направления перевода");
-  section.append(directionPanel("microphone"), directionPanel("speaker"));
-  return section;
-}
-
-function directionPanel(directionId: AudioDirection): HTMLElement {
+function createDirectionPanel(directionId: AudioDirection): MountedDirectionPanel {
   const direction = directionState(directionId);
-  const enabled = directionEnabled(direction);
-  const panel = element("article", `direction-panel ${enabled ? "active" : "inactive"}`);
+  const panel = element("article", "direction-panel");
 
   const heading = element("div", "direction-heading");
   const copy = element("div");
+  const headingTarget = element("h2", "", "");
   copy.append(
     element("p", "eyebrow", directionId === "microphone" ? "Микрофон" : "Динамики"),
-    element("h2", "", `Авто → ${labelLanguage(direction.target_language)}`),
+    headingTarget,
   );
-  const directionStateText = state.connected
-    ? directionEnabledText(enabled)
-    : "Ожидание";
-  heading.append(
-    copy,
-    element("span", `state-text ${enabled ? "enabled" : "disabled"}`, directionStateText),
-  );
+  const stateBadge = element("span", "state-text", "");
+  heading.append(copy, stateBadge);
 
+  const quickEn = quickTargetButton(directionId, "en");
+  const quickRu = quickTargetButton(directionId, "ru");
   const quickTargets = element("div", "segmented");
-  quickTargets.append(
-    quickTargetButton(direction, "en"),
-    quickTargetButton(direction, "ru"),
-  );
+  quickTargets.append(quickEn, quickRu);
 
   const targetSelect = selectControl<TargetLanguageCode>(
     direction.target_language,
@@ -379,68 +692,157 @@ function directionPanel(directionId: AudioDirection): HTMLElement {
       void invokeAction(intent.command, intent.args, `${directionId}-target`);
     },
   );
-  targetSelect.disabled = state.busy !== null || !state.connected || state.snapshot.translation_running;
+
+  const enabledToggle = directionToggle(directionId);
+  const echoCheck = echoToggle(directionId);
 
   const controls = element("div", "inline-controls");
   controls.append(
-    directionToggle(direction),
+    enabledToggle.label,
     labeledControl("Target", targetSelect),
-    echoToggle(direction),
+    echoCheck.label,
   );
 
   panel.append(heading, quickTargets, controls);
-  return panel;
+
+  const mounted: MountedDirectionPanel = {
+    root: panel,
+    headingTarget,
+    stateBadge,
+    quickEn,
+    quickRu,
+    enabledLabel: enabledToggle.label,
+    enabledInput: enabledToggle.input,
+    targetSelect,
+    echoInput: echoCheck.input,
+  };
+  updateDirectionPanel(mounted, directionId);
+  return mounted;
 }
 
-function directionToggle(direction: DirectionState): HTMLElement {
+function updateDirectionPanel(
+  panel: MountedDirectionPanel,
+  directionId: AudioDirection,
+): void {
+  const direction = directionState(directionId);
   const enabled = directionEnabled(direction);
-  const intent = directionToggleIntent(direction.direction_id, !enabled);
-  const label = element("label", `direction-toggle ${enabled ? "enabled" : ""}`);
+
+  setClassIfChanged(
+    panel.root,
+    `direction-panel ${enabled ? "active" : "inactive"}`,
+  );
+  setTextIfChanged(
+    panel.headingTarget,
+    `Авто → ${labelLanguage(direction.target_language)}`,
+  );
+
+  const directionStateText = state.connected
+    ? directionEnabledText(enabled)
+    : "Ожидание";
+  setClassIfChanged(
+    panel.stateBadge,
+    `state-text ${enabled ? "enabled" : "disabled"}`,
+  );
+  setTextIfChanged(panel.stateBadge, directionStateText);
+
+  const controlsLocked =
+    state.busy !== null || !state.connected || state.snapshot.translation_running;
+  updateQuickTargetButton(panel.quickEn, direction, "en", controlsLocked);
+  updateQuickTargetButton(panel.quickRu, direction, "ru", controlsLocked);
+
+  if (panel.targetSelect.disabled !== controlsLocked) {
+    panel.targetSelect.disabled = controlsLocked;
+  }
+  if (panel.targetSelect.value !== direction.target_language) {
+    panel.targetSelect.value = direction.target_language;
+  }
+
+  setClassIfChanged(
+    panel.enabledLabel,
+    `direction-toggle ${enabled ? "enabled" : ""}`,
+  );
+  if (panel.enabledInput.checked !== enabled) {
+    panel.enabledInput.checked = enabled;
+  }
+  const enabledDisabled = state.busy !== null || !state.connected;
+  if (panel.enabledInput.disabled !== enabledDisabled) {
+    panel.enabledInput.disabled = enabledDisabled;
+  }
+
+  if (panel.echoInput.checked !== direction.echo_target_language) {
+    panel.echoInput.checked = direction.echo_target_language;
+  }
+  if (panel.echoInput.disabled !== controlsLocked) {
+    panel.echoInput.disabled = controlsLocked;
+  }
+}
+
+function directionToggle(
+  directionId: AudioDirection,
+): { label: HTMLElement; input: HTMLInputElement } {
+  const label = element("label", "direction-toggle");
   const input = element("input") as HTMLInputElement;
   input.type = "checkbox";
-  input.checked = enabled;
-  input.disabled = state.busy !== null || !state.connected;
   input.addEventListener("change", () => {
-    void invokeAction(intent.command, intent.args, `${direction.direction_id}-enabled`);
+    const intent = directionToggleIntent(directionId, input.checked);
+    void invokeAction(intent.command, intent.args, `${directionId}-enabled`);
   });
   label.append(input, element("span", "toggle-track"), element("span", "", "Канал"));
-  return label;
+  return { label, input };
 }
 
-function echoToggle(direction: DirectionState): HTMLElement {
-  const checked = direction.echo_target_language;
-  const intent = directionEchoIntent(direction.direction_id, !checked);
+function echoToggle(
+  directionId: AudioDirection,
+): { label: HTMLElement; input: HTMLInputElement } {
   const label = element("label", "inline-check");
   const input = element("input") as HTMLInputElement;
   input.type = "checkbox";
-  input.checked = checked;
-  input.disabled =
-    state.busy !== null || !state.connected || state.snapshot.translation_running;
   input.addEventListener("change", () => {
-    void invokeAction(intent.command, intent.args, `${direction.direction_id}-echo`);
+    const intent = directionEchoIntent(directionId, input.checked);
+    void invokeAction(intent.command, intent.args, `${directionId}-echo`);
   });
   label.append(input, element("span", "", "Echo target"));
-  return label;
+  return { label, input };
 }
 
 function quickTargetButton(
-  direction: DirectionState,
+  directionId: AudioDirection,
   targetLanguage: TargetLanguageCode,
-): HTMLElement {
-  const active = direction.target_language === targetLanguage;
-  const button = element("button", `segment ${active ? "active" : ""}`);
+): HTMLButtonElement {
+  const button = element("button", "segment") as HTMLButtonElement;
   button.type = "button";
   button.textContent = `→ ${targetLanguage.toUpperCase()}`;
-  button.disabled =
-    state.busy !== null ||
-    !state.connected ||
-    state.snapshot.translation_running ||
-    active;
   button.addEventListener("click", () => {
-    const intent = directionTargetIntent(direction.direction_id, targetLanguage);
-    void invokeAction(intent.command, intent.args, `${direction.direction_id}-direction`);
+    const intent = directionTargetIntent(directionId, targetLanguage);
+    void invokeAction(intent.command, intent.args, `${directionId}-direction`);
   });
   return button;
+}
+
+function updateQuickTargetButton(
+  button: HTMLButtonElement,
+  direction: DirectionState,
+  targetLanguage: TargetLanguageCode,
+  controlsLocked: boolean,
+): void {
+  const active = direction.target_language === targetLanguage;
+  setClassIfChanged(button, `segment ${active ? "active" : ""}`);
+  const disabled = controlsLocked || active;
+  if (button.disabled !== disabled) {
+    button.disabled = disabled;
+  }
+}
+
+function setTextIfChanged(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) {
+    node.textContent = text;
+  }
+}
+
+function setClassIfChanged(node: HTMLElement, className: string): void {
+  if (node.className !== className) {
+    node.className = className;
+  }
 }
 
 function routeSection(): HTMLElement {
