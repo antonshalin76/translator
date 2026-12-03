@@ -318,6 +318,19 @@ where
             self.run_json(&["--format=json", "list", "source-outputs"])?;
         let sources: Vec<RawNode> = self.run_json(&["--format=json", "list", "sources"])?;
         let sinks: Vec<RawNode> = self.run_json(&["--format=json", "list", "sinks"])?;
+        let client_props = if sink_inputs.iter().any(|stream| {
+            needs_client_metadata(&stream.properties, stream.client.as_ref(), self.profile)
+        }) || source_outputs.iter().any(|stream| {
+            needs_client_metadata(&stream.properties, stream.client.as_ref(), self.profile)
+        }) {
+            self.run_json::<Vec<RawClient>>(&["--format=json", "list", "clients"])
+                .unwrap_or_default()
+                .into_iter()
+                .map(|client| (client.index, client.properties))
+                .collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
         let fallback_restore_source_name = preferred_restore_source(&sources);
         let fallback_restore_sink_name = preferred_restore_sink(&sinks);
         let source_names: HashMap<_, _> = sources
@@ -329,6 +342,44 @@ where
             .map(|sink| (sink.index, sink.name))
             .collect();
 
+        let mut source_output_routes = Vec::new();
+        let source_outputs = source_outputs
+            .into_iter()
+            .map(|stream| {
+                let source_name = source_names.get(&stream.source).cloned();
+                let (application_name, process_binary) = resolve_stream_identity(
+                    &stream.properties,
+                    stream.client.as_ref(),
+                    &client_props,
+                );
+                let translator_owned = is_translator_owned_with_identity(
+                    &stream.properties,
+                    &application_name,
+                    &process_binary,
+                    self.profile,
+                );
+                let physical_source = source_name.as_deref().is_some_and(safe_capture_source_name);
+                if !translator_owned
+                    && let Some(source_name) = source_name.as_deref()
+                    && let Some(candidate) = self.source_output_route_candidate(
+                        stream.index,
+                        source_name,
+                        &application_name,
+                        &process_binary,
+                    )
+                {
+                    source_output_routes.push(candidate);
+                }
+                SourceOutputState {
+                    stream_id: stream.index,
+                    source_id: stream.source,
+                    source_name,
+                    translator_owned,
+                    capture_allowed: physical_source && !translator_owned,
+                }
+            })
+            .collect();
+
         let mut candidates = Vec::new();
         let mut conflicting_stream_ids = Vec::new();
         let mut stale_remote_candidates = Vec::new();
@@ -337,7 +388,8 @@ where
             let on_remote_in = sink_names
                 .get(&stream.sink)
                 .is_some_and(|name| name == REMOTE_IN_SINK);
-            let candidate = self.route_candidate(stream, &sink_names);
+            let candidate =
+                self.route_candidate(stream, &sink_names, &client_props, &source_output_routes);
             if on_remote_in {
                 if let Some(candidate) = candidate {
                     if self
@@ -357,29 +409,6 @@ where
                 candidates.push(candidate);
             }
         }
-        let mut source_output_routes = Vec::new();
-        let source_outputs = source_outputs
-            .into_iter()
-            .map(|stream| {
-                let source_name = source_names.get(&stream.source).cloned();
-                let translator_owned = is_translator_owned(&stream.properties, self.profile);
-                let physical_source = source_name.as_deref().is_some_and(safe_capture_source_name);
-                if !translator_owned
-                    && let Some(source_name) = source_name.as_deref()
-                    && let Some(candidate) =
-                        self.source_output_route_candidate(&stream, source_name)
-                {
-                    source_output_routes.push(candidate);
-                }
-                SourceOutputState {
-                    stream_id: stream.index,
-                    source_id: stream.source,
-                    source_name,
-                    translator_owned,
-                    capture_allowed: physical_source && !translator_owned,
-                }
-            })
-            .collect();
         Ok(RoutingSnapshot {
             candidates,
             source_outputs,
@@ -395,14 +424,22 @@ where
         &self,
         stream: RawSinkInput,
         sink_names: &HashMap<u32, String>,
+        client_props: &HashMap<u32, HashMap<String, String>>,
+        source_output_routes: &[SourceOutputRouteCandidate],
     ) -> Option<RouteCandidate> {
         let virtual_peer = self.is_authorized_virtual_peer(&stream);
-        if !virtual_peer && is_translator_owned(&stream.properties, self.profile) {
+        let (application_name, process_binary) =
+            resolve_stream_identity(&stream.properties, stream.client.as_ref(), client_props);
+        if !virtual_peer
+            && is_translator_owned_with_identity(
+                &stream.properties,
+                &application_name,
+                &process_binary,
+                self.profile,
+            )
+        {
             return None;
         }
-        let application_name = property(&stream.properties, "application.name").unwrap_or_default();
-        let process_binary =
-            property(&stream.properties, "application.process.binary").unwrap_or_default();
         let pipewire_node_name = property(&stream.properties, "node.name")
             .and_then(|value| pipewire_node_name(&value).map(str::to_owned));
         let application = if virtual_peer {
@@ -414,11 +451,15 @@ where
         let media_role = property(&stream.properties, "media.role");
         let description = property(&stream.properties, "media.name")
             .or_else(|| property(&stream.properties, "stream.description"));
-        let call_like = is_call_like(application, media_role.as_deref(), description.as_deref());
+        let stable_key = stable_app_key(application, &process_binary);
+        let telegram_duplex = application == AllowedApplication::Telegram
+            && has_duplex_capture(application, &stable_key, source_output_routes);
+        let call_like = is_call_like(application, media_role.as_deref(), description.as_deref())
+            || telegram_duplex;
         Some(RouteCandidate {
             stream_id: stream.index,
             application,
-            stable_app_key: stable_app_key(application, &process_binary),
+            stable_app_key: stable_key,
             application_name,
             process_binary,
             pipewire_node_name,
@@ -432,22 +473,21 @@ where
 
     fn source_output_route_candidate(
         &self,
-        stream: &RawSourceOutput,
+        stream_id: u32,
         source_name: &str,
+        application_name: &str,
+        process_binary: &str,
     ) -> Option<SourceOutputRouteCandidate> {
         let physical_source = safe_capture_source_name(source_name);
         let virtual_source = source_name == VIRTUAL_MIC_SOURCE;
         if !physical_source && !virtual_source {
             return None;
         }
-        let application_name = property(&stream.properties, "application.name").unwrap_or_default();
-        let process_binary =
-            property(&stream.properties, "application.process.binary").unwrap_or_default();
-        let application = classify_application(&application_name, &process_binary, self.profile)?;
+        let application = classify_application(application_name, process_binary, self.profile)?;
         Some(SourceOutputRouteCandidate {
-            stream_id: stream.index,
+            stream_id,
             application,
-            stable_app_key: stable_app_key(application, &process_binary),
+            stable_app_key: stable_app_key(application, process_binary),
             source_name: source_name.to_owned(),
             physical_source,
             virtual_source,
@@ -524,7 +564,7 @@ where
             )
             .is_err()
         {
-            if self.route_zoom_with_pipewire_links(candidate).is_err() {
+            if self.route_with_pipewire_links(candidate).is_err() {
                 self.selected_app_key = None;
                 return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
             }
@@ -669,11 +709,11 @@ where
         Ok(())
     }
 
-    fn route_zoom_with_pipewire_links(
-        &self,
-        candidate: &RouteCandidate,
-    ) -> Result<(), RoutingError> {
-        if candidate.application != AllowedApplication::Zoom {
+    fn route_with_pipewire_links(&self, candidate: &RouteCandidate) -> Result<(), RoutingError> {
+        if !matches!(
+            candidate.application,
+            AllowedApplication::Zoom | AllowedApplication::Telegram
+        ) {
             return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
         }
         let Some(node_name) = pipewire_route_node_name(candidate) else {
@@ -731,12 +771,15 @@ where
                 &active.original_sink_name,
                 RoutingErrorCode::RestoreFailed,
             ),
-            RouteMethod::PipeWireLinks => self.restore_zoom_pipewire_links(active),
+            RouteMethod::PipeWireLinks => self.restore_pipewire_links(active),
         }
     }
 
-    fn restore_zoom_pipewire_links(&self, active: &IncomingRoute) -> Result<(), RoutingError> {
-        if active.application != AllowedApplication::Zoom {
+    fn restore_pipewire_links(&self, active: &IncomingRoute) -> Result<(), RoutingError> {
+        if !matches!(
+            active.application,
+            AllowedApplication::Zoom | AllowedApplication::Telegram
+        ) {
             return Err(RoutingError::new(RoutingErrorCode::RestoreFailed));
         }
         let Some(node_name) = active
@@ -1215,6 +1258,8 @@ struct RawSinkInput {
     index: u32,
     sink: u32,
     #[serde(default)]
+    client: Option<serde_json::Value>,
+    #[serde(default)]
     properties: HashMap<String, String>,
 }
 
@@ -1222,6 +1267,15 @@ struct RawSinkInput {
 struct RawSourceOutput {
     index: u32,
     source: u32,
+    #[serde(default)]
+    client: Option<serde_json::Value>,
+    #[serde(default)]
+    properties: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawClient {
+    index: u32,
     #[serde(default)]
     properties: HashMap<String, String>,
 }
@@ -1327,12 +1381,14 @@ fn valid_route(route: &IncomingRoute) -> bool {
         && match route.route_method {
             RouteMethod::PulseMove => true,
             RouteMethod::PipeWireLinks => {
-                route.application == AllowedApplication::Zoom
-                    && route
-                        .pipewire_node_name
-                        .as_deref()
-                        .and_then(pipewire_node_name)
-                        .is_some()
+                matches!(
+                    route.application,
+                    AllowedApplication::Zoom | AllowedApplication::Telegram
+                ) && route
+                    .pipewire_node_name
+                    .as_deref()
+                    .and_then(pipewire_node_name)
+                    .is_some()
             }
         }
 }
@@ -1342,6 +1398,41 @@ fn property(properties: &HashMap<String, String>, key: &str) -> Option<String> {
         .get(key)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn raw_client_id(value: Option<&serde_json::Value>) -> Option<u32> {
+    match value? {
+        serde_json::Value::Number(num) => num.as_u64().and_then(|v| u32::try_from(v).ok()),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn needs_client_metadata(
+    properties: &HashMap<String, String>,
+    client: Option<&serde_json::Value>,
+    profile: RoutingProfile,
+) -> bool {
+    !is_translator_owned(properties, profile)
+        && raw_client_id(client).is_some()
+        && (property(properties, "application.name").is_none()
+            || property(properties, "application.process.binary").is_none())
+}
+
+fn resolve_stream_identity(
+    properties: &HashMap<String, String>,
+    client: Option<&serde_json::Value>,
+    client_props: &HashMap<u32, HashMap<String, String>>,
+) -> (String, String) {
+    let client_map = raw_client_id(client).and_then(|id| client_props.get(&id));
+    let application_name = property(properties, "application.name")
+        .or_else(|| client_map.and_then(|props| property(props, "application.name")))
+        .or_else(|| property(properties, "node.name"))
+        .unwrap_or_default();
+    let process_binary = property(properties, "application.process.binary")
+        .or_else(|| client_map.and_then(|props| property(props, "application.process.binary")))
+        .unwrap_or_default();
+    (application_name, process_binary)
 }
 
 fn classify_application(
@@ -1355,7 +1446,7 @@ fn classify_application(
     if profile == RoutingProfile::SyntheticValidation && live_binary == "paplay" {
         return Some(AllowedApplication::SyntheticValidation);
     }
-    if live_binary.contains("telegram") || name.contains("telegram desktop") {
+    if live_binary.contains("telegram") || name == "telegram" || name.contains("telegram desktop") {
         Some(AllowedApplication::Telegram)
     } else if live_binary == "firefox" || name.starts_with("firefox") {
         Some(AllowedApplication::Firefox)
@@ -1457,9 +1548,21 @@ fn is_browser_duplex_candidate(
     matches!(
         candidate.application,
         AllowedApplication::Firefox | AllowedApplication::Chromium | AllowedApplication::Chrome
-    ) && source_output_routes.iter().any(|output| {
-        output.application == candidate.application
-            && output.stable_app_key == candidate.stable_app_key
+    ) && has_duplex_capture(
+        candidate.application,
+        &candidate.stable_app_key,
+        source_output_routes,
+    )
+}
+
+fn has_duplex_capture(
+    application: AllowedApplication,
+    stable_key: &str,
+    source_output_routes: &[SourceOutputRouteCandidate],
+) -> bool {
+    source_output_routes.iter().any(|output| {
+        output.application == application
+            && output.stable_app_key == stable_key
             && (output.physical_source || output.virtual_source)
     })
 }
@@ -1521,7 +1624,10 @@ fn safe_capture_source_name(name: &str) -> bool {
 }
 
 fn pipewire_route_node_name(candidate: &RouteCandidate) -> Option<&str> {
-    if candidate.application == AllowedApplication::Zoom {
+    if matches!(
+        candidate.application,
+        AllowedApplication::Zoom | AllowedApplication::Telegram
+    ) {
         candidate
             .pipewire_node_name
             .as_deref()
@@ -1556,18 +1662,25 @@ fn same_route_identity(active: &IncomingRoute, candidate: &RouteCandidate) -> bo
 }
 
 fn is_translator_owned(properties: &HashMap<String, String>, profile: RoutingProfile) -> bool {
+    let application = property(properties, "application.name").unwrap_or_default();
+    let binary = property(properties, "application.process.binary").unwrap_or_default();
+    is_translator_owned_with_identity(properties, &application, &binary, profile)
+}
+
+fn is_translator_owned_with_identity(
+    properties: &HashMap<String, String>,
+    application_name: &str,
+    process_binary: &str,
+    profile: RoutingProfile,
+) -> bool {
     if properties
         .get("translator.owner")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     {
         return true;
     }
-    let application = property(properties, "application.name")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let binary = property(properties, "application.process.binary")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let application = application_name.to_ascii_lowercase();
+    let binary = process_binary.to_ascii_lowercase();
     if profile == RoutingProfile::SyntheticValidation && binary == "paplay" {
         return false;
     }
