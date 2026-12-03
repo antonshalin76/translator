@@ -842,6 +842,16 @@ class GeminiLiveProvider:
                                         model_id,
                                         cooldown_s=rate_limit.cooldown_s,
                                     )
+                                    if (
+                                        self._tts_scheduler.next_decision(
+                                            session.voice_clone_tts_model
+                                        ).action
+                                        == "fallback"
+                                    ):
+                                        await self._activate_tts_fallback(
+                                            session, tts_queue
+                                        )
+                                        deferred_segment = None
                                     break
                                 raise orig from None
                             break
