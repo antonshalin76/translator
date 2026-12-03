@@ -1004,14 +1004,14 @@ class GeminiLiveProvider:
                         if (
                             not session.tts_fallback_active
                             and not session.tts_in_flight
-                            and tts_queue.empty()
-                            and not segmenter.has_buffered_text()
                             and _has_turn_output(message, server_content)
                             and self._tts_scheduler.next_decision(
                                 session.voice_clone_tts_model
                             ).action
                             == "fallback"
                         ):
+                            cancel_idle_timer()
+                            segmenter.clear()
                             await self._activate_tts_fallback(session, tts_queue)
                         if session.tts_fallback_active:
                             cancel_idle_timer()

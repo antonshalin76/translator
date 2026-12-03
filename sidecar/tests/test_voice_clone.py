@@ -1427,3 +1427,108 @@ def test_voice_clone_local_rpm_exhaustion_switches_to_native_audio_on_next_turn_
         assert degraded[0].safe_error.code is SafeErrorCode.RATE_LIMITED
 
     asyncio.run(run())
+
+
+def test_voice_clone_rpm_exhaustion_with_stale_buffered_tail_switches_immediately_on_next_turn() -> None:
+    async def run() -> None:
+        scheduler = VoiceCloneTtsScheduler(rpm_limit=1, max_wait_s=8.0, now=lambda: 100.0)
+        scheduler.record_rate_limit("gemini-3.8-flash-tts", cooldown_s=3600.0)
+
+        turn1_audio_emitted = asyncio.Event()
+        turn2_audio_emitted = asyncio.Event()
+        keep_open = asyncio.Event()
+        cloned_pcm = b"\x44" * GEMINI_OUTPUT_FRAME_BYTES
+        native_pcm = b"\x55" * GEMINI_OUTPUT_FRAME_BYTES
+        long_sentence = (
+            "This first sentence is definitely longer than eighty characters so it flushes immediately."
+        )
+
+        class _StaleTailSession:
+            async def send_realtime_input(self, *, audio: Any) -> None:
+                return None
+
+            async def receive(self) -> AsyncIterator[Any]:
+                # Turn 1 emits >=80 char sentence (exhausts RPM) + short <80 char tail held behind 900ms timer.
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text=f"{long_sentence} Short tail.",
+                            finished=True,
+                        ),
+                        turn_complete=True,
+                    )
+                )
+                await asyncio.wait_for(turn1_audio_emitted.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+                # Turn 2 arrives well before 900ms while stale "Short tail." is still in segmenter:
+                # fallback must still activate immediately and emit native_pcm.
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=native_pcm))]
+                        ),
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(text="Second turn.", finished=True),
+                        turn_complete=True,
+                    )
+                )
+                await keep_open.wait()
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            yield _StaleTailSession()
+
+        tts_calls: list[tuple[str, str]] = []
+
+        async def ok_tts(text: str, tts_model: str, voice_id: str, api_key: str):
+            tts_calls.append((tts_model, text))
+            yield cloned_pcm
+
+        published: list[object] = []
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            published.extend(batch)
+            commit()
+            for ev in batch:
+                if isinstance(ev, ProviderAudioDelta):
+                    if ev.pcm == cloned_pcm:
+                        turn1_audio_emitted.set()
+                    elif ev.pcm == native_pcm:
+                        turn2_audio_emitted.set()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(
+                voice_clone_idle_flush_ms=1400,
+                voice_clone_turn_flush_ms=900,
+                voice_clone_min_segment_chars=80,
+                voice_clone_rpm_limit=1,
+                voice_clone_max_wait_s=8.0,
+                connect_timeout_s=2.0,
+            ),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=ok_tts,
+            tts_scheduler=scheduler,
+        )
+        req = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        await provider.open_session(req, publish)
+
+        await asyncio.wait_for(turn2_audio_emitted.wait(), timeout=2.0)
+        keep_open.set()
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+        assert tts_calls == [("gemini-3.8-flash-lite-tts", long_sentence)]
+        audio_events = [ev for ev in published if isinstance(ev, ProviderAudioDelta)]
+        assert [ev.pcm for ev in audio_events] == [cloned_pcm, native_pcm]
+        assert [ev.sequence for ev in audio_events] == [0, 1]
+        assert any(
+            isinstance(ev, ProviderHealth) and ev.state is ProviderState.DEGRADED
+            for ev in published
+        )
+
+    asyncio.run(run())
