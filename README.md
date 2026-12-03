@@ -8,7 +8,8 @@ Translator translates both directions concurrently via Google Gemini Live Transl
 
 - **Input audio:** continuous 16 kHz mono s16le PCM streamed from the physical microphone and routed call playback (`Translator_Remote_In`). Source language is detected automatically.
 - **Output audio:** native 24 kHz mono s16le translated speech from Gemini played to `Translator_Virtual_Mic` (for the call peer) and headphones (with independent original/translation mix levels).
-- **Controls:** BCP-47 `target_language` per direction (20 supported languages, defaults `microphone -> en`, `speaker -> ru`) and `echo_target_language` (default `false`).
+- **Optional microphone voice clone:** when `VOICE_ID` is configured in `.env` and toggled on for `microphone`, translation text cascades inside the sidecar through Gemini Voice Replication (`gemini-3.8-flash-lite-tts` default or `gemini-3.8-flash-tts`), keeping the stored voice's 1-year TTL renewed automatically via startup check + monthly `translator-voice-keepalive.timer`.
+- **Controls:** BCP-47 `target_language` per direction (20 supported languages, defaults `microphone -> en`, `speaker -> ru`), `echo_target_language` (default `false`), and optional `microphone` voice clone + TTS model selector.
 - **Cloud egress:** audio always leaves the machine for Gemini Live API inference (`audio_leaves_machine: true`).
 
 ## Architecture

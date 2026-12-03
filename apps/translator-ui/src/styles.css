@@ -472,6 +472,21 @@ select {
   margin: 14px 0 10px;
 }
 
+.voice-clone-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e0e5e7;
+}
+
+.voice-clone-hint {
+  color: #697880;
+  font-size: 12px;
+}
+
 dl {
   margin: 0;
 }

@@ -719,6 +719,9 @@ async fn main() -> ExitCode {
     store.set_provider_ready(
         std::env::var("GEMINI_API_KEY").is_ok_and(|value| !value.trim().is_empty()),
     );
+    store.set_voice_clone_available(
+        std::env::var("VOICE_ID").is_ok_and(|value| !value.trim().is_empty()),
+    );
     if let Some(state_parent) = user_state_parent() {
         match DebugCaptureStore::open(&state_parent, DebugCaptureLimits::default()) {
             Ok(capture_store) => store.configure_debug_capture(capture_store),

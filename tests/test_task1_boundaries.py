@@ -118,7 +118,13 @@ class Task1BoundaryTests(unittest.TestCase):
         )
 
         open_fields = {f.name: f for f in messages["OpenProviderSession"].field}
-        for name in ("target_language_code", "echo_target_language", "model_id"):
+        for name in (
+            "target_language_code",
+            "echo_target_language",
+            "model_id",
+            "voice_clone_enabled",
+            "voice_clone_tts_model",
+        ):
             self.assertIn(name, open_fields)
 
         opened_fields = {f.name: f for f in messages["ProviderSessionOpened"].field}

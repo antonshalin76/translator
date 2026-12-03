@@ -172,6 +172,29 @@ def test_lifecycle_messages_use_distinct_versions_and_stable_identity() -> None:
             {**golden, "schema_version": "translator.provider.health.v1"}
         )
 
+    mic_cloned = OpenProviderSession.model_validate(
+        {
+            **golden,
+            "voice_clone_enabled": True,
+            "voice_clone_tts_model": "gemini-3.8-flash-tts",
+        }
+    )
+    assert mic_cloned.voice_clone_enabled is True
+    assert mic_cloned.voice_clone_tts_model == "gemini-3.8-flash-tts"
+
+    with pytest.raises(ValidationError):
+        OpenProviderSession.model_validate(
+            {**golden, "voice_clone_tts_model": "gemini-unknown-tts"}
+        )
+    with pytest.raises(ValidationError):
+        OpenProviderSession.model_validate(
+            {
+                **golden,
+                "direction_id": "speaker",
+                "voice_clone_enabled": True,
+            }
+        )
+
 
 def test_runtime_debug_update_and_probe_have_distinct_versioned_contracts() -> None:
     session_id = uuid4()

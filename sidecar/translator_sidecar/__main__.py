@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
 import signal
+import sys
 import time
 from pathlib import Path
 from uuid import UUID
 
-from .gemini_provider import GeminiLiveConfig
+from .gemini_provider import GeminiLiveConfig, classify_gemini_error
 from .gemini_runtime import GeminiLiveProvider
 from .grpc_server import ProviderGrpcServer, SidecarServerConfig
+from .voice_keepalive import DEFAULT_VOICE_ID_ENV, ensure_voice_keepalive
 
 
 def _required_environment(name: str) -> str:
@@ -33,6 +37,27 @@ def _build_server(config: SidecarServerConfig) -> ProviderGrpcServer:
     )
 
 
+async def _run_startup_keepalive() -> None:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    voice_id = os.environ.get(DEFAULT_VOICE_ID_ENV, "").strip()
+    if not api_key or not voice_id:
+        return
+    try:
+        result = await asyncio.to_thread(ensure_voice_keepalive, api_key, voice_id)
+        print(json.dumps(result.to_safe_dict()), file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "event": "voice_keepalive_failed",
+                    "code": classify_gemini_error(exc).value,
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 async def _serve() -> None:
     config = SidecarServerConfig(
         socket_path=Path(_required_environment("TRANSLATOR_SIDECAR_SOCKET")),
@@ -47,9 +72,14 @@ async def _serve() -> None:
 
     server = _build_server(config)
     await server.start()
+    keepalive_task = asyncio.create_task(_run_startup_keepalive())
     try:
         await stopped.wait()
     finally:
+        if not keepalive_task.done():
+            keepalive_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await keepalive_task
         await server.stop()
 
 

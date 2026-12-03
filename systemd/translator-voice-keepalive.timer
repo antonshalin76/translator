@@ -1,0 +1,11 @@
+[Unit]
+Description=Monthly keep-alive check for Gemini stored replicated voice
+Documentation=file:%h/.local/share/doc/translator/
+
+[Timer]
+OnCalendar=monthly
+Persistent=true
+RandomizedDelaySec=6h
+
+[Install]
+WantedBy=timers.target

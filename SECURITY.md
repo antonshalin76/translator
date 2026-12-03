@@ -21,6 +21,6 @@ Do not include real meeting audio, transcripts, translation text, API keys, bear
 
 ## Secret Handling
 
-Use `.env` or a user-level service override outside the repository for local credentials (`GEMINI_API_KEY`). `.env` is ignored; `.env.example` documents variable names without values.
+Use `.env` or a user-level service override outside the repository for local credentials (`GEMINI_API_KEY`) and server-side replicated voice identifiers (`VOICE_ID`). `.env` is ignored; `.env.example` documents variable names without values. `VOICE_ID` never leaves the Python sidecar except as boolean `voice_clone_available` status.
 
 If a real key is ever committed or pasted into a public issue, rotate it immediately before continuing work.

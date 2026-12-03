@@ -1,13 +1,14 @@
 use translator_core::{
     AudioDirection, CloseProviderSession, CloseRequestReason, CloseSessionVersion, ComputeDevice,
-    ModelHealth, ModelKind, ModelState, OpenProviderSession, OpenSessionVersion, PcmFormat,
-    PrivacySafeLogEvent, PrivacySafeProviderError, ProviderAudioDelta, ProviderAudioDeltaVersion,
-    ProviderCapabilities, ProviderHealth, ProviderHealthVersion, ProviderId, ProviderInputFrame,
-    ProviderInputVersion, ProviderLatency, ProviderLatencyVersion, ProviderProbeRequest,
-    ProviderProbeRequestVersion, ProviderProbeResponse, ProviderProbeResponseVersion,
-    ProviderQueues, ProviderSessionClosed, ProviderSessionOpened, ProviderState, RequiredTrue,
-    SafeErrorCode, SampleFormat, SessionCloseReason, SessionClosedVersion, SessionOpenedVersion,
-    TargetLanguageCode, UpdateDebugText, UpdateDebugTextVersion,
+    DEFAULT_VOICE_CLONE_TTS_MODEL, ModelHealth, ModelKind, ModelState, OpenProviderSession,
+    OpenSessionVersion, PcmFormat, PrivacySafeLogEvent, PrivacySafeProviderError,
+    ProviderAudioDelta, ProviderAudioDeltaVersion, ProviderCapabilities, ProviderHealth,
+    ProviderHealthVersion, ProviderId, ProviderInputFrame, ProviderInputVersion, ProviderLatency,
+    ProviderLatencyVersion, ProviderProbeRequest, ProviderProbeRequestVersion,
+    ProviderProbeResponse, ProviderProbeResponseVersion, ProviderQueues, ProviderSessionClosed,
+    ProviderSessionOpened, ProviderState, RequiredTrue, SafeErrorCode, SampleFormat,
+    SessionCloseReason, SessionClosedVersion, SessionOpenedVersion, TargetLanguageCode,
+    UpdateDebugText, UpdateDebugTextVersion, VoiceCloneTtsModel,
 };
 use uuid::Uuid;
 
@@ -97,6 +98,8 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
         requested_input_format: input_pcm_format(),
         requested_output_format: output_pcm_format(),
         debug_text_enabled: false,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: VoiceCloneTtsModel::default(),
     };
     let opened = ProviderSessionOpened {
         schema_version: SessionOpenedVersion::V1,
@@ -151,9 +154,46 @@ fn lifecycle_messages_use_distinct_versions_and_stable_identity() {
     legacy_gemini_model["model_id"] = "gemini-3.5-live-translate-preview".into();
     assert!(serde_json::from_value::<OpenProviderSession>(legacy_gemini_model).is_err());
 
-    let mut wrong_version = expected;
+    let mut wrong_version = expected.clone();
     wrong_version["schema_version"] = "translator.provider.health.v1".into();
     assert!(serde_json::from_value::<OpenProviderSession>(wrong_version).is_err());
+
+    let mut legacy_defaults = expected.clone();
+    legacy_defaults
+        .as_object_mut()
+        .unwrap()
+        .remove("voice_clone_enabled");
+    legacy_defaults
+        .as_object_mut()
+        .unwrap()
+        .remove("voice_clone_tts_model");
+    let decoded_default: OpenProviderSession =
+        serde_json::from_value(legacy_defaults).expect("defaults should apply");
+    assert!(!decoded_default.voice_clone_enabled);
+    assert_eq!(
+        decoded_default.voice_clone_tts_model.as_str(),
+        DEFAULT_VOICE_CLONE_TTS_MODEL
+    );
+
+    let mut mic_cloned = expected.clone();
+    mic_cloned["voice_clone_enabled"] = serde_json::json!(true);
+    mic_cloned["voice_clone_tts_model"] = serde_json::json!("gemini-3.8-flash-tts");
+    let decoded_cloned: OpenProviderSession =
+        serde_json::from_value(mic_cloned).expect("microphone voice clone should deserialize");
+    assert!(decoded_cloned.voice_clone_enabled);
+    assert_eq!(
+        decoded_cloned.voice_clone_tts_model.as_str(),
+        "gemini-3.8-flash-tts"
+    );
+
+    let mut bad_tts_model = expected.clone();
+    bad_tts_model["voice_clone_tts_model"] = serde_json::json!("gemini-unknown-tts");
+    assert!(serde_json::from_value::<OpenProviderSession>(bad_tts_model).is_err());
+
+    let mut speaker_cloned = expected;
+    speaker_cloned["direction_id"] = serde_json::json!("speaker");
+    speaker_cloned["voice_clone_enabled"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<OpenProviderSession>(speaker_cloned).is_err());
     assert!(
         serde_json::from_value::<CloseProviderSession>(serde_json::json!({
             "schema_version": "translator.provider.close_session.v1",

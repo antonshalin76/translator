@@ -397,6 +397,18 @@ fn mutation_error_response(error: RuntimeMutationError) -> axum::response::Respo
         RuntimeMutationError::InvalidTargetLanguage => {
             ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_target_language").into_response()
         }
+        RuntimeMutationError::InvalidVoiceCloneTtsModel => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_voice_clone_tts_model")
+                .into_response()
+        }
+        RuntimeMutationError::InvalidVoiceCloneDirection => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_voice_clone_direction")
+                .into_response()
+        }
+        RuntimeMutationError::VoiceCloneUnavailable => {
+            ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "voice_clone_unavailable")
+                .into_response()
+        }
         RuntimeMutationError::DebugCaptureUnavailable => {
             ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "debug_capture_unavailable")
                 .into_response()

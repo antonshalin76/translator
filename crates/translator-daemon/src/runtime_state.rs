@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use translator_audio::{AudioGraphState, DeviceState, RouteCandidate, RoutingState};
-use translator_core::{AudioDirection, DEFAULT_GEMINI_MODEL_ID, ProviderId, TargetLanguageCode};
+use translator_core::{
+    AudioDirection, DEFAULT_GEMINI_MODEL_ID, ProviderId, TargetLanguageCode, VoiceCloneTtsModel,
+};
 
 use crate::{
     DebugCaptureSession, DebugCaptureStopReason, DebugCaptureStore, DebugTextBuffer,
@@ -22,6 +24,7 @@ pub struct RuntimeSnapshot {
     pub audio_mix: AudioMixState,
     pub provider_id: ProviderId,
     pub provider_ready: bool,
+    pub voice_clone_available: bool,
     pub model_id: String,
     pub audio_leaves_machine: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +55,7 @@ impl Default for RuntimeSnapshot {
             audio_mix: AudioMixState::default(),
             provider_id: ProviderId::Gemini,
             provider_ready: false,
+            voice_clone_available: false,
             model_id: DEFAULT_GEMINI_MODEL_ID.to_owned(),
             audio_leaves_machine: true,
             audio_graph: None,
@@ -87,6 +91,8 @@ pub struct DirectionState {
     pub target_language: TargetLanguageCode,
     pub echo_target_language: bool,
     pub enabled: bool,
+    pub voice_clone_enabled: bool,
+    pub voice_clone_tts_model: VoiceCloneTtsModel,
 }
 
 impl DirectionState {
@@ -96,6 +102,8 @@ impl DirectionState {
             target_language,
             echo_target_language: false,
             enabled: true,
+            voice_clone_enabled: false,
+            voice_clone_tts_model: VoiceCloneTtsModel::default(),
         }
     }
 }
@@ -103,6 +111,9 @@ impl DirectionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeMutationError {
     InvalidTargetLanguage,
+    InvalidVoiceCloneTtsModel,
+    InvalidVoiceCloneDirection,
+    VoiceCloneUnavailable,
     DebugCaptureUnavailable,
     DebugCaptureStopped(DebugCaptureStopReason),
     InvalidAudioMixVolume,
@@ -115,6 +126,8 @@ pub struct DirectionPatch {
     pub target_language: Option<String>,
     pub echo_target_language: Option<bool>,
     pub enabled: Option<bool>,
+    pub voice_clone_enabled: Option<bool>,
+    pub voice_clone_tts_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -260,6 +273,21 @@ impl RuntimeStore {
         self.publish_snapshot_changed();
     }
 
+    pub fn set_voice_clone_available(&self, available: bool) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if snapshot.voice_clone_available == available {
+            return;
+        }
+        snapshot.voice_clone_available = available;
+        if !available {
+            for direction in &mut snapshot.directions {
+                direction.voice_clone_enabled = false;
+            }
+        }
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
     pub fn subscribe_debug_text(&self) -> watch::Receiver<bool> {
         self.debug_text_watch.subscribe()
     }
@@ -347,7 +375,20 @@ impl RuntimeStore {
             .map(TargetLanguageCode::try_new)
             .transpose()
             .map_err(|_| RuntimeMutationError::InvalidTargetLanguage)?;
+        let voice_clone_tts_model = patch
+            .voice_clone_tts_model
+            .map(VoiceCloneTtsModel::try_new)
+            .transpose()
+            .map_err(|_| RuntimeMutationError::InvalidVoiceCloneTtsModel)?;
+        if patch.direction_id != AudioDirection::Microphone
+            && (patch.voice_clone_enabled == Some(true) || voice_clone_tts_model.is_some())
+        {
+            return Err(RuntimeMutationError::InvalidVoiceCloneDirection);
+        }
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if patch.voice_clone_enabled == Some(true) && !snapshot.voice_clone_available {
+            return Err(RuntimeMutationError::VoiceCloneUnavailable);
+        }
         let direction = direction_mut(&mut snapshot, patch.direction_id);
         if let Some(target_language) = target_language {
             direction.target_language = target_language;
@@ -357,6 +398,13 @@ impl RuntimeStore {
         }
         if let Some(enabled) = patch.enabled {
             direction.enabled = enabled;
+        }
+        if let Some(voice_clone_enabled) = patch.voice_clone_enabled {
+            direction.voice_clone_enabled =
+                patch.direction_id == AudioDirection::Microphone && voice_clone_enabled;
+        }
+        if let Some(voice_clone_tts_model) = voice_clone_tts_model {
+            direction.voice_clone_tts_model = voice_clone_tts_model;
         }
         drop(snapshot);
         self.publish_snapshot_changed();

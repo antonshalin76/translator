@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import {
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
+  DEFAULT_VOICE_CLONE_TTS_MODEL,
   type DebugTextSnapshot,
   type RuntimeSnapshot,
 } from "./uiModel";
@@ -220,6 +221,7 @@ function makeSnapshot(overrides: Partial<RuntimeSnapshot> = {}): RuntimeSnapshot
     debug_capture_enabled: false,
     provider_id: "gemini",
     provider_ready: true,
+    voice_clone_available: true,
     model_id: DEFAULT_GEMINI_MODEL_ID,
     audio_leaves_machine: true,
     audio_mix: { ...DEFAULT_AUDIO_MIX },
@@ -229,12 +231,16 @@ function makeSnapshot(overrides: Partial<RuntimeSnapshot> = {}): RuntimeSnapshot
         target_language: "en",
         echo_target_language: false,
         enabled: true,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,
       },
       {
         direction_id: "speaker",
         target_language: "ru",
         echo_target_language: false,
         enabled: true,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,
       },
     ],
     routes: {
@@ -282,6 +288,12 @@ mock.module("@tauri-apps/api/core", () => ({
         }
         if (typeof args?.enabled === "boolean") {
           target.enabled = args.enabled;
+        }
+        if (typeof args?.voiceCloneEnabled === "boolean") {
+          target.voice_clone_enabled = args.voiceCloneEnabled;
+        }
+        if (typeof args?.voiceCloneTtsModel === "string") {
+          target.voice_clone_tts_model = args.voiceCloneTtsModel as typeof target.voice_clone_tts_model;
         }
       }
       return structuredClone(currentSnapshot);
@@ -355,7 +367,9 @@ afterEach(() => {
 });
 
 function getDirectionSelects(root: FakeElement): [FakeElement, FakeElement] {
-  const selects = root.findAll((el) => el.tagName === "select");
+  const selects = root.findAll(
+    (el) => el.tagName === "select" && el.getAttribute("data-control") === "target-language",
+  );
   expect(selects.length).toBe(2);
   return [selects[0]!, selects[1]!];
 }
@@ -454,12 +468,29 @@ describe("DOM control stability across status polls", () => {
 
     const micPanel = getDirectionPanel(rootEl, 0);
     const speakerPanel = getDirectionPanel(rootEl, 1);
-    const micSelect = micPanel.findOne((el) => el.tagName === "select");
-    const speakerSelect = speakerPanel.findOne((el) => el.tagName === "select");
+    const micSelect = micPanel.findOne(
+      (el) => el.tagName === "select" && el.getAttribute("data-control") === "target-language",
+    );
+    const speakerSelect = speakerPanel.findOne(
+      (el) => el.tagName === "select" && el.getAttribute("data-control") === "target-language",
+    );
     const micCheckboxes = micPanel.findAll((el) => el.tagName === "input" && el.type === "checkbox");
-    expect(micCheckboxes.length).toBe(2);
+    expect(micCheckboxes.length).toBe(3);
     const micEnabledCheckbox = micCheckboxes[0]!;
     const micEchoCheckbox = micCheckboxes[1]!;
+    const micVoiceCloneCheckbox = micPanel.findOne(
+      (el) => el.tagName === "input" && el.getAttribute("data-control") === "voice-clone-enabled",
+    );
+    const micVoiceCloneSelect = micPanel.findOne(
+      (el) => el.tagName === "select" && el.getAttribute("data-control") === "voice-clone-tts-model",
+    );
+    expect(
+      speakerPanel.findAll(
+        (el) => el.getAttribute("data-control") === "voice-clone-enabled",
+      ).length,
+    ).toBe(0);
+    expect(micVoiceCloneCheckbox.disabled).toBe(false);
+    expect(micVoiceCloneSelect.disabled).toBe(true);
 
     micSelect.value = "de";
     micSelect.dispatchEvent("change");
@@ -522,6 +553,72 @@ describe("DOM control stability across status polls", () => {
     expect(micEchoCheckbox.disabled).toBe(false);
     expect(micSelect.detachCount).toBe(0);
     expect(speakerSelect.detachCount).toBe(0);
+    expect(micVoiceCloneSelect.detachCount).toBe(0);
+  });
+
+  test("microphone voice clone toggle and TTS model selector stay attached across 2s polls", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const toggle = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-enabled",
+    );
+    const modelSelect = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-tts-model",
+    );
+
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(false);
+    expect(modelSelect.disabled).toBe(true);
+
+    toggle.checked = true;
+    toggle.dispatchEvent("change");
+    await flushAsync();
+    expect(modelSelect.disabled).toBe(false);
+    expect(modelSelect.detachCount).toBe(0);
+
+    modelSelect.value = "gemini-3.8-flash-tts";
+    modelSelect.dispatchEvent("change");
+    await flushAsync();
+    expect(modelSelect.value).toBe("gemini-3.8-flash-tts");
+    expect(rootEl.textContent).toContain("Voice Clone (gemini-3.8-flash-tts)");
+
+    // 2s poll while running locks both controls in place without detaching
+    currentSnapshot = makeSnapshot({
+      translation_running: true,
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: true,
+          voice_clone_enabled: true,
+          voice_clone_tts_model: "gemini-3.8-flash-tts",
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: false,
+          enabled: true,
+        },
+      ],
+    });
+    intervalCallback?.();
+    await flushAsync();
+
+    expect(toggle.disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(true);
+    expect(modelSelect.detachCount).toBe(0);
+
+    // Unavailable VOICE_ID disables toggle and shows hint
+    currentSnapshot = makeSnapshot({ voice_clone_available: false });
+    intervalCallback?.();
+    await flushAsync();
+    expect(toggle.disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(true);
+    expect(micPanel.textContent).toContain("VOICE_ID не задан");
+    expect(modelSelect.detachCount).toBe(0);
   });
 
   test("audio-mix slider reconciles back to daemon value when poll overlaps 150ms debounce", async () => {

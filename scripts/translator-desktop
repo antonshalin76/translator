@@ -4,10 +4,14 @@ set -euo pipefail
 script_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
 project_root="$(cd -- "$(dirname -- "${script_path}")/.." && pwd)"
 unit_source="${project_root}/systemd/translator.service"
+keepalive_service_source="${project_root}/systemd/translator-voice-keepalive.service"
+keepalive_timer_source="${project_root}/systemd/translator-voice-keepalive.timer"
 config_root="${XDG_CONFIG_HOME:-"$HOME/.config"}"
 systemd_user_dir="${XDG_CONFIG_HOME:-"$HOME/.config"}/systemd/user"
 autostart_dir="${XDG_CONFIG_HOME:-"$HOME/.config"}/autostart"
 unit_target="${systemd_user_dir}/translator.service"
+keepalive_service_target="${systemd_user_dir}/translator-voice-keepalive.service"
+keepalive_timer_target="${systemd_user_dir}/translator-voice-keepalive.timer"
 autostart_target="${autostart_dir}/translator-ui.desktop"
 user_bin_dir="${HOME}/.local/bin"
 command_target="${user_bin_dir}/translator"
@@ -116,9 +120,16 @@ install_unit() {
   install_ui_binary_if_available
   install -d -m 700 "${systemd_user_dir}"
   install -m 600 "${unit_source}" "${unit_target}"
+  if [ -f "${keepalive_service_source}" ] && [ -f "${keepalive_timer_source}" ]; then
+    install -m 600 "${keepalive_service_source}" "${keepalive_service_target}"
+    install -m 600 "${keepalive_timer_source}" "${keepalive_timer_target}"
+  fi
   write_autostart
   systemctl --user daemon-reload
   systemctl --user enable translator.service
+  if [ -f "${keepalive_timer_target}" ]; then
+    systemctl --user enable --now translator-voice-keepalive.timer || true
+  fi
 }
 
 unit_file_loaded() {
@@ -262,14 +273,16 @@ case "${1:-}" in
   disable)
     stop_unit_if_loaded
     systemctl --user disable translator.service
+    systemctl --user disable --now translator-voice-keepalive.timer 2>/dev/null || true
     ;;
   uninstall)
     stop_unit_if_loaded
     disable_unit_if_loaded
+    systemctl --user disable --now translator-voice-keepalive.timer 2>/dev/null || true
     remove_command_if_owned
-    rm -f -- "${unit_target}" "${autostart_target}"
+    rm -f -- "${unit_target}" "${keepalive_service_target}" "${keepalive_timer_target}" "${autostart_target}"
     systemctl --user daemon-reload
-    systemctl --user reset-failed translator.service || true
+    systemctl --user reset-failed translator.service translator-voice-keepalive.service || true
     cleanup_audio_graph
     ;;
   *)

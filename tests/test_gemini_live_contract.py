@@ -171,18 +171,23 @@ class GeminiLiveContractTests(unittest.TestCase):
         self.assertEqual(len(sample_entries), 2)
         self.assertIn("ld_library_path", sample_entries[0][1].lower())
 
-        unit_text = (ROOT / "systemd/translator.service").read_text(encoding="utf-8")
-        entries = _parse_systemd_section_entries(unit_text, "Service")
-        self.assertGreater(len(entries), 0)
-        self.assertIn(("EnvironmentFile", "-%h/Source/translator/.env"), entries)
-        for key, value in entries:
-            combined = f"{key}={value}".lower()
-            for forbidden in ("ld_library_path", "cuda", "ollama", "cudnn", "uncle-freud-bot"):
-                self.assertNotIn(forbidden, combined)
+        for rel in (
+            "systemd/translator.service",
+            "systemd/translator-voice-keepalive.service",
+        ):
+            unit_text = (ROOT / rel).read_text(encoding="utf-8")
+            entries = _parse_systemd_section_entries(unit_text, "Service")
+            self.assertGreater(len(entries), 0)
+            self.assertIn(("EnvironmentFile", "-%h/Source/translator/.env"), entries)
+            for key, value in entries:
+                combined = f"{key}={value}".lower()
+                for forbidden in ("ld_library_path", "cuda", "ollama", "cudnn", "uncle-freud-bot"):
+                    self.assertNotIn(forbidden, combined)
 
     def test_env_example_only_declares_gemini_and_non_secret_overrides(self) -> None:
         keys = _declared_env_keys(ROOT / ".env.example")
         self.assertIn("GEMINI_API_KEY", keys)
+        self.assertIn("VOICE_ID", keys)
         self.assertIn("TRANSLATOR_DAEMON_URL", keys)
         self.assertNotIn("GEMINI_TRANSLATE_MODEL", keys)
         for forbidden_prefix in (

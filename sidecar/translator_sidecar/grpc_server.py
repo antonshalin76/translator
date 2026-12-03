@@ -17,6 +17,7 @@ import grpc
 from .gemini_runtime import GeminiProviderProtocolError
 from .generated.translator.provider.v1 import provider_pb2, provider_pb2_grpc
 from .provider_contract import (
+    DEFAULT_VOICE_CLONE_TTS_MODEL,
     AudioDirection,
     CancelReason,
     CancelUtterance,
@@ -895,6 +896,10 @@ def _open_from_proto(value) -> OpenProviderSession:
         requested_input_format=_pcm_from_proto(value.requested_input_format),
         requested_output_format=_pcm_from_proto(value.requested_output_format),
         debug_text_enabled=value.debug_text_enabled,
+        voice_clone_enabled=value.voice_clone_enabled,
+        voice_clone_tts_model=(
+            value.voice_clone_tts_model or DEFAULT_VOICE_CLONE_TTS_MODEL
+        ),
     )
 
 

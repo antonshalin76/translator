@@ -4,7 +4,9 @@ import {
   BusyTracker,
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
+  DEFAULT_VOICE_CLONE_TTS_MODEL,
   SUPPORTED_TARGET_LANGUAGES,
+  SUPPORTED_VOICE_CLONE_TTS_MODELS,
   SnapshotGuard,
   buildUiModel,
   currentAudioMixPatchIntent,
@@ -12,6 +14,8 @@ import {
   directionEchoIntent,
   directionTargetIntent,
   directionToggleIntent,
+  directionVoiceCloneIntent,
+  directionVoiceCloneModelIntent,
   formatMs,
   formatProviderHealth,
   labelLanguage,
@@ -29,6 +33,7 @@ import {
   type RuntimeSnapshot,
   type SnapshotToken,
   type TargetLanguageCode,
+  type VoiceCloneTtsModel,
 } from "./uiModel";
 
 type UiSection = "status" | "routes" | "diagnostics";
@@ -58,6 +63,9 @@ interface MountedDirectionPanel {
   enabledInput: HTMLInputElement;
   targetSelect: HTMLSelectElement;
   echoInput: HTMLInputElement;
+  voiceCloneInput: HTMLInputElement | null;
+  voiceCloneModelSelect: HTMLSelectElement | null;
+  voiceCloneHint: HTMLElement | null;
 }
 
 interface MountedAudioMixBand {
@@ -230,10 +238,13 @@ function warningBandKey(model: ReturnType<typeof buildUiModel>): string {
 }
 
 function runtimeBandKey(model: ReturnType<typeof buildUiModel>): string {
+  const mic = directionState("microphone");
   return JSON.stringify([
     state.connected,
     state.snapshot.translation_running,
     state.snapshot.provider_ready,
+    Boolean(mic.voice_clone_enabled),
+    mic.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL,
     model.modelId,
     model.diagnostics.checkpoint,
   ]);
@@ -474,6 +485,10 @@ function warning(kind: string, text: string): HTMLElement {
 function runtimeBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
   const section = element("section", "status-band");
   section.id = "status";
+  const mic = directionState("microphone");
+  const modelSummary = mic.voice_clone_enabled
+    ? `Gemini Live (${model.modelId}) + Voice Clone (${mic.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL})`
+    : `Gemini Live (${model.modelId})`;
   const text = element("div");
   text.append(
     element("h2", "", "Runtime"),
@@ -482,7 +497,7 @@ function runtimeBand(model: ReturnType<typeof buildUiModel>): HTMLElement {
       "",
       [
         state.snapshot.translation_running ? "Перевод запущен" : "Перевод остановлен",
-        `Gemini Live (${model.modelId})`,
+        modelSummary,
         `Provider health: ${providerHealthText()}`,
         `Diagnostics: ${model.diagnostics.checkpoint ?? "idle"}`,
       ].join(" · "),
@@ -693,6 +708,7 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
       void invokeAction(intent.command, intent.args, `${directionId}-target`);
     },
   );
+  targetSelect.setAttribute("data-control", "target-language");
 
   const enabledToggle = directionToggle(directionId);
   const echoCheck = echoToggle(directionId);
@@ -704,7 +720,34 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     echoCheck.label,
   );
 
+  let voiceCloneInput: HTMLInputElement | null = null;
+  let voiceCloneModelSelect: HTMLSelectElement | null = null;
+  let voiceCloneHint: HTMLElement | null = null;
+
   panel.append(heading, quickTargets, controls);
+
+  if (directionId === "microphone") {
+    const voiceCloneCheck = voiceCloneToggle();
+    voiceCloneInput = voiceCloneCheck.input;
+    voiceCloneModelSelect = selectControl<VoiceCloneTtsModel>(
+      direction.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL,
+      SUPPORTED_VOICE_CLONE_TTS_MODELS.map(([modelId, label]) => [modelId, label]),
+      (voiceCloneTtsModel) => {
+        const intent = directionVoiceCloneModelIntent("microphone", voiceCloneTtsModel);
+        void invokeAction(intent.command, intent.args, "microphone-voice-clone-model");
+      },
+    );
+    voiceCloneModelSelect.setAttribute("data-control", "voice-clone-tts-model");
+    voiceCloneHint = element("span", "voice-clone-hint", "");
+
+    const voiceCloneRow = element("div", "voice-clone-controls");
+    voiceCloneRow.append(
+      voiceCloneCheck.label,
+      labeledControl("Модель TTS", voiceCloneModelSelect),
+      voiceCloneHint,
+    );
+    panel.append(voiceCloneRow);
+  }
 
   const mounted: MountedDirectionPanel = {
     root: panel,
@@ -716,6 +759,9 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     enabledInput: enabledToggle.input,
     targetSelect,
     echoInput: echoCheck.input,
+    voiceCloneInput,
+    voiceCloneModelSelect,
+    voiceCloneHint,
   };
   updateDirectionPanel(mounted, directionId);
   return mounted;
@@ -776,6 +822,41 @@ function updateDirectionPanel(
   if (panel.echoInput.disabled !== controlsLocked) {
     panel.echoInput.disabled = controlsLocked;
   }
+
+  if (
+    panel.voiceCloneInput &&
+    panel.voiceCloneModelSelect &&
+    panel.voiceCloneHint
+  ) {
+    const voiceCloneAvailable = Boolean(state.snapshot.voice_clone_available);
+    const voiceCloneEnabled =
+      voiceCloneAvailable && Boolean(direction.voice_clone_enabled);
+    const voiceCloneModel =
+      direction.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL;
+
+    if (panel.voiceCloneInput.checked !== voiceCloneEnabled) {
+      panel.voiceCloneInput.checked = voiceCloneEnabled;
+    }
+    const toggleDisabled = controlsLocked || !voiceCloneAvailable;
+    if (panel.voiceCloneInput.disabled !== toggleDisabled) {
+      panel.voiceCloneInput.disabled = toggleDisabled;
+    }
+
+    if (panel.voiceCloneModelSelect.value !== voiceCloneModel) {
+      panel.voiceCloneModelSelect.value = voiceCloneModel;
+    }
+    const modelDisabled = toggleDisabled || !voiceCloneEnabled;
+    if (panel.voiceCloneModelSelect.disabled !== modelDisabled) {
+      panel.voiceCloneModelSelect.disabled = modelDisabled;
+    }
+
+    const hintText = !voiceCloneAvailable
+      ? "VOICE_ID не задан"
+      : voiceCloneEnabled
+        ? "Каскад TTS активен"
+        : "";
+    setTextIfChanged(panel.voiceCloneHint, hintText);
+  }
 }
 
 function directionToggle(
@@ -803,6 +884,19 @@ function echoToggle(
     void invokeAction(intent.command, intent.args, `${directionId}-echo`);
   });
   label.append(input, element("span", "", "Echo target"));
+  return { label, input };
+}
+
+function voiceCloneToggle(): { label: HTMLElement; input: HTMLInputElement } {
+  const label = element("label", "inline-check");
+  const input = element("input") as HTMLInputElement;
+  input.type = "checkbox";
+  input.setAttribute("data-control", "voice-clone-enabled");
+  input.addEventListener("change", () => {
+    const intent = directionVoiceCloneIntent("microphone", input.checked);
+    void invokeAction(intent.command, intent.args, "microphone-voice-clone");
+  });
+  label.append(input, element("span", "", "Клон голоса"));
   return { label, input };
 }
 
@@ -1227,6 +1321,7 @@ function defaultSnapshot(): RuntimeSnapshot {
     debug_capture_enabled: false,
     provider_id: "gemini",
     provider_ready: false,
+    voice_clone_available: false,
     model_id: DEFAULT_GEMINI_MODEL_ID,
     audio_leaves_machine: true,
     audio_mix: { ...DEFAULT_AUDIO_MIX },
@@ -1255,6 +1350,8 @@ function defaultDirection(
     target_language: targetLanguage,
     echo_target_language: false,
     enabled: true,
+    voice_clone_enabled: false,
+    voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,
   };
 }
 

@@ -1,5 +1,8 @@
 use translator_audio::{PcmFrame, StreamPcmFormat};
-use translator_core::{AudioDirection, DEFAULT_GEMINI_MODEL_ID, TargetLanguageCode};
+use translator_core::{
+    AudioDirection, DEFAULT_GEMINI_MODEL_ID, DEFAULT_VOICE_CLONE_TTS_MODEL, TargetLanguageCode,
+    VoiceCloneTtsModel,
+};
 use translator_daemon::{
     DirectionEffect, DirectionRuntimeConfig, DirectionSession, DirectionSessionError,
     SafeProviderErrorCode,
@@ -18,6 +21,8 @@ fn config() -> DirectionRuntimeConfig {
         echo_target_language: false,
         debug_text_enabled: false,
         model_id: DEFAULT_GEMINI_MODEL_ID.to_owned(),
+        voice_clone_enabled: false,
+        voice_clone_tts_model: VoiceCloneTtsModel::default(),
     }
 }
 
@@ -69,8 +74,20 @@ fn open_request_carries_gemini_identity_model_bcp47_and_asymmetric_formats() {
     assert_eq!(open.model_id, DEFAULT_GEMINI_MODEL_ID);
     assert_eq!(open.target_language_code, "en");
     assert!(!open.echo_target_language);
+    assert!(!open.voice_clone_enabled);
+    assert_eq!(open.voice_clone_tts_model, DEFAULT_VOICE_CLONE_TTS_MODEL);
     assert_eq!(open.requested_input_format.unwrap().sample_rate_hz, 16_000);
     assert_eq!(open.requested_output_format.unwrap().sample_rate_hz, 24_000);
+
+    let mut mic_cloned = config();
+    mic_cloned.voice_clone_enabled = true;
+    mic_cloned.voice_clone_tts_model = VoiceCloneTtsModel::try_new("gemini-3.8-flash-tts").unwrap();
+    let cloned_req = DirectionSession::new(mic_cloned).open_request();
+    let Some(provider_request::Request::OpenSession(cloned_open)) = cloned_req.request else {
+        panic!("expected open session request");
+    };
+    assert!(cloned_open.voice_clone_enabled);
+    assert_eq!(cloned_open.voice_clone_tts_model, "gemini-3.8-flash-tts");
 }
 
 #[test]

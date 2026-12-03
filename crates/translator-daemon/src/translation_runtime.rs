@@ -770,10 +770,20 @@ fn validate_launch_snapshot(snapshot: &RuntimeSnapshot) -> Result<(), DuplexRunt
             .directions
             .iter()
             .filter(|state| state.direction_id == direction);
-        let _ = states
+        let state = states
             .next()
             .ok_or(DuplexRuntimeError::InvalidConfiguration)?;
         if states.next().is_some() {
+            return Err(DuplexRuntimeError::InvalidConfiguration);
+        }
+        if direction == AudioDirection::Speaker && state.voice_clone_enabled {
+            return Err(DuplexRuntimeError::InvalidConfiguration);
+        }
+        if direction == AudioDirection::Microphone
+            && state.enabled
+            && state.voice_clone_enabled
+            && !snapshot.voice_clone_available
+        {
             return Err(DuplexRuntimeError::InvalidConfiguration);
         }
     }
@@ -827,6 +837,9 @@ fn direction_launch(
             echo_target_language: state.echo_target_language,
             debug_text_enabled: snapshot.debug_text_enabled,
             model_id: snapshot.model_id.clone(),
+            voice_clone_enabled: direction == AudioDirection::Microphone
+                && state.voice_clone_enabled,
+            voice_clone_tts_model: state.voice_clone_tts_model.clone(),
         },
         capture_device,
         playback_device,
@@ -1830,6 +1843,47 @@ mod tests {
         snapshot.directions[0].enabled = false;
         let bypass = DuplexLaunch::try_with_audio_targets(snapshot, targets).unwrap();
         assert!(bypass.bypass_only());
+    }
+
+    #[test]
+    fn voice_clone_launch_propagates_to_microphone_and_requires_availability() {
+        let targets = DuplexAudioTargets {
+            microphone_capture: "benchmark_ru_source.monitor".to_owned(),
+            microphone_playback: MIC_OUT_SINK.to_owned(),
+            speaker_capture: format!("{REMOTE_IN_SINK}.monitor"),
+            speaker_playback: "benchmark_headphones".to_owned(),
+        };
+        let mut snapshot = ready_snapshot();
+        snapshot.directions[0].voice_clone_enabled = true;
+        snapshot.directions[0].voice_clone_tts_model =
+            translator_core::VoiceCloneTtsModel::try_new("gemini-3.8-flash-tts").unwrap();
+        assert!(DuplexLaunch::try_with_audio_targets(snapshot.clone(), targets.clone()).is_err());
+
+        snapshot.voice_clone_available = true;
+        let launch =
+            DuplexLaunch::try_with_audio_targets(snapshot.clone(), targets.clone()).unwrap();
+        assert!(
+            launch
+                .microphone
+                .as_ref()
+                .unwrap()
+                .runtime
+                .voice_clone_enabled
+        );
+        assert_eq!(
+            launch
+                .microphone
+                .as_ref()
+                .unwrap()
+                .runtime
+                .voice_clone_tts_model
+                .as_str(),
+            "gemini-3.8-flash-tts"
+        );
+        assert!(!launch.speaker.as_ref().unwrap().runtime.voice_clone_enabled);
+
+        snapshot.directions[1].voice_clone_enabled = true;
+        assert!(DuplexLaunch::try_with_audio_targets(snapshot, targets).is_err());
     }
 
     #[test]

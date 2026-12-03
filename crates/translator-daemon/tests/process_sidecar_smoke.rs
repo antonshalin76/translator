@@ -8,7 +8,7 @@ use std::{
 
 use tempfile::tempdir;
 use tonic::Code;
-use translator_core::{DEFAULT_GEMINI_MODEL_ID, TargetLanguageCode};
+use translator_core::{DEFAULT_GEMINI_MODEL_ID, DEFAULT_VOICE_CLONE_TTS_MODEL, TargetLanguageCode};
 use translator_daemon::{
     GRACEFUL_SHUTDOWN_TIMEOUT, ProcessSidecarRuntime, SidecarSupervisor, SupervisorError,
 };
@@ -77,6 +77,8 @@ fn open_request(contract: &ProviderSessionContract) -> ProviderRequest {
                 requested_input_format: Some(input_format),
                 requested_output_format: Some(output_format),
                 debug_text_enabled: contract.debug_text_enabled,
+                voice_clone_enabled: false,
+                voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL.to_owned(),
             },
         )),
     }

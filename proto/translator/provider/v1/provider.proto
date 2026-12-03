@@ -115,6 +115,8 @@ message OpenProviderSession {
   bool debug_text_enabled = 8;
   ProviderId provider_id = 9;
   string model_id = 10;
+  bool voice_clone_enabled = 11;
+  string voice_clone_tts_model = 12;
 }
 
 message ProviderCapabilities {

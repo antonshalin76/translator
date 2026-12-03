@@ -4,6 +4,7 @@ import {
   BusyTracker,
   DEFAULT_GEMINI_MODEL_ID,
   SUPPORTED_TARGET_LANGUAGES,
+  SUPPORTED_VOICE_CLONE_TTS_MODELS,
   SnapshotGuard,
   audioMixPatchIntent,
   buildUiModel,
@@ -12,6 +13,8 @@ import {
   directionEchoIntent,
   directionTargetIntent,
   directionToggleIntent,
+  directionVoiceCloneIntent,
+  directionVoiceCloneModelIntent,
   formatProviderHealth,
   lifecycleEventClearsDebugText,
   roundTripControlState,
@@ -251,6 +254,18 @@ describe("direction controls", () => {
       command: "translator_set_direction",
       args: { directionId: "speaker", echoTargetLanguage: true },
     });
+    expect(directionVoiceCloneIntent("microphone", true)).toEqual({
+      command: "translator_set_direction",
+      args: { directionId: "microphone", voiceCloneEnabled: true },
+    });
+    expect(directionVoiceCloneModelIntent("microphone", "gemini-3.8-flash-tts")).toEqual({
+      command: "translator_set_direction",
+      args: { directionId: "microphone", voiceCloneTtsModel: "gemini-3.8-flash-tts" },
+    });
+    expect(SUPPORTED_VOICE_CLONE_TTS_MODELS.map(([id]) => id)).toEqual([
+      "gemini-3.8-flash-lite-tts",
+      "gemini-3.8-flash-tts",
+    ]);
   });
 
   test("provider health reflects runtime provider_ready and offline state", () => {

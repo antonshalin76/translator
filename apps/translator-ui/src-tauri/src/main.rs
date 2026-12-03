@@ -141,6 +141,8 @@ fn translator_set_direction(
     target_language: Option<String>,
     echo_target_language: Option<bool>,
     enabled: Option<bool>,
+    voice_clone_enabled: Option<bool>,
+    voice_clone_tts_model: Option<String>,
 ) -> Result<Value, UiError> {
     daemon_request_from_webview(
         &app,
@@ -150,6 +152,8 @@ fn translator_set_direction(
             "target_language": target_language,
             "echo_target_language": echo_target_language,
             "enabled": enabled,
+            "voice_clone_enabled": voice_clone_enabled,
+            "voice_clone_tts_model": voice_clone_tts_model,
         })),
     )
 }
@@ -799,6 +803,9 @@ fn problem_code(body: &str) -> Option<&'static str> {
         "debug_capture_unavailable" => Some("debug_capture_unavailable"),
         "debug_capture_stopped" => Some("debug_capture_stopped"),
         "invalid_target_language" => Some("invalid_target_language"),
+        "invalid_voice_clone_tts_model" => Some("invalid_voice_clone_tts_model"),
+        "invalid_voice_clone_direction" => Some("invalid_voice_clone_direction"),
+        "voice_clone_unavailable" => Some("voice_clone_unavailable"),
         "body_too_large" => Some("body_too_large"),
         "invalid_json" => Some("invalid_json"),
         "not_found" => Some("not_found"),
@@ -840,6 +847,14 @@ mod tests {
         assert_eq!(
             problem_code(r#"{"code":"translation_precondition_failed"}"#),
             Some("translation_precondition_failed")
+        );
+        assert_eq!(
+            problem_code(r#"{"code":"voice_clone_unavailable"}"#),
+            Some("voice_clone_unavailable")
+        );
+        assert_eq!(
+            problem_code(r#"{"code":"invalid_voice_clone_tts_model"}"#),
+            Some("invalid_voice_clone_tts_model")
         );
     }
 

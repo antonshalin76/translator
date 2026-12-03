@@ -8,6 +8,15 @@ export type ProviderId = "gemini";
 export type AudioMixField = keyof AudioMixVolumes;
 
 export const DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate";
+export const DEFAULT_VOICE_CLONE_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+
+export const SUPPORTED_VOICE_CLONE_TTS_MODELS = [
+  ["gemini-3.8-flash-lite-tts", "Flash Lite TTS · быстрее"],
+  ["gemini-3.8-flash-tts", "Flash TTS · выше качество"],
+] as const;
+
+export type VoiceCloneTtsModel =
+  (typeof SUPPORTED_VOICE_CLONE_TTS_MODELS)[number][0];
 
 export const SUPPORTED_TARGET_LANGUAGES = [
   ["en", "English"],
@@ -50,6 +59,8 @@ export interface DirectionState {
   target_language: TargetLanguageCode;
   echo_target_language: boolean;
   enabled: boolean;
+  voice_clone_enabled?: boolean;
+  voice_clone_tts_model?: VoiceCloneTtsModel;
 }
 
 export interface AudioMixVolumes {
@@ -172,6 +183,7 @@ export interface RuntimeSnapshot {
   audio_mix?: AudioMixVolumes;
   provider_id: ProviderId;
   provider_ready: boolean;
+  voice_clone_available?: boolean;
   model_id?: string;
   audio_leaves_machine?: boolean;
   audio_graph?: AudioGraphState | null;
@@ -354,6 +366,26 @@ export function directionEchoIntent(
   return {
     command: "translator_set_direction",
     args: { directionId, echoTargetLanguage },
+  };
+}
+
+export function directionVoiceCloneIntent(
+  directionId: AudioDirection,
+  voiceCloneEnabled: boolean,
+) {
+  return {
+    command: "translator_set_direction",
+    args: { directionId, voiceCloneEnabled },
+  };
+}
+
+export function directionVoiceCloneModelIntent(
+  directionId: AudioDirection,
+  voiceCloneTtsModel: VoiceCloneTtsModel,
+) {
+  return {
+    command: "translator_set_direction",
+    args: { directionId, voiceCloneTtsModel },
   };
 }
 

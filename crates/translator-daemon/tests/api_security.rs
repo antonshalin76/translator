@@ -342,16 +342,23 @@ async fn valid_bearer_reads_privacy_safe_status() {
     assert_eq!(body["debug_text_enabled"], false);
     assert_eq!(body["debug_capture_enabled"], false);
     assert_eq!(body["provider_id"], "gemini");
+    assert_eq!(body["voice_clone_available"], false);
     assert_eq!(body["audio_leaves_machine"], true);
     assert_eq!(body["model_id"], translator_core::DEFAULT_GEMINI_MODEL_ID);
     assert_eq!(body["directions"][0]["direction_id"], "microphone");
     assert_eq!(body["directions"][0]["target_language"], "en");
     assert_eq!(body["directions"][0]["echo_target_language"], false);
     assert_eq!(body["directions"][0]["enabled"], true);
+    assert_eq!(body["directions"][0]["voice_clone_enabled"], false);
+    assert_eq!(
+        body["directions"][0]["voice_clone_tts_model"],
+        translator_core::DEFAULT_VOICE_CLONE_TTS_MODEL
+    );
     assert_eq!(body["directions"][1]["direction_id"], "speaker");
     assert_eq!(body["directions"][1]["target_language"], "ru");
     assert_eq!(body["directions"][1]["echo_target_language"], false);
     assert_eq!(body["directions"][1]["enabled"], true);
+    assert_eq!(body["directions"][1]["voice_clone_enabled"], false);
     assert!(body.get("latency_policy").is_none());
     assert_eq!(body["audio_mix"]["microphone_original_percent"], 0);
     assert_eq!(body["audio_mix"]["microphone_translation_percent"], 100);
@@ -679,6 +686,95 @@ async fn invalid_target_language_is_typed_problem_details() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn voice_clone_direction_patch_validates_availability_direction_and_tts_model() {
+    let store = RuntimeStore::default();
+    let router = app_with(store.clone(), ApiLimits::default());
+
+    let unavailable = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"microphone","voice_clone_enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        unavailable,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+        "voice_clone_unavailable",
+    )
+    .await;
+
+    store.set_voice_clone_available(true);
+
+    let speaker_rejected = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"speaker","voice_clone_enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        speaker_rejected,
+        StatusCode::BAD_REQUEST,
+        "Bad Request",
+        "invalid_voice_clone_direction",
+    )
+    .await;
+
+    let bad_model = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(
+                r#"{"direction_id":"microphone","voice_clone_tts_model":"gemini-unknown-tts"}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        bad_model,
+        StatusCode::BAD_REQUEST,
+        "Bad Request",
+        "invalid_voice_clone_tts_model",
+    )
+    .await;
+
+    let enabled = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(
+                r#"{"direction_id":"microphone","voice_clone_enabled":true,"voice_clone_tts_model":"gemini-3.8-flash-tts"}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    let body = json_body(enabled).await;
+    assert_eq!(body["voice_clone_available"], true);
+    assert_eq!(body["directions"][0]["voice_clone_enabled"], true);
+    assert_eq!(
+        body["directions"][0]["voice_clone_tts_model"],
+        "gemini-3.8-flash-tts"
+    );
+
+    store.set_voice_clone_available(false);
+    let after_clear = store.snapshot();
+    assert!(!after_clear.voice_clone_available);
+    assert!(!after_clear.directions[0].voice_clone_enabled);
 }
 
 #[tokio::test]

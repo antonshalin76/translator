@@ -3,7 +3,7 @@ use std::fmt;
 use serde::Serialize;
 use thiserror::Error;
 use translator_audio::{PcmFrame, PcmFrameError, StreamPcmFormat};
-use translator_core::{AudioDirection, TargetLanguageCode};
+use translator_core::{AudioDirection, TargetLanguageCode, VoiceCloneTtsModel};
 use translator_ipc::{
     ProviderSessionContract,
     provider::{
@@ -29,6 +29,8 @@ pub struct DirectionRuntimeConfig {
     pub echo_target_language: bool,
     pub debug_text_enabled: bool,
     pub model_id: String,
+    pub voice_clone_enabled: bool,
+    pub voice_clone_tts_model: VoiceCloneTtsModel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -241,6 +243,9 @@ impl DirectionSession {
                     requested_input_format: Some(self.contract.input_format),
                     requested_output_format: Some(self.contract.output_format),
                     debug_text_enabled: self.config.debug_text_enabled,
+                    voice_clone_enabled: self.config.voice_clone_enabled
+                        && self.config.direction == AudioDirection::Microphone,
+                    voice_clone_tts_model: self.config.voice_clone_tts_model.as_str().to_owned(),
                 },
             )),
         }

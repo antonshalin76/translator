@@ -30,6 +30,7 @@ GEMINI_FRAME_DURATION_MS = 20
 GEMINI_INPUT_FRAME_BYTES = GEMINI_INPUT_RATE_HZ * 2 * GEMINI_FRAME_DURATION_MS // 1000
 GEMINI_OUTPUT_FRAME_BYTES = GEMINI_OUTPUT_RATE_HZ * 2 * GEMINI_FRAME_DURATION_MS // 1000
 _DEFAULT_CREDENTIAL_ENV = "GEMINI_API_KEY"
+_DEFAULT_VOICE_ID_ENV = "VOICE_ID"
 
 GeminiMappedEvent = (
     ProviderAudioDelta | ProviderTranscriptDelta | ProviderTranslationDelta
@@ -39,9 +40,12 @@ GeminiMappedEvent = (
 @dataclass(frozen=True, slots=True)
 class GeminiLiveConfig:
     credential_env_name: str = _DEFAULT_CREDENTIAL_ENV
+    voice_clone_env_name: str = _DEFAULT_VOICE_ID_ENV
     api_version: str = GEMINI_API_VERSION
     input_batch_ms: int = 100
     input_idle_flush_ms: int = 40
+    voice_clone_idle_flush_ms: int = 550
+    voice_clone_queue_max_segments: int = 8
     publish_batch_frames: int = 16
     max_reconnect_attempts: int = 3
     reconnect_backoff_base_s: float = 0.5
@@ -50,8 +54,14 @@ class GeminiLiveConfig:
     def __post_init__(self) -> None:
         if not self.credential_env_name:
             raise ValueError("credential_env_name_required")
+        if not self.voice_clone_env_name:
+            raise ValueError("voice_clone_env_name_required")
         if not 20 <= self.input_batch_ms <= 500:
             raise ValueError("input_batch_ms must be between 20 and 500")
+        if not 50 <= self.voice_clone_idle_flush_ms <= 5000:
+            raise ValueError("voice_clone_idle_flush_ms must be between 50 and 5000")
+        if not 1 <= self.voice_clone_queue_max_segments <= 64:
+            raise ValueError("voice_clone_queue_max_segments must be between 1 and 64")
         if not 1 <= self.publish_batch_frames <= 32:
             raise ValueError("publish_batch_frames must be between 1 and 32")
         if self.max_reconnect_attempts < 0:
@@ -70,13 +80,18 @@ def build_live_connect_config(
         if resumption_handle
         else types.SessionResumptionConfig()
     )
-    transcription = (
+    input_transcription = (
         types.AudioTranscriptionConfig() if request.debug_text_enabled else None
+    )
+    output_transcription = (
+        types.AudioTranscriptionConfig()
+        if (request.debug_text_enabled or request.voice_clone_enabled)
+        else None
     )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
-        input_audio_transcription=transcription,
-        output_audio_transcription=transcription,
+        input_audio_transcription=input_transcription,
+        output_audio_transcription=output_transcription,
         translation_config=types.TranslationConfig(
             target_language_code=request.target_language_code,
             echo_target_language=request.echo_target_language,
@@ -198,6 +213,48 @@ class GeminiEventMapper:
             self._remainder = b""
         self._audio_sequence = next_sequence
 
+    def slice_pcm(
+        self,
+        raw_pcm: bytes,
+        *,
+        stream_id: UUID,
+        utterance_id: UUID,
+        now_ns: int,
+        pad_final: bool = False,
+    ) -> tuple[ProviderAudioDelta, ...]:
+        combined = self._remainder + raw_pcm
+        complete_bytes = len(combined) - (
+            len(combined) % GEMINI_OUTPUT_FRAME_BYTES
+        )
+        complete = combined[:complete_bytes]
+        self._remainder = combined[complete_bytes:]
+        frames = [complete]
+        if pad_final and self._remainder:
+            pad_len = GEMINI_OUTPUT_FRAME_BYTES - len(self._remainder)
+            frames.append(self._remainder + (b"\x00" * pad_len))
+            self._remainder = b""
+        events: list[ProviderAudioDelta] = []
+        for block in frames:
+            for offset in range(0, len(block), GEMINI_OUTPUT_FRAME_BYTES):
+                events.append(
+                    ProviderAudioDelta(
+                        session_id=self._request.session_id,
+                        direction_id=self._request.direction_id,
+                        stream_id=stream_id,
+                        utterance_id=utterance_id,
+                        sequence=self._audio_sequence,
+                        event_sequence=self._next_event_sequence(),
+                        provider_monotonic_ns=now_ns,
+                        sample_rate_hz=GEMINI_OUTPUT_RATE_HZ,
+                        channels=1,
+                        sample_format=SampleFormat.S16LE,
+                        frame_duration_ms=GEMINI_FRAME_DURATION_MS,
+                        pcm=block[offset : offset + GEMINI_OUTPUT_FRAME_BYTES],
+                    )
+                )
+                self._audio_sequence += 1
+        return tuple(events)
+
     def map_message(
         self,
         message: Any,
@@ -206,46 +263,32 @@ class GeminiEventMapper:
         utterance_id: UUID,
         debug_text_enabled: bool,
         now_ns: int,
+        suppress_audio: bool = False,
     ) -> tuple[GeminiMappedEvent, ...]:
         server_content = getattr(message, "server_content", None)
         if server_content is None:
             return ()
 
         events: list[GeminiMappedEvent] = []
-        model_turn = getattr(server_content, "model_turn", None)
-        parts = getattr(model_turn, "parts", None) if model_turn is not None else None
-        if parts:
-            raw_chunks: list[bytes] = []
-            for part in parts:
-                inline_data = getattr(part, "inline_data", None)
-                data = getattr(inline_data, "data", None) if inline_data is not None else None
-                if isinstance(data, (bytes, bytearray)) and data:
-                    raw_chunks.append(bytes(data))
-            if raw_chunks:
-                combined = self._remainder + b"".join(raw_chunks)
-                complete_bytes = len(combined) - (
-                    len(combined) % GEMINI_OUTPUT_FRAME_BYTES
-                )
-                complete = combined[:complete_bytes]
-                self._remainder = combined[complete_bytes:]
-                for offset in range(0, len(complete), GEMINI_OUTPUT_FRAME_BYTES):
-                    events.append(
-                        ProviderAudioDelta(
-                            session_id=self._request.session_id,
-                            direction_id=self._request.direction_id,
+        if not suppress_audio:
+            model_turn = getattr(server_content, "model_turn", None)
+            parts = getattr(model_turn, "parts", None) if model_turn is not None else None
+            if parts:
+                raw_chunks: list[bytes] = []
+                for part in parts:
+                    inline_data = getattr(part, "inline_data", None)
+                    data = getattr(inline_data, "data", None) if inline_data is not None else None
+                    if isinstance(data, (bytes, bytearray)) and data:
+                        raw_chunks.append(bytes(data))
+                if raw_chunks:
+                    events.extend(
+                        self.slice_pcm(
+                            b"".join(raw_chunks),
                             stream_id=stream_id,
                             utterance_id=utterance_id,
-                            sequence=self._audio_sequence,
-                            event_sequence=self._next_event_sequence(),
-                            provider_monotonic_ns=now_ns,
-                            sample_rate_hz=GEMINI_OUTPUT_RATE_HZ,
-                            channels=1,
-                            sample_format=SampleFormat.S16LE,
-                            frame_duration_ms=GEMINI_FRAME_DURATION_MS,
-                            pcm=complete[offset : offset + GEMINI_OUTPUT_FRAME_BYTES],
+                            now_ns=now_ns,
                         )
                     )
-                    self._audio_sequence += 1
 
         if debug_text_enabled:
             in_tr = getattr(server_content, "input_transcription", None)

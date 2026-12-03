@@ -18,5 +18,7 @@
     "sample_format": "s16le",
     "frame_duration_ms": 20
   },
-  "debug_text_enabled": false
+  "debug_text_enabled": false,
+  "voice_clone_enabled": false,
+  "voice_clone_tts_model": "gemini-3.8-flash-lite-tts"
 }

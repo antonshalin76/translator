@@ -1,0 +1,16 @@
+[Unit]
+Description=Extend Gemini stored replicated voice retention TTL
+Documentation=file:%h/.local/share/doc/translator/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=%h/Source/translator/sidecar
+EnvironmentFile=-%h/Source/translator/.env
+ExecStart=%h/Source/translator/sidecar/.venv/bin/python -m translator_sidecar.voice_keepalive
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only

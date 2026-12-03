@@ -9,6 +9,12 @@ from uuid import UUID
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate"
+DEFAULT_VOICE_CLONE_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+SUPPORTED_VOICE_CLONE_TTS_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
+)
+VoiceCloneTtsModel = Literal["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
 
 SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "en",
@@ -99,6 +105,16 @@ class OpenProviderSession(ContractModel):
     requested_input_format: PcmFormat
     requested_output_format: PcmFormat
     debug_text_enabled: bool = False
+    voice_clone_enabled: bool = False
+    voice_clone_tts_model: VoiceCloneTtsModel = DEFAULT_VOICE_CLONE_TTS_MODEL
+
+    @model_validator(mode="after")
+    def validate_voice_clone_direction(self) -> OpenProviderSession:
+        if self.voice_clone_enabled and self.direction_id is not AudioDirection.MICROPHONE:
+            raise ValueError(
+                "voice_clone_enabled is supported only for microphone direction"
+            )
+        return self
 
 
 class ProviderCapabilities(ContractModel):

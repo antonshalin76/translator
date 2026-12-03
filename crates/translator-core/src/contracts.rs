@@ -3,6 +3,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-live-translate";
+pub const DEFAULT_VOICE_CLONE_TTS_MODEL: &str = "gemini-3.8-flash-lite-tts";
+pub const SUPPORTED_VOICE_CLONE_TTS_MODELS: &[&str] =
+    &["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
 
 pub const SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
     "en", "ru", "de", "es", "fr", "it", "pt-BR", "pl", "uk", "tr", "zh-Hans", "ja", "ko", "ar",
@@ -63,6 +66,45 @@ where
         Ok(raw)
     } else {
         Err(serde::de::Error::custom("unsupported Gemini model_id"))
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("unsupported voice clone TTS model")]
+pub struct VoiceCloneTtsModelError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct VoiceCloneTtsModel(String);
+
+impl VoiceCloneTtsModel {
+    pub fn try_new(model: impl Into<String>) -> Result<Self, VoiceCloneTtsModelError> {
+        let model = model.into();
+        if SUPPORTED_VOICE_CLONE_TTS_MODELS.contains(&model.as_str()) {
+            Ok(Self(model))
+        } else {
+            Err(VoiceCloneTtsModelError)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for VoiceCloneTtsModel {
+    fn default() -> Self {
+        Self(DEFAULT_VOICE_CLONE_TTS_MODEL.to_owned())
+    }
+}
+
+impl<'de> Deserialize<'de> for VoiceCloneTtsModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -215,13 +257,12 @@ define_schema_version!(ProviderHealthVersion, "translator.provider.health.v1");
 define_schema_version!(ProviderLatencyVersion, "translator.provider.latency.v1");
 define_schema_version!(ProviderErrorVersion, "translator.provider.error.v1");
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenProviderSession {
     pub schema_version: OpenSessionVersion,
     pub session_id: Uuid,
     pub provider_id: ProviderId,
-    #[serde(deserialize_with = "deserialize_pinned_gemini_model_id")]
     pub model_id: String,
     pub direction_id: AudioDirection,
     pub target_language_code: TargetLanguageCode,
@@ -229,6 +270,56 @@ pub struct OpenProviderSession {
     pub requested_input_format: PcmFormat,
     pub requested_output_format: PcmFormat,
     pub debug_text_enabled: bool,
+    pub voice_clone_enabled: bool,
+    pub voice_clone_tts_model: VoiceCloneTtsModel,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedOpenProviderSession {
+    schema_version: OpenSessionVersion,
+    session_id: Uuid,
+    provider_id: ProviderId,
+    #[serde(deserialize_with = "deserialize_pinned_gemini_model_id")]
+    model_id: String,
+    direction_id: AudioDirection,
+    target_language_code: TargetLanguageCode,
+    echo_target_language: bool,
+    requested_input_format: PcmFormat,
+    requested_output_format: PcmFormat,
+    debug_text_enabled: bool,
+    #[serde(default)]
+    voice_clone_enabled: bool,
+    #[serde(default)]
+    voice_clone_tts_model: VoiceCloneTtsModel,
+}
+
+impl<'de> Deserialize<'de> for OpenProviderSession {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let unchecked = UncheckedOpenProviderSession::deserialize(deserializer)?;
+        if unchecked.voice_clone_enabled && unchecked.direction_id != AudioDirection::Microphone {
+            return Err(serde::de::Error::custom(
+                "voice_clone_enabled is supported only for microphone direction",
+            ));
+        }
+        Ok(Self {
+            schema_version: unchecked.schema_version,
+            session_id: unchecked.session_id,
+            provider_id: unchecked.provider_id,
+            model_id: unchecked.model_id,
+            direction_id: unchecked.direction_id,
+            target_language_code: unchecked.target_language_code,
+            echo_target_language: unchecked.echo_target_language,
+            requested_input_format: unchecked.requested_input_format,
+            requested_output_format: unchecked.requested_output_format,
+            debug_text_enabled: unchecked.debug_text_enabled,
+            voice_clone_enabled: unchecked.voice_clone_enabled,
+            voice_clone_tts_model: unchecked.voice_clone_tts_model,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
