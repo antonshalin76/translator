@@ -196,8 +196,9 @@ function render(): void {
   if (!appRoot) {
     return;
   }
+  const hasPendingAudioMix = Object.keys(audioMixTimers).length > 0;
   const nextKey = renderStateKey();
-  if (mountedShell !== null && nextKey === lastRenderKey) {
+  if (mountedShell !== null && !hasPendingAudioMix && nextKey === lastRenderKey) {
     return;
   }
   const model = buildUiModel(state.snapshot);
@@ -207,7 +208,7 @@ function render(): void {
   } else {
     updateAppShell(mountedShell, model);
   }
-  lastRenderKey = nextKey;
+  lastRenderKey = hasPendingAudioMix ? null : nextKey;
 }
 
 function sidebarKey(): string {
@@ -1085,10 +1086,12 @@ function flushAudioMixChange(field: AudioMixField, value: number): void {
 
 async function invokeAudioMixChange(field: AudioMixField, value: number): Promise<void> {
   if (!state.connected || state.busy !== null) {
+    render();
     return;
   }
   const intent = currentAudioMixPatchIntent(field, value, state.snapshot);
   if (!intent) {
+    render();
     return;
   }
   const token = snapshotGuard.beginMutation();
@@ -1109,6 +1112,7 @@ async function invokeAudioMixChange(field: AudioMixField, value: number): Promis
 }
 
 function updateLocalAudioMix(field: AudioMixField, value: number): void {
+  lastRenderKey = null;
   const current: AudioMixVolumes = buildUiModel(state.snapshot).audioMix;
   state.snapshot.audio_mix = { ...current, [field]: value };
 }

@@ -293,6 +293,7 @@ mock.module("@tauri-apps/api/core", () => ({
 const { startApp } = await import("./main");
 
 let intervalCallback: (() => void) | null = null;
+const pendingTimeouts = new Map<number, () => void>();
 let nextTimerId = 1;
 const originalWindow = globalThis.window;
 const originalDocument = globalThis.document;
@@ -310,6 +311,7 @@ beforeEach(() => {
   currentDebugText = { enabled: false, events: [] };
   invokeCalls.length = 0;
   intervalCallback = null;
+  pendingTimeouts.clear();
   stopApp = null;
   rootEl = new FakeElement("div", true);
   rootEl.id = "app";
@@ -328,8 +330,14 @@ beforeEach(() => {
       return nextTimerId++;
     },
     clearInterval: () => {},
-    setTimeout: (_cb: () => void) => nextTimerId++,
-    clearTimeout: () => {},
+    setTimeout: (cb: () => void) => {
+      const id = nextTimerId++;
+      pendingTimeouts.set(id, cb);
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      pendingTimeouts.delete(id);
+    },
     addEventListener: () => {},
     removeEventListener: () => {},
     requestAnimationFrame: (cb: () => void) => {
@@ -514,5 +522,65 @@ describe("DOM control stability across status polls", () => {
     expect(micEchoCheckbox.disabled).toBe(false);
     expect(micSelect.detachCount).toBe(0);
     expect(speakerSelect.detachCount).toBe(0);
+  });
+
+  test("audio-mix slider reconciles back to daemon value when poll overlaps 150ms debounce", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const [micSelect] = getDirectionSelects(rootEl);
+    const mixLabels = rootEl.findAll((el) => el.tagName === "label" && el.className.includes("mix-slider"));
+    expect(mixLabels.length).toBe(4);
+    const micOrigLabel = mixLabels[0]!;
+    const micOrigSlider = micOrigLabel.findOne((el) => el.tagName === "input");
+    const micOrigValueNode = micOrigLabel.findOne((el) => el.tagName === "strong");
+
+    // Drag slider to 40% (arms 150ms debounce timer without calling render())
+    micOrigSlider.value = "40";
+    micOrigSlider.dispatchEvent("input");
+    expect(micOrigValueNode.textContent).toBe("40%");
+    expect(pendingTimeouts.size).toBe(1);
+
+    // Within 150ms, 2s poll resolves with daemon's unchanged 0%
+    intervalCallback?.();
+    await flushAsync();
+
+    // Debounce timer fires afterward; currentAudioMixPatchIntent sees 0 !== 40 and returns null
+    const debounceTimers = [...pendingTimeouts.values()];
+    pendingTimeouts.clear();
+    for (const cb of debounceTimers) {
+      cb();
+    }
+    await flushAsync();
+
+    expect(micOrigSlider.value).toBe("0");
+    expect(micOrigValueNode.textContent).toBe("0%");
+    expect(micSelect.detachCount).toBe(0);
+  });
+
+  test("audio-mix slider flush reconciles DOM when daemon returns unchanged pre-drag value", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const mixLabels = rootEl.findAll((el) => el.tagName === "label" && el.className.includes("mix-slider"));
+    const micOrigLabel = mixLabels[0]!;
+    const micOrigSlider = micOrigLabel.findOne((el) => el.tagName === "input");
+    const micOrigValueNode = micOrigLabel.findOne((el) => el.tagName === "strong");
+
+    // Drag to 40% via input and flush via change while mocked daemon still returns 0%
+    micOrigSlider.value = "40";
+    micOrigSlider.dispatchEvent("input");
+    micOrigSlider.dispatchEvent("change");
+    await flushAsync();
+
+    expect(
+      invokeCalls.some(
+        (c) =>
+          c.command === "translator_set_audio_mix" &&
+          c.args?.microphoneOriginalPercent === 40,
+      ),
+    ).toBe(true);
+    expect(micOrigSlider.value).toBe("0");
+    expect(micOrigValueNode.textContent).toBe("0%");
   });
 });
