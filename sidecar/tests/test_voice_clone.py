@@ -878,7 +878,7 @@ def test_voice_clone_429_daily_quota_fails_over_to_companion_model_and_persists_
 def test_voice_clone_both_models_rate_limited_falls_back_to_native_audio_and_recovers() -> None:
     async def run() -> None:
         now_s = 100.0
-        scheduler = VoiceCloneTtsScheduler(rpm_limit=9, max_wait_s=0.0, now=lambda: now_s)
+        scheduler = VoiceCloneTtsScheduler(rpm_limit=9, max_wait_s=8.0, now=lambda: now_s)
         fallback_seen = asyncio.Event()
         native_turn_done = asyncio.Event()
         recovered_ready = asyncio.Event()
@@ -903,6 +903,23 @@ def test_voice_clone_both_models_rate_limited_falls_back_to_native_audio_and_rec
                     )
                 )
                 await asyncio.wait_for(fallback_seen.wait(), timeout=2.0)
+                # Turn 2 finishes while 7s of cooldown remain (action == "wait" <= max_wait_s=8s):
+                # must stay DEGRADED and NOT recover prematurely!
+                nonlocal now_s
+                now_s += 5.0
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=native_pcm))]
+                        ),
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(text="Still waiting.", finished=True),
+                        turn_complete=True,
+                    )
+                )
+                # Turn 3 finishes after cooldown expires -> recovers cleanly to READY.
+                now_s += 10.0
+                native_turn_done.set()
                 yield SimpleNamespace(
                     server_content=SimpleNamespace(
                         model_turn=SimpleNamespace(
@@ -910,17 +927,6 @@ def test_voice_clone_both_models_rate_limited_falls_back_to_native_audio_and_rec
                         ),
                         input_transcription=None,
                         output_transcription=SimpleNamespace(text="Native fallback.", finished=True),
-                        turn_complete=False,
-                    )
-                )
-                nonlocal now_s
-                now_s += 20.0
-                native_turn_done.set()
-                yield SimpleNamespace(
-                    server_content=SimpleNamespace(
-                        model_turn=None,
-                        input_transcription=None,
-                        output_transcription=None,
                         turn_complete=True,
                     )
                 )
@@ -957,14 +963,15 @@ def test_voice_clone_both_models_rate_limited_falls_back_to_native_audio_and_rec
                 if isinstance(ev, ProviderHealth):
                     if ev.state is ProviderState.DEGRADED:
                         fallback_seen.set()
-                    elif ev.state is ProviderState.READY and native_turn_done.is_set():
+                    elif ev.state is ProviderState.READY:
+                        assert native_turn_done.is_set(), "premature recovery while in wait window"
                         recovered_ready.set()
 
         provider = GeminiLiveProvider(
             GeminiLiveConfig(
                 voice_clone_idle_flush_ms=60,
                 voice_clone_turn_flush_ms=0,
-                voice_clone_max_wait_s=0.0,
+                voice_clone_max_wait_s=8.0,
                 connect_timeout_s=2.0,
             ),
             environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
@@ -1002,5 +1009,226 @@ def test_voice_clone_both_models_rate_limited_falls_back_to_native_audio_and_rec
             ("gemini-3.8-flash-tts", "First turn."),
             ("gemini-3.8-flash-lite-tts", "Back on clone."),
         ]
+
+    asyncio.run(run())
+
+
+def test_translation_segmenter_enforces_max_chars_even_with_late_sentence_end() -> None:
+    segmenter = TranslationSegmenter(min_chars=80, max_chars=480)
+    text = ("word " * 100) + "end."
+    segments = segmenter.push(text)
+    tail = segmenter.flush()
+    all_parts = segments + ([tail] if tail is not None else [])
+    assert len(segments) >= 1
+    assert all(len(part) <= 480 for part in all_parts)
+    assert "end." in " ".join(all_parts)
+
+
+def test_voice_clone_mid_stream_error_and_partial_bytes_failover() -> None:
+    async def run_mid_stream_auth_error() -> None:
+        keep_open = asyncio.Event()
+        closed_seen = asyncio.Event()
+        msgs = [
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    input_transcription=None,
+                    output_transcription=SimpleNamespace(text="Midstream fail.", finished=True),
+                    turn_complete=True,
+                )
+            )
+        ]
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            yield _FakeLiveSession(msgs, keep_open_event=keep_open)
+
+        async def failing_after_frame(text: str, tts_model: str, voice_id: str, api_key: str):
+            yield b"\x12" * GEMINI_OUTPUT_FRAME_BYTES
+            raise RuntimeError("401 unauthorized")
+
+        published: list[object] = []
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            published.extend(batch)
+            commit()
+            if any(isinstance(ev, ProviderSessionClosed) for ev in batch):
+                closed_seen.set()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(voice_clone_idle_flush_ms=60, voice_clone_turn_flush_ms=0, connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=failing_after_frame,
+        )
+        req = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        await provider.open_session(req, publish)
+        await asyncio.wait_for(closed_seen.wait(), timeout=2.0)
+        await provider.wait_publications(req.session_id)
+
+        errors = [ev for ev in published if isinstance(ev, PrivacySafeProviderError)]
+        assert len(errors) == 1
+        assert errors[0].code is SafeErrorCode.PROVIDER_AUTH_FAILED
+        assert errors[0].retryable is False
+
+    async def run_subframe_remainder_reset_on_failover() -> None:
+        keep_open = asyncio.Event()
+        failover_done = asyncio.Event()
+        expected_frame = b"\xbb" * GEMINI_OUTPUT_FRAME_BYTES
+        msgs = [
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    input_transcription=None,
+                    output_transcription=SimpleNamespace(text="Retry me.", finished=True),
+                    turn_complete=True,
+                )
+            )
+        ]
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            yield _FakeLiveSession(msgs, keep_open_event=keep_open)
+
+        async def partial_then_failover(text: str, tts_model: str, voice_id: str, api_key: str):
+            if tts_model == "gemini-3.8-flash-lite-tts":
+                # Emit <960 bytes (buffered in mapper._remainder) before failing 429.
+                yield b"\xaa" * 100
+                raise RuntimeError("429 RESOURCE_EXHAUSTED retry in 15s")
+            yield expected_frame
+            failover_done.set()
+
+        published: list[object] = []
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            published.extend(batch)
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(voice_clone_idle_flush_ms=60, voice_clone_turn_flush_ms=0, connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=partial_then_failover,
+        )
+        req = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        await provider.open_session(req, publish)
+        await asyncio.wait_for(failover_done.wait(), timeout=2.0)
+        keep_open.set()
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+        audio_events = [ev for ev in published if isinstance(ev, ProviderAudioDelta)]
+        assert len(audio_events) == 1
+        assert audio_events[0].pcm == expected_frame
+
+    asyncio.run(run_mid_stream_auth_error())
+    asyncio.run(run_subframe_remainder_reset_on_failover())
+
+
+def test_voice_clone_pre_exhausted_session_starts_degraded_and_preserves_degraded_across_go_away() -> None:
+    async def run() -> None:
+        scheduler = VoiceCloneTtsScheduler(rpm_limit=9, max_wait_s=8.0, now=lambda: 500.0)
+        scheduler.record_rate_limit("gemini-3.8-flash-lite-tts", cooldown_s=3600.0)
+        scheduler.record_rate_limit("gemini-3.8-flash-tts", cooldown_s=3600.0)
+
+        native_pcm = b"\x66" * GEMINI_OUTPUT_FRAME_BYTES
+        second_conn_audio = asyncio.Event()
+        keep_open = asyncio.Event()
+        conn_num = 0
+
+        class _Conn:
+            def __init__(self, msgs: list[Any], *, hold: bool) -> None:
+                self._msgs = msgs
+                self._hold = hold
+
+            async def send_realtime_input(self, *, audio: Any) -> None:
+                return None
+
+            async def receive(self) -> AsyncIterator[Any]:
+                for msg in self._msgs:
+                    await asyncio.sleep(0.01)
+                    yield msg
+                if self._hold:
+                    second_conn_audio.set()
+                    await keep_open.wait()
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            nonlocal conn_num
+            conn_num += 1
+            if conn_num == 1:
+                msgs = [
+                    SimpleNamespace(
+                        server_content=SimpleNamespace(
+                            model_turn=SimpleNamespace(
+                                parts=[SimpleNamespace(inline_data=SimpleNamespace(data=native_pcm))]
+                            ),
+                            input_transcription=None,
+                            output_transcription=SimpleNamespace(text="Turn one.", finished=True),
+                            turn_complete=True,
+                        )
+                    ),
+                    SimpleNamespace(go_away=SimpleNamespace(time_left="1s")),
+                ]
+                yield _Conn(msgs, hold=False)
+            else:
+                msgs = [
+                    SimpleNamespace(
+                        server_content=SimpleNamespace(
+                            model_turn=SimpleNamespace(
+                                parts=[SimpleNamespace(inline_data=SimpleNamespace(data=native_pcm))]
+                            ),
+                            input_transcription=None,
+                            output_transcription=SimpleNamespace(text="Turn two.", finished=True),
+                            turn_complete=True,
+                        )
+                    )
+                ]
+                yield _Conn(msgs, hold=True)
+
+        tts_called = False
+
+        async def unused_tts_stream(text: str, tts_model: str, voice_id: str, api_key: str):
+            nonlocal tts_called
+            tts_called = True
+            yield b""
+
+        published: list[object] = []
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            published.extend(batch)
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(voice_clone_idle_flush_ms=60, voice_clone_turn_flush_ms=0, connect_timeout_s=2.0),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=unused_tts_stream,
+            tts_scheduler=scheduler,
+        )
+        req = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        _opened, initial_health = await provider.open_session(req, publish)
+        assert initial_health.state is ProviderState.DEGRADED
+        assert initial_health.safe_error is not None
+        assert initial_health.safe_error.code is SafeErrorCode.RATE_LIMITED
+
+        await asyncio.wait_for(second_conn_audio.wait(), timeout=2.0)
+        await asyncio.sleep(0.03)
+        keep_open.set()
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+        assert tts_called is False
+        audio_events = [ev for ev in published if isinstance(ev, ProviderAudioDelta)]
+        assert len(audio_events) == 2
+        assert all(ev.pcm == native_pcm for ev in audio_events)
+        assert [ev.sequence for ev in audio_events] == [0, 1]
+        published_states = [ev.state for ev in published if isinstance(ev, ProviderHealth)]
+        assert ProviderState.READY not in published_states
+        assert ProviderState.DEGRADED in published_states
 
     asyncio.run(run())

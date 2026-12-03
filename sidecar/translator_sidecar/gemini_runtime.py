@@ -191,6 +191,10 @@ class GeminiLiveProvider:
                 )
 
         stream_id = request.session_id
+        initial_fallback = (
+            request.voice_clone_enabled
+            and self._tts_scheduler.next_decision(request.voice_clone_tts_model).action == "fallback"
+        )
         session = _GeminiSession(
             request=request,
             publish=publish,
@@ -207,6 +211,7 @@ class GeminiLiveProvider:
                 if request.voice_clone_enabled
                 else None
             ),
+            tts_fallback_active=initial_fallback,
         )
         session.mapper = GeminiEventMapper(
             request,
@@ -249,7 +254,7 @@ class GeminiLiveProvider:
                 cloud_egress=True,
             ),
         )
-        return opened, self._health(session, ProviderState.READY)
+        return opened, self._operational_health(session)
 
     async def _abort_opening_session(self, session: _GeminiSession) -> None:
         session.close_requested = True
@@ -406,9 +411,19 @@ class GeminiLiveProvider:
                         session.ready_event.set()
                     else:
                         async with session.publish_lock:
+                            if (
+                                session.voice_clone_enabled
+                                and session.tts_fallback_active
+                                and self._tts_scheduler.has_ready_model(
+                                    session.voice_clone_tts_model
+                                )
+                            ):
+                                session.tts_fallback_active = False
+                                if session.mapper is not None:
+                                    session.mapper.reset_partial_audio()
                             await self._publish_events(
                                 session,
-                                (self._health(session, ProviderState.READY),),
+                                (self._operational_health(session),),
                             )
                     if session.voice_clone_enabled:
                         self._raise_if_tts_failed(session)
@@ -662,26 +677,20 @@ class GeminiLiveProvider:
         session: _GeminiSession,
         tts_queue: asyncio.Queue[_TtsSegment],
     ) -> None:
-        while True:
-            try:
-                tts_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
         async with session.publish_lock:
             if session.tts_fallback_active or session.closed_published or session.close_requested:
                 return
             session.tts_fallback_active = True
+            while True:
+                try:
+                    tts_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             if session.mapper is not None:
                 session.mapper.reset_partial_audio()
             await self._publish_events(
                 session,
-                (
-                    self._health(
-                        session,
-                        ProviderState.DEGRADED,
-                        safe_code=SafeErrorCode.RATE_LIMITED,
-                    ),
-                ),
+                (self._operational_health(session),),
             )
 
     async def _synthesize_tts_segment(
@@ -741,24 +750,28 @@ class GeminiLiveProvider:
                         await self._publish_batch_events(session, tail_events)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            if emitted_any_audio and not session.close_requested and not session.tts_fallback_active:
+        except Exception as exc:
+            if not session.close_requested and not session.tts_fallback_active:
+                if emitted_any_audio:
+                    async with session.publish_lock:
+                        if (
+                            not session.closed_published
+                            and not session.close_requested
+                            and not session.tts_fallback_active
+                        ):
+                            tail_events = mapper.slice_pcm(
+                                b"",
+                                stream_id=segment.stream_id,
+                                utterance_id=segment.utterance_id,
+                                now_ns=self._now_ns(),
+                                pad_final=True,
+                            )
+                            if tail_events:
+                                await self._publish_batch_events(session, tail_events)
+                    raise _PartialAudioEmittedError from exc
                 async with session.publish_lock:
-                    if (
-                        not session.closed_published
-                        and not session.close_requested
-                        and not session.tts_fallback_active
-                    ):
-                        tail_events = mapper.slice_pcm(
-                            b"",
-                            stream_id=segment.stream_id,
-                            utterance_id=segment.utterance_id,
-                            now_ns=self._now_ns(),
-                            pad_final=True,
-                        )
-                        if tail_events:
-                            await self._publish_batch_events(session, tail_events)
-                raise _PartialAudioEmittedError
+                    if not session.tts_fallback_active:
+                        mapper.reset_partial_audio()
             raise
 
     async def _tts_worker(self, session: _GeminiSession) -> None:
@@ -987,7 +1000,7 @@ class GeminiLiveProvider:
                                 if (
                                     turn_done
                                     and not session.close_requested
-                                    and self._tts_scheduler.has_ready_or_waitable_model(
+                                    and self._tts_scheduler.has_ready_model(
                                         session.voice_clone_tts_model
                                     )
                                 ):
@@ -1199,6 +1212,15 @@ class GeminiLiveProvider:
         await session.publish(batch, commit)
         if not committed:
             raise RuntimeError("provider_publication_not_committed")
+
+    def _operational_health(self, session: _GeminiSession) -> ProviderHealth:
+        if session.voice_clone_enabled and session.tts_fallback_active:
+            return self._health(
+                session,
+                ProviderState.DEGRADED,
+                safe_code=SafeErrorCode.RATE_LIMITED,
+            )
+        return self._health(session, ProviderState.READY)
 
     def _health(
         self,

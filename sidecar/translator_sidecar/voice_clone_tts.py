@@ -31,7 +31,6 @@ _COMPANION_TTS_MODEL: dict[str, str] = {
     "gemini-3.8-flash-lite-tts": "gemini-3.8-flash-tts",
     "gemini-3.8-flash-tts": "gemini-3.8-flash-lite-tts",
 }
-_RETRY_DELAY_RE = re.compile(r"(?:retrydelay['\":\s=]+)(\d+(?:\.\d+)?)s", re.IGNORECASE)
 _RETRY_HMS_RE = re.compile(
     r"retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s",
     re.IGNORECASE,
@@ -93,24 +92,13 @@ def _walk_details(node: Any) -> tuple[float | None, bool]:
     return delay_s, is_daily
 
 
-def _parse_retry_delay_seconds(error: BaseException, error_text: str) -> float | None:
-    response = getattr(error, "response", None)
-    headers = getattr(response, "headers", None) if response is not None else None
-    if headers is not None and hasattr(headers, "get"):
-        retry_after = headers.get("retry-after") or headers.get("Retry-After")
-        if isinstance(retry_after, str):
-            stripped = retry_after.strip()
-            with contextlib.suppress(ValueError):
-                return float(stripped)
+def _parse_retry_delay_seconds(error_text: str) -> float | None:
     hms = _RETRY_HMS_RE.search(error_text)
     if hms is not None:
         hours = int(hms.group(1) or 0)
         minutes = int(hms.group(2) or 0)
         seconds = float(hms.group(3))
         return hours * 3600.0 + minutes * 60.0 + seconds
-    delay_match = _RETRY_DELAY_RE.search(error_text)
-    if delay_match is not None:
-        return float(delay_match.group(1))
     return None
 
 
@@ -125,7 +113,7 @@ def parse_tts_rate_limit(error: BaseException) -> TtsRateLimitInfo | None:
     is_daily = structured_daily or any(
         marker in lower_text for marker in ("per_day", "perday", "per day")
     )
-    delay_s = structured_delay if structured_delay is not None else _parse_retry_delay_seconds(error, error_text)
+    delay_s = structured_delay if structured_delay is not None else _parse_retry_delay_seconds(error_text)
     if delay_s is not None:
         cooldown_s = min(86_400.0, max(5.0, delay_s))
     else:
@@ -219,8 +207,8 @@ class VoiceCloneTtsScheduler:
         if target > prev:
             self._cooldown_until[model_id] = target
 
-    def has_ready_or_waitable_model(self, primary_model: str) -> bool:
-        return self.next_decision(primary_model).action != "fallback"
+    def has_ready_model(self, primary_model: str) -> bool:
+        return self.next_decision(primary_model).action == "run"
 
 
 class TranslationSegmenter:
@@ -288,8 +276,9 @@ class TranslationSegmenter:
     def _find_split_index(self) -> int | None:
         buf = self._buffer
         length = len(buf)
-        last_sentence_end_in_window: int | None = None
-        for idx, ch in enumerate(buf):
+        scan_limit = min(length, self._max_chars)
+        for idx in range(scan_limit):
+            ch = buf[idx]
             end: int | None = None
             if ch == "\n":
                 end = idx + 1
@@ -300,17 +289,13 @@ class TranslationSegmenter:
                 end = idx + 1
                 while end < length and buf[end] in _CLOSING_PUNCTUATION:
                     end += 1
-            if end is not None:
-                if self._min_chars == 0 or end >= self._min_chars:
-                    return end
-                if end <= self._max_chars:
-                    last_sentence_end_in_window = end
-        if length >= self._max_chars:
             if (
-                last_sentence_end_in_window is not None
-                and last_sentence_end_in_window >= max(1, self._max_chars // 4)
+                end is not None
+                and end <= self._max_chars
+                and (self._min_chars == 0 or end >= self._min_chars)
             ):
-                return last_sentence_end_in_window
+                return end
+        if length >= self._max_chars:
             window = buf[: self._max_chars]
             min_clause = max(1, self._max_chars // 3)
             for sep in _CLAUSE_SEPARATORS:
