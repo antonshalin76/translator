@@ -58,20 +58,25 @@ install_command() {
 }
 
 build_ui_binary_if_available() {
-  if [ ! -f "${ui_project_dir}/package.json" ]; then
+  if [ ! -f "${ui_project_dir}/package.json" ] || [ ! -d "${ui_project_dir}/node_modules" ]; then
     return 1
   fi
 
-  if ! command -v bun >/dev/null 2>&1; then
+  if ! command -v bun >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
     return 1
   fi
 
-  (cd "${ui_project_dir}" && bun run tauri build --no-bundle >/dev/null)
+  if ! cargo --version >/dev/null 2>&1; then
+    return 1
+  fi
+
+  (cd "${ui_project_dir}" && bun --silent run build >/dev/null) \
+    && (cd "${project_root}" && cargo build --release -p translator-ui --features custom-protocol --quiet)
 }
 
 install_ui_binary_if_available() {
   if ! build_ui_binary_if_available; then
-    printf '%s\n' 'translator-ui install skipped: tauri build is unavailable or failed' >&2
+    printf '%s\n' 'translator-ui install skipped: UI build is unavailable or failed' >&2
     return 0
   fi
   if [ ! -x "${ui_binary_source}" ]; then

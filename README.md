@@ -59,7 +59,8 @@ PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest \
 ```bash
 cd /home/anton/Source/translator
 cargo build --release -p translator-daemon
-(cd apps/translator-ui && bun run tauri build --no-bundle)
+(cd apps/translator-ui && bun run build)
+cargo build --release -p translator-ui --features custom-protocol
 ./scripts/translator-desktop install
 
 translator up

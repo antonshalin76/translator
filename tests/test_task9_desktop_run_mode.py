@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -168,6 +169,90 @@ class Task9DesktopRunModeTests(unittest.TestCase):
             self.assertIn("setsid -f", calls)
             self.assertIn("curl -sS -m 0.5 -o /dev/null http://127.0.0.1:47681/v1/status", calls)
             self.assertLess(calls.index("curl "), calls.index("setsid -f"))
+
+    def test_up_builds_and_installs_ui_without_tauri_cli_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "systemd").mkdir(parents=True)
+            (repo / "apps/translator-ui/node_modules").mkdir(parents=True)
+            (repo / "target/release").mkdir(parents=True)
+
+            script_copy = repo / "scripts/translator-desktop"
+            shutil.copy2(ROOT / "scripts/translator-desktop", script_copy)
+            shutil.copy2(ROOT / "systemd/translator.service", repo / "systemd/translator.service")
+            shutil.copy2(
+                ROOT / "apps/translator-ui/package.json",
+                repo / "apps/translator-ui/package.json",
+            )
+
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            log_path = tmp_path / "calls.log"
+            runtime_dir = tmp_path / "runtime"
+            (runtime_dir / "translator").mkdir(parents=True)
+
+            (fake_bin / "bun").write_text(
+                "#!/usr/bin/env bash\n"
+                "printf 'bun %s\\n' \"$*\" >>\"${TRANSLATOR_TEST_LOG}\"\n"
+                "exit 0\n"
+            )
+            (fake_bin / "cargo").write_text(
+                "#!/usr/bin/env bash\n"
+                "printf 'cargo %s\\n' \"$*\" >>\"${TRANSLATOR_TEST_LOG}\"\n"
+                "if [ \"${1:-}\" = \"build\" ]; then\n"
+                "  printf '#!/usr/bin/env bash\\necho fake-ui\\n' >\"${TRANSLATOR_FAKE_REPO}/target/release/translator-ui\"\n"
+                "  chmod 755 \"${TRANSLATOR_FAKE_REPO}/target/release/translator-ui\"\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            (fake_bin / "systemctl").write_text(
+                "#!/usr/bin/env bash\n"
+                "if [ \"$1\" = \"--user\" ] && [ \"${2:-}\" = \"list-unit-files\" ]; then exit 0; fi\n"
+                "if [ \"$1\" = \"--user\" ] && [ \"${2:-}\" = \"show\" ]; then\n"
+                "  printf '%s\\n' 'LoadState=loaded' 'ActiveState=active' 'SubState=running' 'MainPID=123' 'Result=success'\n"
+                "fi\n"
+            )
+            (fake_bin / "pgrep").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "curl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            for helper in fake_bin.iterdir():
+                helper.chmod(0o700)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(tmp_path / "home"),
+                    "XDG_CONFIG_HOME": str(tmp_path / "config"),
+                    "XDG_RUNTIME_DIR": str(runtime_dir),
+                    "PATH": f"{fake_bin}:{env['PATH']}",
+                    "TRANSLATOR_TEST_LOG": str(log_path),
+                    "TRANSLATOR_FAKE_REPO": str(repo),
+                    "WAYLAND_DISPLAY": "wayland-test",
+                }
+            )
+
+            result = subprocess.run(
+                [str(script_copy), "up"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            calls = log_path.read_text()
+            self.assertIn("bun --silent run build", calls)
+            self.assertIn(
+                "cargo build --release -p translator-ui --features custom-protocol --quiet",
+                calls,
+            )
+            self.assertNotIn("tauri", calls)
+            installed_ui = tmp_path / "home/.local/bin/translator-ui"
+            self.assertTrue(installed_ui.is_file())
+            self.assertTrue(installed_ui.stat().st_mode & stat.S_IXUSR)
 
     def test_task9_smoke_script_checks_user_service_without_cloud_or_live_provider(self) -> None:
         smoke_path = ROOT / "scripts/translator-task9-smoke"
