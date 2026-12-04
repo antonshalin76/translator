@@ -42,14 +42,14 @@ const START_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
-const PLAYBACK_PREROLL_FRAMES: usize = 2;
-const PLAYBACK_PREROLL_MAX_WAIT: Duration = Duration::from_millis(50);
-const PLAYBACK_IDLE_FADEOUT_DELAY: Duration = Duration::from_millis(100);
-const PLAYBACK_TAIL_FLUSH_FRAMES: usize = 4;
+const PLAYBACK_PREROLL_FRAMES: usize = 12;
+const PLAYBACK_PREROLL_MAX_WAIT: Duration = Duration::from_millis(280);
+const PLAYBACK_IDLE_FADEOUT_DELAY: Duration = Duration::from_millis(260);
+const PLAYBACK_TAIL_FLUSH_FRAMES: usize = 6;
 const PLAYBACK_TAIL_FLUSH_STEP: Duration = Duration::from_millis(20);
-const PLAYBACK_FADE_MS: usize = 5;
+const PLAYBACK_FADE_MS: usize = 10;
 const PLAYBACK_SILENCE_RMS: f64 = 16.0;
-const PLAYBACK_SILENCE_HANGOVER_FRAMES: usize = 4;
+const PLAYBACK_SILENCE_HANGOVER_FRAMES: usize = 25;
 const MAX_RUNTIME_RESTARTS: usize = 3;
 const SPEECH_ONSET_RMS: f64 = 250.0;
 const SPEECH_SILENCE_RMS: f64 = 100.0;
@@ -1950,7 +1950,7 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
                         }
                         streaming = false;
                         silent_frames = 0;
-                        playout_until = tokio::time::Instant::now();
+                        playout_until = playout_until.max(tokio::time::Instant::now());
                         continue;
                     }
                 } else {
@@ -2958,7 +2958,7 @@ mod tests {
     fn playback_fade_helpers_ramp_edges_smoothly_without_clicks() {
         let format = StreamPcmFormat::provider_output_default();
         let fade_len = fade_sample_count(format.sample_rate_hz());
-        assert_eq!(fade_len, 120);
+        assert_eq!(fade_len, 240);
 
         let faded_in = fade_in_frame(pcm_frame_with_sample(0, 10_000));
         let in_samples = decode_samples(faded_in.pcm());
@@ -2979,7 +2979,7 @@ mod tests {
         let buffer = PlaybackBuffer::new(10_000);
         let uid = uuid::Uuid::new_v4();
 
-        for seq in 0..4_u64 {
+        for seq in 0..12_u64 {
             buffer.push_frame(
                 pcm_frame_with_sample(seq, 1_000),
                 QueuedPlaybackMetadata {
@@ -2997,18 +2997,18 @@ mod tests {
             .unwrap();
         assert_eq!(first.sequence(), 0);
         assert_eq!(started.elapsed(), Duration::ZERO);
-        for _ in 0..3 {
+        for _ in 0..11 {
             let _ = buffer.pop_next().await.unwrap();
         }
 
         // Single-frame short utterance waits at most PLAYBACK_PREROLL_MAX_WAIT then releases.
         buffer.push_frame(
-            pcm_frame_with_sample(4, 2_000),
+            pcm_frame_with_sample(12, 2_000),
             QueuedPlaybackMetadata {
                 utterance_id: uid,
-                sequence: 4,
-                provider_monotonic_ns: 80_000_000,
-                enqueued_monotonic_ns: 80_000_000,
+                sequence: 12,
+                provider_monotonic_ns: 240_000_000,
+                enqueued_monotonic_ns: 240_000_000,
             },
         );
         let waited = tokio::time::Instant::now();
@@ -3016,7 +3016,7 @@ mod tests {
             .wait_preroll(PLAYBACK_PREROLL_FRAMES, PLAYBACK_PREROLL_MAX_WAIT)
             .await
             .unwrap();
-        assert_eq!(short.sequence(), 4);
+        assert_eq!(short.sequence(), 12);
         assert_eq!(waited.elapsed(), PLAYBACK_PREROLL_MAX_WAIT);
     }
 
@@ -3066,18 +3066,18 @@ mod tests {
             }
         };
 
-        // 1. Burst of 4 frames -> frame 0 fades in, frames 1..3 pass unmodified.
-        push_burst(0, 4, 8_000);
+        // 1. Burst of 12 frames (240ms) -> frame 0 fades in, frames 1..11 pass unmodified.
+        push_burst(0, 12, 8_000);
         tokio::task::yield_now().await;
-        assert_eq!(written.lock().unwrap().len(), 4);
-        assert_eq!(observer.events.lock().unwrap().len(), 4);
+        assert_eq!(written.lock().unwrap().len(), 12);
+        assert_eq!(observer.events.lock().unwrap().len(), 12);
         assert_eq!(decode_samples(written.lock().unwrap()[0].pcm())[0], 0);
         assert_eq!(decode_samples(written.lock().unwrap()[1].pcm())[0], 8_000);
 
-        // 2. Idle pause past remaining playout horizon (80ms) + 140ms writes fade-out frame,
+        // 2. Idle pause past remaining playout horizon (240ms) + PLAYBACK_IDLE_FADEOUT_DELAY writes fade-out frame,
         // then 2 silence flush frames before a new frame interrupts mid-tail-flush and fades in smoothly.
         tokio::time::advance(
-            Duration::from_millis(80) + PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1),
+            Duration::from_millis(240) + PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1),
         )
         .await;
         tokio::task::yield_now().await;
@@ -3087,23 +3087,23 @@ mod tests {
         }
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 7); // 4 real + 1 fade-out + 2 silence
-            assert!(decode_samples(frames[4].pcm())[0] > 7_000);
-            assert_eq!(decode_samples(frames[4].pcm())[120], 0);
-            assert!(decode_samples(frames[5].pcm()).iter().all(|&s| s == 0));
-            assert!(decode_samples(frames[6].pcm()).iter().all(|&s| s == 0));
+            assert_eq!(frames.len(), 15); // 12 real + 1 fade-out + 2 silence
+            assert!(decode_samples(frames[12].pcm())[0] > 7_000);
+            assert_eq!(decode_samples(frames[12].pcm())[240], 0);
+            assert!(decode_samples(frames[13].pcm()).iter().all(|&s| s == 0));
+            assert!(decode_samples(frames[14].pcm()).iter().all(|&s| s == 0));
         }
-        assert_eq!(observer.events.lock().unwrap().len(), 4);
+        assert_eq!(observer.events.lock().unwrap().len(), 12);
 
-        push_burst(4, 1, 6_000);
+        push_burst(12, 1, 6_000);
         tokio::task::yield_now().await;
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 8);
-            assert_eq!(decode_samples(frames[7].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[7].pcm())[120], 6_000);
+            assert_eq!(frames.len(), 16);
+            assert_eq!(decode_samples(frames[15].pcm())[0], 0);
+            assert_eq!(decode_samples(frames[15].pcm())[240], 6_000);
         }
-        assert_eq!(observer.events.lock().unwrap().len(), 5);
+        assert_eq!(observer.events.lock().unwrap().len(), 13);
 
         buffer.close();
         task.await.unwrap().unwrap();
@@ -3155,51 +3155,50 @@ mod tests {
             }
         };
 
-        // (a) Three consecutive 10-frame (200ms) bursts at t=0, t=200ms, t=400ms.
-        // Without playout_until tracking, the 140ms buffer-empty timer would have fired at t=140ms!
-        push_burst(0, 10, 8_000);
+        // (a) Three consecutive 12-frame (240ms) bursts at t=0, t=240ms, t=480ms.
+        push_burst(0, 12, 8_000);
         tokio::task::yield_now().await;
-        assert_eq!(written.lock().unwrap().len(), 10);
+        assert_eq!(written.lock().unwrap().len(), 12);
 
-        tokio::time::advance(Duration::from_millis(199)).await;
+        tokio::time::advance(Duration::from_millis(239)).await;
         tokio::task::yield_now().await;
-        assert_eq!(written.lock().unwrap().len(), 10);
+        assert_eq!(written.lock().unwrap().len(), 12);
 
-        push_burst(10, 10, 7_000);
+        push_burst(12, 12, 7_000);
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::time::advance(Duration::from_millis(240)).await;
         tokio::task::yield_now().await;
 
-        push_burst(20, 10, 6_000);
+        push_burst(24, 12, 6_000);
         tokio::task::yield_now().await;
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 30);
-            assert_eq!(decode_samples(frames[10].pcm())[0], 7_000);
-            assert_eq!(decode_samples(frames[20].pcm())[0], 6_000);
+            assert_eq!(frames.len(), 36);
+            assert_eq!(decode_samples(frames[12].pcm())[0], 7_000);
+            assert_eq!(decode_samples(frames[24].pcm())[0], 6_000);
         }
-        assert_eq!(observer.events.lock().unwrap().len(), 30);
+        assert_eq!(observer.events.lock().unwrap().len(), 36);
 
-        // (b) 20-frame (400ms) burst at t=600ms (queued playout ends around t=1000ms);
-        // continuation of 10 frames arrives at t=900ms (300ms later, still 100ms ahead of playout).
-        tokio::time::advance(Duration::from_millis(200)).await;
+        // (b) 20-frame (400ms) burst at t=720ms (queued playout ends at t=1120ms);
+        // continuation of 10 frames arrives at t=1020ms (300ms later, still 100ms ahead of playout).
+        tokio::time::advance(Duration::from_millis(241)).await;
         tokio::task::yield_now().await;
-        push_burst(30, 20, 5_000);
+        push_burst(36, 20, 5_000);
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(300)).await;
         tokio::task::yield_now().await;
-        assert_eq!(written.lock().unwrap().len(), 50);
+        assert_eq!(written.lock().unwrap().len(), 56);
 
-        push_burst(50, 10, 4_000);
+        push_burst(56, 10, 4_000);
         tokio::task::yield_now().await;
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 60);
-            assert_eq!(decode_samples(frames[50].pcm())[0], 4_000);
+            assert_eq!(frames.len(), 66);
+            assert_eq!(decode_samples(frames[56].pcm())[0], 4_000);
         }
-        assert_eq!(observer.events.lock().unwrap().len(), 60);
+        assert_eq!(observer.events.lock().unwrap().len(), 66);
 
-        // Only after full remaining playout (~300ms) + 140ms idle grace does fade-out emit.
+        // Only after full remaining playout (300ms) + PLAYBACK_IDLE_FADEOUT_DELAY does fade-out emit.
         tokio::time::advance(
             Duration::from_millis(300) + PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1),
         )
@@ -3207,9 +3206,9 @@ mod tests {
         tokio::task::yield_now().await;
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 61);
-            assert!(decode_samples(frames[60].pcm())[0] > 3_500);
-            assert_eq!(decode_samples(frames[60].pcm())[120], 0);
+            assert_eq!(frames.len(), 67);
+            assert!(decode_samples(frames[66].pcm())[0] > 3_500);
+            assert_eq!(decode_samples(frames[66].pcm())[240], 0);
         }
 
         buffer.close();
@@ -3345,23 +3344,42 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(written.lock().unwrap().is_empty());
 
-        // 2. 4 audible frames + 10 silent frames + 4 audible frames ->
-        // writes 4 speech + 4 hangover silence + 4 resumed speech (with fade-in on frames 0 and 8),
-        // dropping the 6 excess silent pause frames.
+        // 2. Partial-chunk onset (4 audible frames) waits without premature underrun until
+        // the next 12-frame chunk arrives at t=200ms, then writes all 16 frames cleanly.
         push_n(&mut seq, 4, 8_000);
-        push_n(&mut seq, 10, 0);
-        push_n(&mut seq, 4, 6_000);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert!(written.lock().unwrap().is_empty());
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        push_n(&mut seq, 12, 8_000);
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 16);
+
+        // 3. Natural short inter-word pause (8 silent frames = 160ms < 500ms hangover)
+        // passes straight through without cutting or re-fading.
+        push_n(&mut seq, 8, 0);
+        push_n(&mut seq, 12, 7_000);
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 36);
+        assert_eq!(decode_samples(written.lock().unwrap()[24].pcm())[0], 7_000);
+
+        // 4. Long pause (30 silent frames = 600ms > 25-frame 500ms hangover)
+        // keeps 25 hangover silence frames, drops the 5 excess silent frames,
+        // and fades in the next 12 audible frames.
+        push_n(&mut seq, 30, 0);
+        push_n(&mut seq, 12, 6_000);
         tokio::task::yield_now().await;
 
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 12);
+            assert_eq!(frames.len(), 73);
             assert_eq!(decode_samples(frames[0].pcm())[0], 0);
             assert_eq!(decode_samples(frames[1].pcm())[0], 8_000);
-            assert_eq!(decode_samples(frames[4].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[7].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[8].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[9].pcm())[0], 6_000);
+            assert_eq!(decode_samples(frames[60].pcm())[0], 0);
+            assert_eq!(decode_samples(frames[61].pcm())[0], 0);
+            assert_eq!(decode_samples(frames[62].pcm())[0], 6_000);
         }
 
         buffer.close();

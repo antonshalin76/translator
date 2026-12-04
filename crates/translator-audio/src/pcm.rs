@@ -10,7 +10,7 @@ use webrtc_vad::{SampleRate, Vad, VadMode};
 
 const MAX_BUFFERED_MS: u32 = 400;
 const CAPTURE_LATENCY_MS: u16 = 40;
-const PLAYBACK_LATENCY_MS: u16 = 80;
+const PLAYBACK_LATENCY_MS: u16 = 120;
 const PROCESS_TIME_MS: u16 = 20;
 const DEFAULT_SPEECH_CONFIRMATION_FRAMES: usize = 10;
 const MIN_SPEECH_CONFIRMATION_FRAMES: usize = 3;

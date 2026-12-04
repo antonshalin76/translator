@@ -129,7 +129,7 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
     assert!(
         playback
             .arguments()
-            .contains(&"--latency-msec=80".to_owned())
+            .contains(&"--latency-msec=120".to_owned())
     );
     assert!(
         playback
