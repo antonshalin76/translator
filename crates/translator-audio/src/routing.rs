@@ -527,6 +527,24 @@ where
     ) -> Result<(), RoutingError> {
         let mut inherited_original_sink: Option<(u32, String)> = None;
         let mut deferred_source_output_restore: Option<IncomingRoute> = None;
+        let rollback_failed_switch =
+            |watcher: &mut Self, deferred: Option<&IncomingRoute>, inherited_sink: Option<&str>| {
+                if let Some(sink_name) = inherited_sink.filter(|sink| *sink != REMOTE_IN_SINK) {
+                    let _ = watcher.move_stream(
+                        candidate.stream_id,
+                        sink_name,
+                        RoutingErrorCode::RestoreFailed,
+                    );
+                }
+                if let Some(previous) = deferred {
+                    let _ = watcher.restore_matching_source_outputs(
+                        previous,
+                        source_output_routes,
+                        fallback_restore_source_name,
+                    );
+                }
+                watcher.selected_app_key = None;
+            };
         if let Some(active) = self.active_route.clone() {
             if same_route_identity(&active, candidate) {
                 self.persist_active_route(&active, RoutingErrorCode::MoveFailed)?;
@@ -578,32 +596,21 @@ where
                 RoutingErrorCode::RestoreFailed
             };
             if let Err(error) = self.clear_route_journal(clear_code) {
-                if let Some(previous) = deferred_source_output_restore.as_ref() {
-                    let _ = self.restore_matching_source_outputs(
-                        previous,
-                        source_output_routes,
-                        fallback_restore_source_name,
-                    );
-                }
+                rollback_failed_switch(
+                    self,
+                    deferred_source_output_restore.as_ref(),
+                    inherited_original_sink
+                        .as_ref()
+                        .map(|(_, sink)| sink.as_str()),
+                );
                 return Err(error);
             }
             self.route_recovery_pending = false;
         }
 
-        let restore_deferred_source_outputs = |watcher: &Self| {
-            if let Some(previous) = deferred_source_output_restore.as_ref() {
-                let _ = watcher.restore_matching_source_outputs(
-                    previous,
-                    source_output_routes,
-                    fallback_restore_source_name,
-                );
-            }
-        };
-
         let route_method = if candidate.current_sink_name == REMOTE_IN_SINK {
             if inherited_original_sink.is_none() {
-                restore_deferred_source_outputs(self);
-                self.selected_app_key = None;
+                rollback_failed_switch(self, deferred_source_output_restore.as_ref(), None);
                 return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
             }
             RouteMethod::PulseMove
@@ -616,8 +623,7 @@ where
             .is_err()
         {
             if self.route_with_pipewire_links(candidate).is_err() {
-                restore_deferred_source_outputs(self);
-                self.selected_app_key = None;
+                rollback_failed_switch(self, deferred_source_output_restore.as_ref(), None);
                 return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
             }
             RouteMethod::PipeWireLinks
@@ -637,8 +643,7 @@ where
             )
         });
         if original_sink_name == REMOTE_IN_SINK {
-            restore_deferred_source_outputs(self);
-            self.selected_app_key = None;
+            rollback_failed_switch(self, deferred_source_output_restore.as_ref(), None);
             return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
         }
         let active_route = IncomingRoute {
@@ -653,15 +658,13 @@ where
         };
         if let Err(error) = self.persist_active_route(&active_route, RoutingErrorCode::MoveFailed) {
             let _ = self.restore_route(&active_route);
-            restore_deferred_source_outputs(self);
-            self.selected_app_key = None;
+            rollback_failed_switch(self, deferred_source_output_restore.as_ref(), None);
             return Err(error);
         }
         if let Err(error) = self.route_matching_source_outputs(&active_route, source_output_routes)
         {
             let _ = self.restore_route(&active_route);
-            restore_deferred_source_outputs(self);
-            self.selected_app_key = None;
+            rollback_failed_switch(self, deferred_source_output_restore.as_ref(), None);
             self.clear_route_journal(RoutingErrorCode::RestoreFailed)?;
             return Err(error);
         }

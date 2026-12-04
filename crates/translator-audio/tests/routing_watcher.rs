@@ -2773,3 +2773,87 @@ fn failed_same_app_switch_restores_virtual_mic_source_outputs() {
     assert!(watcher.active_route().is_none());
     runner.assert_drained();
 }
+
+#[test]
+fn journal_clear_failure_on_remote_in_same_app_switch_rolls_back_candidate_mic_and_selection() {
+    let temp = tempdir().unwrap();
+    let journal = temp.path().join("translator/routes.json");
+    let sources = sources_with_one_running_physical();
+    let sinks = sinks_with_one_running_physical();
+    let initial_inputs = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "communication",
+        "Meet"
+    )]);
+    let initial_outputs = serde_json::json!([source_output(201, 503, "Google Chrome", "chrome")]);
+    let switch_inputs = serde_json::json!([
+        stream(11, 900, "Google Chrome", "chrome", "communication", "Meet"),
+        stream(
+            12,
+            900,
+            "Google Chrome",
+            "chrome",
+            "communication",
+            "Other Meet"
+        )
+    ]);
+    let switch_outputs = serde_json::json!([source_output(201, 502, "Google Chrome", "chrome")]);
+    let restored_inputs = serde_json::json!([
+        stream(11, 55, "Google Chrome", "chrome", "communication", "Meet"),
+        stream(
+            12,
+            55,
+            "Google Chrome",
+            "chrome",
+            "communication",
+            "Other Meet"
+        )
+    ]);
+
+    let mut expected = discovery_with_io(
+        initial_inputs,
+        initial_outputs.clone(),
+        sources.clone(),
+        sinks.clone(),
+    );
+    expected.push(move_stream(11, REMOTE_IN_SINK));
+    expected.push(move_source_output(201, "translator_virtual_mic"));
+    expected.extend(discovery_with_io(
+        switch_inputs,
+        switch_outputs,
+        sources.clone(),
+        sinks.clone(),
+    ));
+    expected.push(move_stream(11, "alsa_output.first"));
+    expected.push(move_stream(12, "alsa_output.first"));
+    expected.push(move_source_output(201, "alsa_input.second"));
+    expected.extend(discovery_with_io(
+        restored_inputs,
+        initial_outputs,
+        sources,
+        sinks,
+    ));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new_with_route_journal(
+        runner.clone(),
+        RoutingProfile::Production,
+        journal.clone(),
+    );
+
+    watcher.reconcile(Some(11)).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+
+    let error = watcher.reconcile(Some(12)).unwrap_err();
+    assert_eq!(error.code(), RoutingErrorCode::RestoreFailed);
+    assert!(watcher.active_route().is_none());
+    assert_eq!(
+        watcher.inspect().unwrap().resolution,
+        RouteResolution::AwaitingSelection
+    );
+    runner.assert_drained();
+}
