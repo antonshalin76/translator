@@ -9,8 +9,8 @@ use uuid::Uuid;
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 const MAX_BUFFERED_MS: u32 = 400;
-const CAPTURE_LATENCY_MS: u16 = 60;
-const PLAYBACK_LATENCY_MS: u16 = 160;
+const CAPTURE_LATENCY_MS: u16 = 40;
+const PLAYBACK_LATENCY_MS: u16 = 80;
 const PROCESS_TIME_MS: u16 = 20;
 const DEFAULT_SPEECH_CONFIRMATION_FRAMES: usize = 10;
 const MIN_SPEECH_CONFIRMATION_FRAMES: usize = 3;
@@ -181,6 +181,10 @@ impl BoundedPcmQueue {
         self.buffered_ms += duration_ms;
         self.frames.push_back(frame);
         evicted
+    }
+
+    pub fn front(&self) -> Option<&PcmFrame> {
+        self.frames.front()
     }
 
     pub fn pop(&mut self) -> Option<PcmFrame> {

@@ -404,7 +404,7 @@ describe("DOM control stability across status polls", () => {
     expect(micCheckboxes[0]!.checked).toBe(false);
     expect(micCheckboxes[1]!.checked).toBe(false);
     expect(speakerCheckboxes[0]!.checked).toBe(true);
-    expect(speakerCheckboxes[1]!.checked).toBe(true);
+    expect(speakerCheckboxes[1]!.checked).toBe(false);
 
     const [micSelect, speakerSelect] = getDirectionSelects(rootEl);
     expect(micSelect.value).toBe("en");
@@ -434,7 +434,7 @@ describe("DOM control stability across status polls", () => {
         {
           direction_id: "speaker",
           target_language: "ru",
-          echo_target_language: true,
+          echo_target_language: false,
           enabled: true,
           voice_clone_enabled: false,
           voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,

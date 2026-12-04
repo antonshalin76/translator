@@ -356,7 +356,7 @@ async fn valid_bearer_reads_privacy_safe_status() {
     );
     assert_eq!(body["directions"][1]["direction_id"], "speaker");
     assert_eq!(body["directions"][1]["target_language"], "ru");
-    assert_eq!(body["directions"][1]["echo_target_language"], true);
+    assert_eq!(body["directions"][1]["echo_target_language"], false);
     assert_eq!(body["directions"][1]["enabled"], true);
     assert_eq!(body["directions"][1]["voice_clone_enabled"], false);
     assert!(body.get("latency_policy").is_none());

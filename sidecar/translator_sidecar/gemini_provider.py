@@ -42,7 +42,7 @@ class GeminiLiveConfig:
     credential_env_name: str = _DEFAULT_CREDENTIAL_ENV
     voice_clone_env_name: str = _DEFAULT_VOICE_ID_ENV
     api_version: str = GEMINI_API_VERSION
-    input_batch_ms: int = 100
+    input_batch_ms: int = 60
     input_idle_flush_ms: int = 40
     voice_clone_idle_flush_ms: int = 1400
     voice_clone_turn_flush_ms: int = 900

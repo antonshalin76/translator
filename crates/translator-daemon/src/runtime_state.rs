@@ -145,7 +145,7 @@ impl DirectionState {
         Self {
             direction_id,
             target_language,
-            echo_target_language: is_speaker,
+            echo_target_language: false,
             enabled: is_speaker,
             voice_clone_enabled: false,
             voice_clone_tts_model: VoiceCloneTtsModel::default(),

@@ -1349,7 +1349,7 @@ function defaultDirection(
   return {
     direction_id: directionId,
     target_language: targetLanguage,
-    echo_target_language: isSpeaker,
+    echo_target_language: false,
     enabled: isSpeaker,
     voice_clone_enabled: false,
     voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,

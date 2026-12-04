@@ -73,7 +73,7 @@ SessionFactory = Callable[
     AbstractAsyncContextManager[Any],
 ]
 
-_INPUT_QUEUE_MAX_FRAMES = 64
+_INPUT_QUEUE_MAX_FRAMES = 16
 
 
 class GeminiProviderProtocolError(ValueError):
