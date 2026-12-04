@@ -2526,3 +2526,161 @@ fn routed_manual_browser_stream_adopts_same_app_handover_on_remote_in_and_restor
     assert_eq!(restored.resolution, RouteResolution::AwaitingSelection);
     runner.assert_drained();
 }
+
+#[test]
+fn multiple_remote_in_orphans_restore_to_physical_sink_before_rerouting_and_journal_rejects_remote_in()
+ {
+    let initial = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "communication",
+        "WebRTC"
+    )]);
+    let two_orphans_on_remote = serde_json::json!([
+        stream(
+            12,
+            900,
+            "Google Chrome",
+            "chrome",
+            "communication",
+            "WebRTC"
+        ),
+        stream(13, 900, "Google Chrome", "chrome", "music", "Tab Audio")
+    ]);
+
+    let mut expected = discovery(initial);
+    expected.push(move_stream(11, REMOTE_IN_SINK));
+    expected.extend(discovery(two_orphans_on_remote));
+    expected.push(move_stream(12, "alsa_output.first"));
+    expected.push(move_stream(13, "alsa_output.first"));
+    expected.push(move_stream(12, REMOTE_IN_SINK));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    let routed = watcher.reconcile(None).unwrap();
+    assert_eq!(routed.active_route.unwrap().stream_id, 11);
+
+    let recovered = watcher.reconcile(None).unwrap();
+    let active = recovered.active_route.unwrap();
+    assert_eq!(recovered.resolution, RouteResolution::Routed);
+    assert_eq!(active.stream_id, 12);
+    assert_eq!(active.original_sink_id, 55);
+    assert_eq!(active.original_sink_name, "alsa_output.first");
+    runner.assert_drained();
+
+    let temp = tempdir().unwrap();
+    let journal = temp.path().join("translator/routes.json");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(
+        &journal,
+        serde_json::json!({
+            "schema_version": 1,
+            "active_route": {
+                "stream_id": 12,
+                "application": "chrome",
+                "stable_app_key": "chrome:chrome:google chrome",
+                "original_sink_id": 900,
+                "original_sink_name": REMOTE_IN_SINK,
+                "target_sink_name": REMOTE_IN_SINK,
+                "route_method": "pulse_move",
+                "pipewire_node_name": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let empty_runner = FakeRunner::new(Vec::new());
+    let restarted = PulseRoutingWatcher::new_with_route_journal(
+        empty_runner.clone(),
+        RoutingProfile::Production,
+        journal,
+    );
+    assert!(restarted.active_route().is_none());
+    empty_runner.assert_drained();
+}
+
+#[test]
+fn recycled_stream_id_restores_siblings_and_dead_active_manual_switch_skips_dead_stream() {
+    // Case A: recycled stream_id for another app still restores same-app siblings on remote_in.
+    let chrome_initial = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "music",
+        "YouTube"
+    )]);
+    let recycled_with_sibling = serde_json::json!([
+        stream(11, 66, "Firefox", "firefox", "communication", "Voice"),
+        stream(12, 900, "Google Chrome", "chrome", "music", "YouTube")
+    ]);
+    let mut expected_a = discovery(chrome_initial);
+    expected_a.push(move_stream(11, REMOTE_IN_SINK));
+    expected_a.extend(discovery(recycled_with_sibling));
+    expected_a.push(move_stream(12, "alsa_output.first"));
+    expected_a.push(move_stream(11, REMOTE_IN_SINK));
+
+    let runner_a = FakeRunner::new(expected_a);
+    let mut watcher_a = PulseRoutingWatcher::new(runner_a.clone(), RoutingProfile::Production);
+    watcher_a.reconcile(Some(11)).unwrap();
+    let switched_a = watcher_a.reconcile(Some(11)).unwrap();
+    let active_a = switched_a.active_route.unwrap();
+    assert_eq!(active_a.stream_id, 11);
+    assert_eq!(active_a.application, AllowedApplication::Firefox);
+    assert_eq!(active_a.original_sink_name, "alsa_output.second");
+    runner_a.assert_drained();
+
+    // Case B: dead active stream with orphan replacement on remote_in allows manual switch
+    // to another app without invoking move-sink-input on dead stream 11, or inheriting original_sink.
+    let chrome_b = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "music",
+        "YouTube"
+    )]);
+    let dead_active_with_sibling_and_other = serde_json::json!([
+        stream(12, 900, "Google Chrome", "chrome", "music", "YouTube"),
+        stream(13, 66, "Firefox", "firefox", "communication", "Voice")
+    ]);
+    let mut expected_b = discovery(chrome_b);
+    expected_b.push(move_stream(11, REMOTE_IN_SINK));
+    expected_b.extend(discovery(dead_active_with_sibling_and_other.clone()));
+    expected_b.push(move_stream(12, "alsa_output.first"));
+    expected_b.push(move_stream(13, REMOTE_IN_SINK));
+
+    let runner_b = FakeRunner::new(expected_b);
+    let mut watcher_b = PulseRoutingWatcher::new(runner_b.clone(), RoutingProfile::Production);
+    watcher_b.reconcile(Some(11)).unwrap();
+    let switched_b = watcher_b.reconcile(Some(13)).unwrap();
+    let active_b = switched_b.active_route.unwrap();
+    assert_eq!(active_b.stream_id, 13);
+    assert_eq!(active_b.original_sink_name, "alsa_output.second");
+    runner_b.assert_drained();
+
+    // Manual select on replacement stream 12 inherits original_sink_name without restoring dead 11.
+    let chrome_c = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "music",
+        "YouTube"
+    )]);
+    let mut expected_c = discovery(chrome_c);
+    expected_c.push(move_stream(11, REMOTE_IN_SINK));
+    expected_c.extend(discovery(dead_active_with_sibling_and_other));
+    let runner_c = FakeRunner::new(expected_c);
+    let mut watcher_c = PulseRoutingWatcher::new(runner_c.clone(), RoutingProfile::Production);
+    watcher_c.reconcile(Some(11)).unwrap();
+    let adopted_manual = watcher_c.reconcile(Some(12)).unwrap();
+    let active_c = adopted_manual.active_route.unwrap();
+    assert_eq!(active_c.stream_id, 12);
+    assert_eq!(active_c.original_sink_id, 55);
+    assert_eq!(active_c.original_sink_name, "alsa_output.first");
+    runner_c.assert_drained();
+}

@@ -539,49 +539,52 @@ where
                 inherited_original_sink =
                     Some((active.original_sink_id, active.original_sink_name.clone()));
             }
-            if active.stream_id == candidate.stream_id {
+            let active_still_live = candidates
+                .iter()
+                .any(|item| same_route_identity(&active, item));
+            if active_still_live && self.restore_route(&active).is_err() {
+                return Err(RoutingError::new(RoutingErrorCode::RestoreFailed));
+            }
+            if active.route_method == RouteMethod::PulseMove
+                && active.stable_app_key != candidate.stable_app_key
+            {
+                for sibling in candidates.iter().filter(|sibling| {
+                    sibling.stream_id != active.stream_id
+                        && sibling.stream_id != candidate.stream_id
+                        && sibling.current_sink_name == REMOTE_IN_SINK
+                        && same_routed_app_on_remote_in(&active, sibling)
+                }) {
+                    self.move_stream(
+                        sibling.stream_id,
+                        &active.original_sink_name,
+                        RoutingErrorCode::RestoreFailed,
+                    )?;
+                }
+            }
+            if active.stream_id == candidate.stream_id
+                || active.stable_app_key != candidate.stable_app_key
+            {
                 self.restore_matching_source_outputs(
                     &active,
                     source_output_routes,
                     fallback_restore_source_name,
                 )?;
-                self.active_route = None;
-                self.clear_route_journal(RoutingErrorCode::MoveFailed)?;
-                self.route_recovery_pending = false;
-            } else {
-                if self.restore_route(&active).is_err() {
-                    return Err(RoutingError::new(RoutingErrorCode::RestoreFailed));
-                }
-                if active.route_method == RouteMethod::PulseMove
-                    && active.stable_app_key != candidate.stable_app_key
-                {
-                    for sibling in candidates.iter().filter(|sibling| {
-                        sibling.stream_id != active.stream_id
-                            && sibling.stream_id != candidate.stream_id
-                            && sibling.current_sink_name == REMOTE_IN_SINK
-                            && same_routed_app_on_remote_in(&active, sibling)
-                    }) {
-                        self.move_stream(
-                            sibling.stream_id,
-                            &active.original_sink_name,
-                            RoutingErrorCode::RestoreFailed,
-                        )?;
-                    }
-                }
-                if active.stable_app_key != candidate.stable_app_key {
-                    self.restore_matching_source_outputs(
-                        &active,
-                        source_output_routes,
-                        fallback_restore_source_name,
-                    )?;
-                }
-                self.active_route = None;
-                self.clear_route_journal(RoutingErrorCode::RestoreFailed)?;
-                self.route_recovery_pending = false;
             }
+            self.active_route = None;
+            let clear_code = if active.stream_id == candidate.stream_id {
+                RoutingErrorCode::MoveFailed
+            } else {
+                RoutingErrorCode::RestoreFailed
+            };
+            self.clear_route_journal(clear_code)?;
+            self.route_recovery_pending = false;
         }
 
         let route_method = if candidate.current_sink_name == REMOTE_IN_SINK {
+            if inherited_original_sink.is_none() {
+                self.selected_app_key = None;
+                return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
+            }
             RouteMethod::PulseMove
         } else if self
             .move_stream(
@@ -611,6 +614,10 @@ where
                 candidate.current_sink_name.clone(),
             )
         });
+        if original_sink_name == REMOTE_IN_SINK {
+            self.selected_app_key = None;
+            return Err(RoutingError::new(RoutingErrorCode::MoveFailed));
+        }
         let active_route = IncomingRoute {
             stream_id: candidate.stream_id,
             application: candidate.application,
@@ -1013,7 +1020,7 @@ where
             return self.restore_active();
         }
         let RoutingSnapshot {
-            candidates,
+            mut candidates,
             source_outputs,
             conflicting_stream_ids,
             stale_remote_candidates,
@@ -1131,6 +1138,13 @@ where
                     &active.original_sink_name,
                     RoutingErrorCode::RestoreFailed,
                 )?;
+                if let Some(entry) = candidates
+                    .iter_mut()
+                    .find(|candidate| candidate.stream_id == orphan.stream_id)
+                {
+                    entry.current_sink_id = active.original_sink_id;
+                    entry.current_sink_name = active.original_sink_name.clone();
+                }
             }
             self.active_route = None;
             self.restore_matching_source_outputs(
@@ -1457,6 +1471,7 @@ fn valid_route(route: &IncomingRoute) -> bool {
         && !route.stable_app_key.is_empty()
         && route.stable_app_key.len() <= 256
         && !route.original_sink_name.is_empty()
+        && route.original_sink_name != REMOTE_IN_SINK
         && route.original_sink_name.len() <= 256
         && route.stream_id > 0
         && match route.route_method {

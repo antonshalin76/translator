@@ -100,7 +100,7 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
     assert!(
         capture
             .arguments()
-            .contains(&"--latency-msec=40".to_owned())
+            .contains(&"--latency-msec=60".to_owned())
     );
     assert!(
         capture
@@ -129,7 +129,7 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
     assert!(
         playback
             .arguments()
-            .contains(&"--latency-msec=120".to_owned())
+            .contains(&"--latency-msec=160".to_owned())
     );
     assert!(
         playback

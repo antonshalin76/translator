@@ -42,14 +42,15 @@ const START_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
-const PLAYBACK_PREROLL_FRAMES: usize = 12;
-const PLAYBACK_PREROLL_MAX_WAIT: Duration = Duration::from_millis(280);
+const PLAYBACK_PREROLL_FRAMES: usize = 4;
+const PLAYBACK_PREROLL_MAX_WAIT: Duration = Duration::from_millis(100);
 const PLAYBACK_IDLE_FADEOUT_DELAY: Duration = Duration::from_millis(260);
-const PLAYBACK_TAIL_FLUSH_FRAMES: usize = 6;
+const PLAYBACK_TAIL_FLUSH_FRAMES: usize = 7;
 const PLAYBACK_TAIL_FLUSH_STEP: Duration = Duration::from_millis(20);
 const PLAYBACK_FADE_MS: usize = 10;
 const PLAYBACK_SILENCE_RMS: f64 = 16.0;
-const PLAYBACK_SILENCE_HANGOVER_FRAMES: usize = 25;
+const PLAYBACK_SILENCE_HANGOVER_FRAMES: usize = 4;
+const PLAYBACK_SILENCE_KEEP_CUSHION: Duration = Duration::from_millis(560);
 const MAX_RUNTIME_RESTARTS: usize = 3;
 const SPEECH_ONSET_RMS: f64 = 250.0;
 const SPEECH_SILENCE_RMS: f64 = 100.0;
@@ -1756,7 +1757,6 @@ impl PlaybackBuffer {
                 if state.closed {
                     return None;
                 }
-                discard_leading_silence(&mut state);
                 let buffered = state.queue.buffered_ms();
                 if buffered >= target_ms
                     && let Some(frame) = state.queue.pop()
@@ -1783,7 +1783,6 @@ impl PlaybackBuffer {
                 if state.closed {
                     return None;
                 }
-                discard_leading_silence(&mut state);
                 if let Some(frame) = state.queue.pop() {
                     let metadata = state
                         .metadata
@@ -1799,13 +1798,6 @@ impl PlaybackBuffer {
 
 fn is_silent_pcm_frame(frame: &PcmFrame) -> bool {
     pcm_rms_i16(frame.pcm()) < PLAYBACK_SILENCE_RMS
-}
-
-fn discard_leading_silence(state: &mut PlaybackBufferState) {
-    while state.queue.front().is_some_and(is_silent_pcm_frame) {
-        let _ = state.queue.pop();
-        let _ = state.metadata.pop_front();
-    }
 }
 
 fn fade_sample_count(sample_rate_hz: u32) -> usize {
@@ -1917,8 +1909,8 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
             else {
                 return Ok(());
             };
-            silent_frames = 0;
             let smoothed = fade_in_frame(frame);
+            silent_frames = usize::from(is_silent_pcm_frame(&smoothed));
             last_format = smoothed.format();
             last_sample = last_pcm_sample(smoothed.pcm());
             sink.write_frame(&smoothed).await?;
@@ -1942,15 +1934,11 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
             PlaybackPop::Frame(frame, metadata) => {
                 if is_silent_pcm_frame(&frame) {
                     silent_frames = silent_frames.saturating_add(1);
-                    if silent_frames > PLAYBACK_SILENCE_HANGOVER_FRAMES {
-                        if last_sample != 0 {
-                            let fade_out = build_fade_out_frame(last_format, last_sample);
-                            last_sample = 0;
-                            sink.write_frame(&fade_out).await?;
-                        }
-                        streaming = false;
-                        silent_frames = 0;
-                        playout_until = playout_until.max(tokio::time::Instant::now());
+                    let buffered_ahead =
+                        playout_until.saturating_duration_since(tokio::time::Instant::now());
+                    if silent_frames > PLAYBACK_SILENCE_HANGOVER_FRAMES
+                        && buffered_ahead >= PLAYBACK_SILENCE_KEEP_CUSHION
+                    {
                         continue;
                     }
                 } else {
@@ -3289,8 +3277,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn playback_smoothing_drops_leading_and_extended_provider_silence_without_backlog_growth()
-    {
+    async fn playback_smoothing_trims_excess_silence_above_jitter_cushion_without_starving_playback()
+     {
         struct RecordingSink {
             frames: Arc<Mutex<Vec<PcmFrame>>>,
         }
@@ -3337,50 +3325,43 @@ mod tests {
             }
         };
 
-        // 1. 30 frames (600ms) of leading provider silence -> completely discarded, zero writes.
-        push_n(&mut seq, 30, 0);
+        // 1. 50 leading silent frames (1000ms startup burst) write the 28-frame (560ms)
+        // jitter cushion and drop the 22 excess frames without leaving playback starved.
+        push_n(&mut seq, 50, 0);
         tokio::task::yield_now().await;
-        tokio::time::advance(PLAYBACK_PREROLL_MAX_WAIT + Duration::from_millis(50)).await;
-        tokio::task::yield_now().await;
-        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(written.lock().unwrap().len(), 28);
 
-        // 2. Partial-chunk onset (4 audible frames) waits without premature underrun until
-        // the next 12-frame chunk arrives at t=200ms, then writes all 16 frames cleanly.
-        push_n(&mut seq, 4, 8_000);
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(100)).await;
-        tokio::task::yield_now().await;
-        assert!(written.lock().unwrap().is_empty());
-
-        tokio::time::advance(Duration::from_millis(100)).await;
+        // 2. Following speech passes continuously with no fade-out/fade-in cut.
         push_n(&mut seq, 12, 8_000);
         tokio::task::yield_now().await;
-        assert_eq!(written.lock().unwrap().len(), 16);
-
-        // 3. Natural short inter-word pause (8 silent frames = 160ms < 500ms hangover)
-        // passes straight through without cutting or re-fading.
-        push_n(&mut seq, 8, 0);
-        push_n(&mut seq, 12, 7_000);
-        tokio::task::yield_now().await;
-        assert_eq!(written.lock().unwrap().len(), 36);
-        assert_eq!(decode_samples(written.lock().unwrap()[24].pcm())[0], 7_000);
-
-        // 4. Long pause (30 silent frames = 600ms > 25-frame 500ms hangover)
-        // keeps 25 hangover silence frames, drops the 5 excess silent frames,
-        // and fades in the next 12 audible frames.
-        push_n(&mut seq, 30, 0);
-        push_n(&mut seq, 12, 6_000);
-        tokio::task::yield_now().await;
-
         {
             let frames = written.lock().unwrap();
-            assert_eq!(frames.len(), 73);
-            assert_eq!(decode_samples(frames[0].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[1].pcm())[0], 8_000);
-            assert_eq!(decode_samples(frames[60].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[61].pcm())[0], 0);
-            assert_eq!(decode_samples(frames[62].pcm())[0], 6_000);
+            assert_eq!(frames.len(), 40);
+            assert_eq!(decode_samples(frames[28].pcm())[0], 8_000);
         }
+
+        // 3. Mid-stream silence burst (40 frames = 800ms) while cushion is full keeps
+        // only the 4-frame hangover (80ms) and drops the 36 excess silent frames;
+        // subsequent speech plays seamlessly with zero re-fade cut.
+        push_n(&mut seq, 40, 0);
+        push_n(&mut seq, 12, 6_000);
+        tokio::task::yield_now().await;
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 56);
+            assert_eq!(decode_samples(frames[44].pcm())[0], 6_000);
+        }
+
+        // 4. Real-time 1.0x paced silence keeps buffered_ahead < 560ms and drops 0 frames.
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        tokio::task::yield_now().await;
+        push_n(&mut seq, 12, 0);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+        push_n(&mut seq, 12, 0);
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 80);
 
         buffer.close();
         task.await.unwrap().unwrap();
