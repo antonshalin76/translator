@@ -230,6 +230,7 @@ fn skips_sink_inputs_whose_volume_already_matches_and_not_muted() {
         vec![
             vec!["--format=json", "list", "sink-inputs"],
             vec!["--format=json", "list", "source-outputs"],
+            vec!["set-sink-input-mute", "42", "0"],
             vec!["set-sink-input-volume", "42", "31%"],
             vec!["set-sink-input-volume", "43", "32%"],
             vec!["set-sink-input-volume", "44", "34%"],

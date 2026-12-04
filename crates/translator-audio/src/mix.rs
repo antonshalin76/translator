@@ -100,11 +100,28 @@ where
             if sink_input_matches_volume(&input, target_percent) {
                 continue;
             }
+            if input.mute {
+                self.set_sink_input_mute(input.index, false)?;
+            }
             self.set_sink_input_volume(input.index, target_percent)?;
             updated_targets.push(target);
         }
 
         Ok(AudioMixApplyReport { updated_targets })
+    }
+
+    fn set_sink_input_mute(&self, index: u32, mute: bool) -> Result<(), AudioMixError> {
+        let args = [
+            "set-sink-input-mute".to_owned(),
+            index.to_string(),
+            if mute { "1" } else { "0" }.to_owned(),
+        ];
+        let result = self.runner.run("pactl", &args).map_err(map_apply_error)?;
+        if result.is_success() {
+            Ok(())
+        } else {
+            Err(AudioMixError::new(AudioMixErrorCode::VolumeApplyFailed))
+        }
     }
 
     fn set_sink_input_volume(&self, index: u32, percent: u8) -> Result<(), AudioMixError> {

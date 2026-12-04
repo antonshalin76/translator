@@ -645,12 +645,16 @@ impl PulsePcmCommand {
             "translator-virtual-peer",
             StreamPcmFormat::provider_input_default().sample_rate_hz(),
         );
-        command
-            .arguments
-            .retain(|argument| argument != "--client-name=translator-daemon");
+        command.arguments.retain(|argument| {
+            argument != "--client-name=translator-daemon"
+                && !argument.starts_with("--property=module-stream-restore.id=")
+        });
         command
             .arguments
             .push("--client-name=translator-virtual-peer".to_owned());
+        command
+            .arguments
+            .push("--property=module-stream-restore.id=translator-virtual-peer".to_owned());
         command
             .arguments
             .push("--property=translator.test_profile=human_round_trip".to_owned());
@@ -688,6 +692,7 @@ impl PulsePcmCommand {
                 format!("--stream-name={stream_name}"),
                 "--property=translator.owner=true".to_owned(),
                 "--property=media.role=communication".to_owned(),
+                format!("--property=module-stream-restore.id=translator-daemon:{stream_name}"),
             ],
         }
     }

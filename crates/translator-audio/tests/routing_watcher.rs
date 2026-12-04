@@ -2465,3 +2465,64 @@ fn telegram_lookalike_binary_is_not_treated_as_same_route_identity() {
     assert!(state.active_route.is_none());
     runner.assert_drained();
 }
+
+#[test]
+fn routed_manual_browser_stream_adopts_same_app_handover_on_remote_in_and_restores_original_sink() {
+    let initial = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "music",
+        "YouTube Music"
+    )]);
+    let overlap_on_remote_in = serde_json::json!([
+        stream(11, 900, "Google Chrome", "chrome", "music", "YouTube Music"),
+        stream(12, 900, "Google Chrome", "chrome", "music", "YouTube Music")
+    ]);
+    let handover_only_new = serde_json::json!([stream(
+        12,
+        900,
+        "Google Chrome",
+        "chrome",
+        "music",
+        "YouTube Music"
+    )]);
+    let restore_with_sibling = serde_json::json!([
+        stream(12, 900, "Google Chrome", "chrome", "music", "YouTube Music"),
+        stream(13, 900, "Google Chrome", "chrome", "music", "YouTube Music")
+    ]);
+
+    let mut expected = discovery(initial);
+    expected.push(move_stream(11, REMOTE_IN_SINK));
+    expected.extend(discovery(overlap_on_remote_in));
+    expected.extend(discovery(handover_only_new));
+    expected.extend(discovery(restore_with_sibling));
+    expected.push(move_stream(12, "alsa_output.first"));
+    expected.push(move_stream(13, "alsa_output.first"));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    let routed = watcher.reconcile(Some(11)).unwrap();
+    assert_eq!(routed.resolution, RouteResolution::Routed);
+    assert_eq!(routed.active_route.unwrap().stream_id, 11);
+
+    let overlapped = watcher.reconcile(None).unwrap();
+    assert_eq!(overlapped.resolution, RouteResolution::Routed);
+    assert!(overlapped.conflicting_stream_ids.is_empty());
+    assert_eq!(overlapped.active_route.unwrap().stream_id, 11);
+
+    let adopted = watcher.reconcile(None).unwrap();
+    assert_eq!(adopted.resolution, RouteResolution::Routed);
+    assert!(adopted.conflicting_stream_ids.is_empty());
+    let active = adopted.active_route.unwrap();
+    assert_eq!(active.stream_id, 12);
+    assert_eq!(active.original_sink_id, 55);
+    assert_eq!(active.original_sink_name, "alsa_output.first");
+
+    let restored = watcher.restore_active().unwrap();
+    assert!(restored.active_route.is_none());
+    assert_eq!(restored.resolution, RouteResolution::AwaitingSelection);
+    runner.assert_drained();
+}

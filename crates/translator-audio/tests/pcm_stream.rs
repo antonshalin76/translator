@@ -112,6 +112,12 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
             .arguments()
             .contains(&"--property=translator.owner=true".to_owned())
     );
+    assert!(
+        capture.arguments().contains(
+            &"--property=module-stream-restore.id=translator-daemon:translator-outgoing-capture"
+                .to_owned()
+        )
+    );
 
     let playback = PulsePcmCommand::playback("translator_mic_out", "translator-outgoing-playback");
     assert_eq!(playback.program(), "pacat");
@@ -130,6 +136,12 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
             .arguments()
             .contains(&"--process-time-msec=20".to_owned())
     );
+    assert!(
+        playback.arguments().contains(
+            &"--property=module-stream-restore.id=translator-daemon:translator-outgoing-playback"
+                .to_owned()
+        )
+    );
 
     let session_id = Uuid::new_v4();
     let virtual_peer =
@@ -139,6 +151,11 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
         virtual_peer
             .arguments()
             .contains(&"--client-name=translator-virtual-peer".to_owned())
+    );
+    assert!(
+        virtual_peer
+            .arguments()
+            .contains(&"--property=module-stream-restore.id=translator-virtual-peer".to_owned())
     );
     assert!(
         virtual_peer
