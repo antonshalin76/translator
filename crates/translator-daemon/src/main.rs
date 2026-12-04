@@ -263,6 +263,11 @@ impl ManualRouteController for PulseManualRoutes {
         self.refresh(store);
     }
 
+    fn refresh_original_loopbacks(&self, store: &RuntimeStore) {
+        self.resources
+            .with_active(|resources| resources.ensure_original_loopbacks(store));
+    }
+
     fn reconcile(
         &self,
         stream_id: u32,
@@ -490,9 +495,10 @@ fn original_loopback_requests(snapshot: &RuntimeSnapshot) -> Vec<OriginalLoopbac
     let Some(devices) = snapshot.devices.as_ref() else {
         return Vec::new();
     };
+    let effective_mix = snapshot.effective_audio_mix();
 
     let mut requests = Vec::new();
-    if original_bypass_required(snapshot, snapshot.audio_mix.speaker_original_percent)
+    if effective_mix.speaker_original_percent > 0
         && let Some(sink) = devices.sink.selected.as_ref()
     {
         requests.push(OriginalLoopbackRequest {
@@ -503,7 +509,7 @@ fn original_loopback_requests(snapshot: &RuntimeSnapshot) -> Vec<OriginalLoopbac
         });
     }
 
-    if original_bypass_required(snapshot, snapshot.audio_mix.microphone_original_percent)
+    if effective_mix.microphone_original_percent > 0
         && let Some(source) = devices.source.selected.as_ref()
     {
         requests.push(OriginalLoopbackRequest {
@@ -515,23 +521,6 @@ fn original_loopback_requests(snapshot: &RuntimeSnapshot) -> Vec<OriginalLoopbac
     }
 
     requests
-}
-
-const fn original_bypass_required(snapshot: &RuntimeSnapshot, configured_percent: u8) -> bool {
-    !snapshot.translation_running || configured_percent > 0
-}
-
-fn effective_audio_mix_for_service(snapshot: &RuntimeSnapshot) -> AudioMixState {
-    if snapshot.translation_running {
-        return snapshot.audio_mix;
-    }
-
-    AudioMixState {
-        microphone_original_percent: 100,
-        microphone_translation_percent: 0,
-        speaker_original_percent: 100,
-        speaker_translation_percent: 0,
-    }
 }
 
 fn original_loopback_load_args(request: &OriginalLoopbackRequest) -> Vec<String> {
@@ -754,6 +743,9 @@ async fn main() -> ExitCode {
     });
     manual_routes.initialize(&store);
     let audio_mix: Arc<dyn AudioMixController> = Arc::new(PulseAudioMixController::new());
+    if let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix()) {
+        tracing::warn!(event = "audio_mix_initial_apply_failed", code = error.code);
+    }
     let duplex_config = build_duplex_config(lease.token_path());
     let translation = duplex_config.clone().map(|config| {
         Arc::new(DuplexRuntimeHandle::with_runner_and_gate(
@@ -1000,10 +992,9 @@ async fn watcher_loop(
         let controller = controller.clone();
         let audio_mix = audio_mix.clone();
         let refresh_store = store.clone();
-        let snapshot = store.snapshot();
-        let volumes = effective_audio_mix_for_service(&snapshot);
         if tokio::task::spawn_blocking(move || {
             controller.refresh(&refresh_store);
+            let volumes = refresh_store.snapshot().effective_audio_mix();
             if let Err(error) = audio_mix.apply(volumes) {
                 tracing::warn!(event = "audio_mix_watchdog_apply_failed", code = error.code);
             }
@@ -1099,9 +1090,8 @@ mod tests {
     use super::{
         DiscoveredOriginalLoopback, LifecycleProtected, MICROPHONE_ORIGINAL_LOOPBACK,
         ManualRouteAdmission, OriginalLoopbackRequest, RawPulseStream, SPEAKER_ORIGINAL_LOOPBACK,
-        discover_original_loopbacks, effective_audio_mix_for_service, maintain_audio_graph,
-        manual_route_admission, matching_original_loopbacks, original_loopback_load_args,
-        original_loopback_requests,
+        discover_original_loopbacks, maintain_audio_graph, manual_route_admission,
+        matching_original_loopbacks, original_loopback_load_args, original_loopback_requests,
     };
     use translator_audio::{
         AcousticSafety, AecCapability, AudioEndpointState, AudioGraph, AudioGraphError,
@@ -1178,7 +1168,7 @@ mod tests {
 
     #[test]
     fn original_loopback_requests_follow_original_mix_and_devices() {
-        let snapshot = RuntimeSnapshot {
+        let mut snapshot = RuntimeSnapshot {
             translation_running: true,
             audio_mix: AudioMixState {
                 microphone_original_percent: 74,
@@ -1189,6 +1179,8 @@ mod tests {
             devices: Some(selected_devices()),
             ..RuntimeSnapshot::default()
         };
+        snapshot.directions[0].enabled = true;
+        snapshot.directions[1].enabled = true;
 
         assert_eq!(
             original_loopback_requests(&snapshot),
@@ -1223,9 +1215,21 @@ mod tests {
                 speaker_original_percent: 0,
                 ..snapshot.audio_mix
             },
-            ..snapshot
+            ..snapshot.clone()
         };
         assert!(original_loopback_requests(&muted_originals).is_empty());
+
+        let mut mic_disabled_speaker_muted = muted_originals.clone();
+        mic_disabled_speaker_muted.directions[0].enabled = false;
+        assert_eq!(
+            original_loopback_requests(&mic_disabled_speaker_muted),
+            [OriginalLoopbackRequest {
+                media_name: MICROPHONE_ORIGINAL_LOOPBACK,
+                source: "alsa_input.microphone".to_owned(),
+                source_target_object: "alsa_input.microphone".to_owned(),
+                sink: MIC_OUT_SINK.to_owned(),
+            }]
+        );
 
         let stopped_muted = RuntimeSnapshot {
             translation_running: false,
@@ -1251,20 +1255,20 @@ mod tests {
     }
 
     #[test]
-    fn stopped_translation_uses_audible_bypass_mix_without_mutating_snapshot() {
-        let snapshot = RuntimeSnapshot {
+    fn stopped_or_disabled_channel_uses_full_original_bypass_without_mutating_snapshot() {
+        let mut snapshot = RuntimeSnapshot {
             translation_running: false,
             audio_mix: AudioMixState {
                 microphone_original_percent: 0,
                 microphone_translation_percent: 100,
-                speaker_original_percent: 0,
-                speaker_translation_percent: 100,
+                speaker_original_percent: 70,
+                speaker_translation_percent: 90,
             },
             ..RuntimeSnapshot::default()
         };
 
         assert_eq!(
-            effective_audio_mix_for_service(&snapshot),
+            snapshot.effective_audio_mix(),
             AudioMixState {
                 microphone_original_percent: 100,
                 microphone_translation_percent: 0,
@@ -1273,13 +1277,36 @@ mod tests {
             }
         );
         assert_eq!(snapshot.audio_mix.microphone_original_percent, 0);
-        assert_eq!(snapshot.audio_mix.speaker_original_percent, 0);
+        assert_eq!(snapshot.audio_mix.speaker_original_percent, 70);
 
-        let running = RuntimeSnapshot {
-            translation_running: true,
-            ..snapshot
-        };
-        assert_eq!(effective_audio_mix_for_service(&running), running.audio_mix);
+        snapshot.translation_running = true;
+        // Default: mic disabled (forced 100/0), speaker enabled (uses sliders 70/90)
+        assert_eq!(
+            snapshot.effective_audio_mix(),
+            AudioMixState {
+                microphone_original_percent: 100,
+                microphone_translation_percent: 0,
+                speaker_original_percent: 70,
+                speaker_translation_percent: 90,
+            }
+        );
+
+        snapshot.directions[0].enabled = true;
+        snapshot.directions[1].enabled = false;
+        assert_eq!(
+            snapshot.effective_audio_mix(),
+            AudioMixState {
+                microphone_original_percent: 0,
+                microphone_translation_percent: 100,
+                speaker_original_percent: 100,
+                speaker_translation_percent: 0,
+            }
+        );
+
+        snapshot.directions[1].enabled = true;
+        assert_eq!(snapshot.effective_audio_mix(), snapshot.audio_mix);
+        assert_eq!(snapshot.audio_mix.microphone_original_percent, 0);
+        assert_eq!(snapshot.audio_mix.speaker_original_percent, 70);
     }
 
     #[test]

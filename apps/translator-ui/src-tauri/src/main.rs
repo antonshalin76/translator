@@ -580,7 +580,7 @@ fn direction_state(
         enabled: direction
             .and_then(|direction| direction.get("enabled"))
             .and_then(Value::as_bool)
-            .unwrap_or(true),
+            .unwrap_or(direction_id == "speaker"),
         target_language: direction
             .and_then(|direction| direction.get("target_language"))
             .and_then(Value::as_str)

@@ -177,14 +177,14 @@ describe("Gemini Live UI contract", () => {
 });
 
 describe("audio mix controls", () => {
-  test("volume model falls back to translated-only defaults", () => {
+  test("volume model falls back to startup defaults", () => {
     const model = buildUiModel(baseSnapshot);
 
     expect(model.audioMix).toEqual({
       microphone_original_percent: 0,
       microphone_translation_percent: 100,
-      speaker_original_percent: 0,
-      speaker_translation_percent: 100,
+      speaker_original_percent: 70,
+      speaker_translation_percent: 90,
     });
   });
 

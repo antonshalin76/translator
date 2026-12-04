@@ -17,11 +17,11 @@ use translator_audio::{
     AudioGraphState, GraphHealth, RouteResolution, RoutingSafeError, RoutingState,
 };
 use translator_daemon::{
-    ApiControllers, ApiLimits, ControlFailure, ControlToken, DebugCaptureLimits, DebugCaptureStore,
-    DebugTextEvent, ManualRouteController, RoundTripController, RoundTripDebugText,
-    RoundTripSelfTestState, RoundTripStatus, RuntimeSnapshot, RuntimeStore, TranslationController,
-    build_router, build_router_with_controllers, build_router_with_manual_routes,
-    validate_listen_address,
+    ApiControllers, ApiLimits, AudioMixController, AudioMixState, ControlFailure, ControlToken,
+    DebugCaptureLimits, DebugCaptureStore, DebugTextEvent, ManualRouteController,
+    RoundTripController, RoundTripDebugText, RoundTripSelfTestState, RoundTripStatus,
+    RuntimeSnapshot, RuntimeStore, TranslationController, build_router,
+    build_router_with_controllers, build_router_with_manual_routes, validate_listen_address,
 };
 
 const TOKEN: &str = "4242424242424242424242424242424242424242424242424242424242424242";
@@ -348,7 +348,7 @@ async fn valid_bearer_reads_privacy_safe_status() {
     assert_eq!(body["directions"][0]["direction_id"], "microphone");
     assert_eq!(body["directions"][0]["target_language"], "en");
     assert_eq!(body["directions"][0]["echo_target_language"], false);
-    assert_eq!(body["directions"][0]["enabled"], true);
+    assert_eq!(body["directions"][0]["enabled"], false);
     assert_eq!(body["directions"][0]["voice_clone_enabled"], false);
     assert_eq!(
         body["directions"][0]["voice_clone_tts_model"],
@@ -356,14 +356,14 @@ async fn valid_bearer_reads_privacy_safe_status() {
     );
     assert_eq!(body["directions"][1]["direction_id"], "speaker");
     assert_eq!(body["directions"][1]["target_language"], "ru");
-    assert_eq!(body["directions"][1]["echo_target_language"], false);
+    assert_eq!(body["directions"][1]["echo_target_language"], true);
     assert_eq!(body["directions"][1]["enabled"], true);
     assert_eq!(body["directions"][1]["voice_clone_enabled"], false);
     assert!(body.get("latency_policy").is_none());
     assert_eq!(body["audio_mix"]["microphone_original_percent"], 0);
     assert_eq!(body["audio_mix"]["microphone_translation_percent"], 100);
-    assert_eq!(body["audio_mix"]["speaker_original_percent"], 0);
-    assert_eq!(body["audio_mix"]["speaker_translation_percent"], 100);
+    assert_eq!(body["audio_mix"]["speaker_original_percent"], 70);
+    assert_eq!(body["audio_mix"]["speaker_translation_percent"], 90);
     assert!(body.get("latest_debug_text").is_none());
     assert!(body.get("control_token").is_none());
 }
@@ -616,7 +616,7 @@ async fn typed_control_patches_and_removed_legacy_routes_behave_correctly() {
     let direction = json_body(direction).await;
     assert_eq!(direction["directions"][0]["target_language"], "de");
     assert_eq!(direction["directions"][0]["echo_target_language"], true);
-    assert_eq!(direction["directions"][0]["enabled"], true);
+    assert_eq!(direction["directions"][0]["enabled"], false);
     assert_eq!(direction["directions"][1]["target_language"], "ru");
 
     let disabled = router
@@ -630,7 +630,7 @@ async fn typed_control_patches_and_removed_legacy_routes_behave_correctly() {
         .await
         .unwrap();
     let disabled = json_body(disabled).await;
-    assert_eq!(disabled["directions"][0]["enabled"], true);
+    assert_eq!(disabled["directions"][0]["enabled"], false);
     assert_eq!(disabled["directions"][0]["target_language"], "de");
     assert_eq!(disabled["directions"][1]["enabled"], false);
     assert_eq!(disabled["directions"][1]["target_language"], "ru");
@@ -662,7 +662,7 @@ async fn typed_control_patches_and_removed_legacy_routes_behave_correctly() {
     assert_eq!(audio_mix["audio_mix"]["speaker_original_percent"], 55);
     assert_eq!(audio_mix["audio_mix"]["microphone_translation_percent"], 72);
     assert_eq!(audio_mix["audio_mix"]["microphone_original_percent"], 0);
-    assert_eq!(audio_mix["audio_mix"]["speaker_translation_percent"], 100);
+    assert_eq!(audio_mix["audio_mix"]["speaker_translation_percent"], 90);
 }
 
 #[tokio::test]
@@ -712,6 +712,26 @@ async fn voice_clone_direction_patch_validates_availability_direction_and_tts_mo
     .await;
 
     store.set_voice_clone_available(true);
+    let after_available = store.snapshot();
+    assert!(after_available.voice_clone_available);
+    assert!(after_available.directions[0].voice_clone_enabled);
+
+    let explicitly_disabled = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"microphone","voice_clone_enabled":false}"#),
+        ))
+        .await
+        .unwrap();
+    let explicitly_disabled_body = json_body(explicitly_disabled).await;
+    assert_eq!(explicitly_disabled_body["voice_clone_available"], true);
+    assert_eq!(
+        explicitly_disabled_body["directions"][0]["voice_clone_enabled"],
+        false
+    );
 
     let speaker_rejected = router
         .clone()
@@ -1714,7 +1734,7 @@ async fn concurrent_direction_patch_during_in_flight_start_converges_on_latest_d
                 Method::PATCH,
                 "/v1/directions",
                 Some(TOKEN),
-                Body::from(r#"{"direction_id":"microphone","enabled":false}"#),
+                Body::from(r#"{"direction_id":"microphone","enabled":true}"#),
             ))
             .await
             .unwrap()
@@ -1725,10 +1745,236 @@ async fn concurrent_direction_patch_during_in_flight_start_converges_on_latest_d
     let (start_resp, patch_resp) = tokio::join!(start_task, patch_task);
     assert_eq!(start_resp.unwrap().status(), StatusCode::OK);
     let patch_body = json_body(patch_resp.unwrap()).await;
-    assert_eq!(patch_body["directions"][0]["enabled"], false);
+    assert_eq!(patch_body["directions"][0]["enabled"], true);
     assert_eq!(patch_body["translation_running"], true);
     assert_eq!(
         *controller.history.lock().unwrap(),
-        vec![("start", true), ("reconfigure", false)]
+        vec![("start", false), ("reconfigure", true)]
+    );
+}
+
+#[tokio::test]
+async fn channel_toggle_and_audio_mix_apply_effective_bypass_without_mutating_sliders() {
+    struct RecordingManualRoutes {
+        loopback_refreshes: AtomicUsize,
+    }
+
+    impl ManualRouteController for RecordingManualRoutes {
+        fn reconcile(&self, _stream_id: u32) -> Result<RoutingState, RoutingSafeError> {
+            Ok(RoutingState {
+                candidates: Vec::new(),
+                source_outputs: Vec::new(),
+                conflicting_stream_ids: Vec::new(),
+                active_route: None,
+                resolution: RouteResolution::NoCandidate,
+            })
+        }
+
+        fn refresh_original_loopbacks(&self, _store: &RuntimeStore) {
+            self.loopback_refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct RecordingAudioMixController {
+        applied: Mutex<Vec<AudioMixState>>,
+    }
+
+    impl AudioMixController for RecordingAudioMixController {
+        fn apply(&self, volumes: AudioMixState) -> Result<(), ControlFailure> {
+            self.applied.lock().unwrap().push(volumes);
+            Ok(())
+        }
+    }
+
+    let store = RuntimeStore::default();
+    let manual_routes = Arc::new(RecordingManualRoutes {
+        loopback_refreshes: AtomicUsize::new(0),
+    });
+    let audio_mix = Arc::new(RecordingAudioMixController {
+        applied: Mutex::new(Vec::new()),
+    });
+    let controller = Arc::new(FakeTranslationController::new(store.clone()));
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            manual_routes: Some(manual_routes.clone()),
+            audio_mix: Some(audio_mix.clone()),
+            translation: Some(controller),
+            ..ApiControllers::default()
+        },
+    );
+
+    // 1. Stopped: patching sliders stores raw values while applying 100/0, 100/0.
+    let pre_patch = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/audio-mix",
+            Some(TOKEN),
+            Body::from(r#"{"microphone_original_percent":10}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pre_patch.status(), StatusCode::OK);
+    let pre_body = json_body(pre_patch).await;
+    assert_eq!(pre_body["audio_mix"]["microphone_original_percent"], 10);
+
+    // Reset mic original slider back to 0 to match startup defaults before start.
+    let reset_patch = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/audio-mix",
+            Some(TOKEN),
+            Body::from(r#"{"microphone_original_percent":0}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reset_patch.status(), StatusCode::OK);
+
+    // 2. Start with default Mic OFF (0/100) and Speaker ON (70/90).
+    let started = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/start",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    let started_body = json_body(started).await;
+    assert_eq!(started_body["translation_running"], true);
+    assert_eq!(started_body["audio_mix"]["microphone_original_percent"], 0);
+    assert_eq!(
+        started_body["audio_mix"]["microphone_translation_percent"],
+        100
+    );
+    assert_eq!(started_body["audio_mix"]["speaker_original_percent"], 70);
+    assert_eq!(started_body["audio_mix"]["speaker_translation_percent"], 90);
+
+    // 3. While running with Mic OFF, drag Mic sliders to 35/80 -> UI sliders update, Mic effective stays 100/0.
+    let while_mic_off = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/audio-mix",
+            Some(TOKEN),
+            Body::from(r#"{"microphone_original_percent":35,"microphone_translation_percent":80}"#),
+        ))
+        .await
+        .unwrap();
+    let while_mic_off_body = json_body(while_mic_off).await;
+    assert_eq!(
+        while_mic_off_body["audio_mix"]["microphone_original_percent"],
+        35
+    );
+    assert_eq!(
+        while_mic_off_body["audio_mix"]["microphone_translation_percent"],
+        80
+    );
+
+    // 4. Enable Mic -> immediately applies stored 35/80 for Mic and 70/90 for Speaker.
+    let mic_on = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"microphone","enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    let mic_on_body = json_body(mic_on).await;
+    assert_eq!(mic_on_body["directions"][0]["enabled"], true);
+    assert_eq!(mic_on_body["audio_mix"]["microphone_original_percent"], 35);
+    assert_eq!(
+        mic_on_body["audio_mix"]["microphone_translation_percent"],
+        80
+    );
+
+    // 5. Disable Speaker -> immediately applies 100/0 for Speaker without changing 70/90 sliders.
+    let speaker_off = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"speaker","enabled":false}"#),
+        ))
+        .await
+        .unwrap();
+    let speaker_off_body = json_body(speaker_off).await;
+    assert_eq!(speaker_off_body["directions"][1]["enabled"], false);
+    assert_eq!(
+        speaker_off_body["audio_mix"]["speaker_original_percent"],
+        70
+    );
+    assert_eq!(
+        speaker_off_body["audio_mix"]["speaker_translation_percent"],
+        90
+    );
+
+    // 6. Stop translation -> immediately restores 100/0, 100/0 without changing sliders.
+    let stopped = router
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/stop",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(json_body(stopped).await["translation_running"], false);
+
+    assert_eq!(manual_routes.loopback_refreshes.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        *audio_mix.applied.lock().unwrap(),
+        vec![
+            AudioMixState {
+                microphone_original_percent: 100,
+                microphone_translation_percent: 0,
+                speaker_original_percent: 100,
+                speaker_translation_percent: 0,
+            },
+            AudioMixState {
+                microphone_original_percent: 100,
+                microphone_translation_percent: 0,
+                speaker_original_percent: 100,
+                speaker_translation_percent: 0,
+            },
+            AudioMixState {
+                microphone_original_percent: 100,
+                microphone_translation_percent: 0,
+                speaker_original_percent: 70,
+                speaker_translation_percent: 90,
+            },
+            AudioMixState {
+                microphone_original_percent: 100,
+                microphone_translation_percent: 0,
+                speaker_original_percent: 70,
+                speaker_translation_percent: 90,
+            },
+            AudioMixState {
+                microphone_original_percent: 35,
+                microphone_translation_percent: 80,
+                speaker_original_percent: 70,
+                speaker_translation_percent: 90,
+            },
+            AudioMixState {
+                microphone_original_percent: 35,
+                microphone_translation_percent: 80,
+                speaker_original_percent: 100,
+                speaker_translation_percent: 0,
+            },
+            AudioMixState {
+                microphone_original_percent: 100,
+                microphone_translation_percent: 0,
+                speaker_original_percent: 100,
+                speaker_translation_percent: 0,
+            },
+        ]
     );
 }

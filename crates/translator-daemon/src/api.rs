@@ -112,6 +112,8 @@ pub trait ManualRouteController: Send + Sync {
 
     fn refresh_audio_state(&self, _store: &RuntimeStore) {}
 
+    fn refresh_original_loopbacks(&self, _store: &RuntimeStore) {}
+
     fn restore(&self) -> Result<(), RoutingSafeError> {
         Ok(())
     }
@@ -309,7 +311,9 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
         .into_response();
     };
     let _guard = state.translation_op.lock().await;
-    let snapshot = match state.manual_routes.clone() {
+    let manual_routes = state.manual_routes.clone();
+    let audio_mix = state.audio_mix.clone();
+    let snapshot = match manual_routes.clone() {
         Some(manual_routes) => {
             let store = state.store.clone();
             match tokio::task::spawn_blocking(move || {
@@ -331,7 +335,10 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
         None => state.store.snapshot(),
     };
     match tokio::task::spawn_blocking(move || controller.start(snapshot)).await {
-        Ok(Ok(())) => Json(state.store.snapshot()).into_response(),
+        Ok(Ok(())) => {
+            sync_effective_audio_mix(manual_routes, audio_mix, state.store.clone()).await;
+            Json(state.store.snapshot()).into_response()
+        }
         Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
         Err(_) => ProblemDetails::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -352,18 +359,27 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
     let _guard = state.translation_op.lock().await;
     match tokio::task::spawn_blocking(move || controller.stop()).await {
         Ok(Ok(())) => {
-            if let Some(manual_routes) = state.manual_routes.clone() {
-                let store = state.store.clone();
-                if tokio::task::spawn_blocking(move || manual_routes.refresh_audio_state(&store))
-                    .await
-                    .is_err()
-                {
-                    return ProblemDetails::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "audio_refresh_failed",
-                    )
-                    .into_response();
+            let manual_routes = state.manual_routes.clone();
+            let audio_mix = state.audio_mix.clone();
+            let store = state.store.clone();
+            if tokio::task::spawn_blocking(move || {
+                if let Some(manual_routes) = manual_routes {
+                    manual_routes.refresh_audio_state(&store);
                 }
+                if let Some(audio_mix) = audio_mix
+                    && let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix())
+                {
+                    tracing::warn!(event = "audio_mix_sync_failed", code = error.code);
+                }
+            })
+            .await
+            .is_err()
+            {
+                return ProblemDetails::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "audio_refresh_failed",
+                )
+                .into_response();
             }
             Json(state.store.snapshot()).into_response()
         }
@@ -433,6 +449,33 @@ async fn patch_debug_capture(
     }
 }
 
+async fn sync_effective_audio_mix(
+    manual_routes: Option<Arc<dyn ManualRouteController>>,
+    audio_mix: Option<Arc<dyn AudioMixController>>,
+    store: RuntimeStore,
+) {
+    if manual_routes.is_none() && audio_mix.is_none() {
+        return;
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(manual_routes) = manual_routes {
+            manual_routes.refresh_original_loopbacks(&store);
+        }
+        if let Some(audio_mix) = audio_mix
+            && let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix())
+        {
+            tracing::warn!(event = "audio_mix_sync_failed", code = error.code);
+        }
+    })
+    .await;
+    if result.is_err() {
+        tracing::warn!(
+            event = "audio_mix_sync_failed",
+            code = "audio_mix_sync_join_failed"
+        );
+    }
+}
+
 async fn patch_direction(
     State(state): State<ApiState>,
     Json(patch): Json<DirectionPatch>,
@@ -465,6 +508,8 @@ async fn patch_direction(
                     }
                 }
             }
+            sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
+                .await;
             Json(state.store.snapshot()).into_response()
         }
         Err(error) => mutation_error_response(error),
@@ -475,12 +520,25 @@ async fn patch_audio_mix(
     State(state): State<ApiState>,
     Json(patch): Json<AudioMixPatch>,
 ) -> axum::response::Response {
-    let volumes = match state.store.set_audio_mix(patch) {
-        Ok(volumes) => volumes,
-        Err(error) => return mutation_error_response(error),
-    };
-    if let Some(controller) = state.audio_mix {
-        match tokio::task::spawn_blocking(move || controller.apply(volumes)).await {
+    if let Err(error) = state.store.set_audio_mix(patch) {
+        return mutation_error_response(error);
+    }
+    let manual_routes = state.manual_routes;
+    let audio_mix = state.audio_mix;
+    if manual_routes.is_some() || audio_mix.is_some() {
+        let store = state.store.clone();
+        match tokio::task::spawn_blocking(move || {
+            if let Some(manual_routes) = manual_routes {
+                manual_routes.refresh_original_loopbacks(&store);
+            }
+            if let Some(audio_mix) = audio_mix {
+                let effective = store.snapshot().effective_audio_mix();
+                audio_mix.apply(effective)?;
+            }
+            Ok::<(), ControlFailure>(())
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 return ProblemDetails::new(error.status, error.code).into_response();

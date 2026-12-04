@@ -36,6 +36,43 @@ pub struct RuntimeSnapshot {
     pub self_test: RoundTripSelfTestState,
 }
 
+impl RuntimeSnapshot {
+    pub fn direction_enabled(&self, direction_id: AudioDirection) -> bool {
+        self.directions
+            .iter()
+            .find(|direction| direction.direction_id == direction_id)
+            .is_some_and(|direction| direction.enabled)
+    }
+
+    pub fn effective_audio_mix(&self) -> AudioMixState {
+        let (microphone_original_percent, microphone_translation_percent) =
+            if self.translation_running && self.direction_enabled(AudioDirection::Microphone) {
+                (
+                    self.audio_mix.microphone_original_percent,
+                    self.audio_mix.microphone_translation_percent,
+                )
+            } else {
+                (100, 0)
+            };
+        let (speaker_original_percent, speaker_translation_percent) =
+            if self.translation_running && self.direction_enabled(AudioDirection::Speaker) {
+                (
+                    self.audio_mix.speaker_original_percent,
+                    self.audio_mix.speaker_translation_percent,
+                )
+            } else {
+                (100, 0)
+            };
+
+        AudioMixState {
+            microphone_original_percent,
+            microphone_translation_percent,
+            speaker_original_percent,
+            speaker_translation_percent,
+        }
+    }
+}
+
 impl Default for RuntimeSnapshot {
     fn default() -> Self {
         Self {
@@ -79,8 +116,8 @@ impl Default for AudioMixState {
         Self {
             microphone_original_percent: 0,
             microphone_translation_percent: 100,
-            speaker_original_percent: 0,
-            speaker_translation_percent: 100,
+            speaker_original_percent: 70,
+            speaker_translation_percent: 90,
         }
     }
 }
@@ -97,11 +134,12 @@ pub struct DirectionState {
 
 impl DirectionState {
     fn new(direction_id: AudioDirection, target_language: TargetLanguageCode) -> Self {
+        let is_speaker = direction_id == AudioDirection::Speaker;
         Self {
             direction_id,
             target_language,
-            echo_target_language: false,
-            enabled: true,
+            echo_target_language: is_speaker,
+            enabled: is_speaker,
             voice_clone_enabled: false,
             voice_clone_tts_model: VoiceCloneTtsModel::default(),
         }
@@ -279,7 +317,9 @@ impl RuntimeStore {
             return;
         }
         snapshot.voice_clone_available = available;
-        if !available {
+        if available {
+            direction_mut(&mut snapshot, AudioDirection::Microphone).voice_clone_enabled = true;
+        } else {
             for direction in &mut snapshot.directions {
                 direction.voice_clone_enabled = false;
             }

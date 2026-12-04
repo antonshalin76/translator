@@ -14,8 +14,8 @@
       {
         "label": "main",
         "title": "Translator",
-        "width": 980,
-        "height": 680,
+        "width": 1180,
+        "height": 860,
         "minWidth": 720,
         "minHeight": 520,
         "resizable": true

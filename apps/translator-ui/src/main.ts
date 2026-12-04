@@ -1345,11 +1345,12 @@ function defaultDirection(
   directionId: AudioDirection,
   targetLanguage: TargetLanguageCode,
 ): DirectionState {
+  const isSpeaker = directionId === "speaker";
   return {
     direction_id: directionId,
     target_language: targetLanguage,
-    echo_target_language: false,
-    enabled: true,
+    echo_target_language: isSpeaker,
+    enabled: isSpeaker,
     voice_clone_enabled: false,
     voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,
   };

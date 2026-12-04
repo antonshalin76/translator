@@ -381,6 +381,83 @@ function getDirectionPanel(root: FakeElement, index: 0 | 1): FakeElement {
 }
 
 describe("DOM control stability across status polls", () => {
+  test("startup default rendering matches configured mix, channels, echo and voice clone defaults", async () => {
+    currentSnapshot = makeSnapshot({
+      voice_clone_available: true,
+      audio_mix: { ...DEFAULT_AUDIO_MIX },
+      directions: undefined,
+    });
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    expect(rootEl.textContent).toContain("Mic 0/100 · Speaker 70/90");
+    const sliders = rootEl.findAll((el) => el.tagName === "input" && el.type === "range");
+    expect(sliders.map((slider) => slider.value)).toEqual(["0", "100", "70", "90"]);
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const speakerPanel = getDirectionPanel(rootEl, 1);
+    expect(micPanel.className).toContain("inactive");
+    expect(speakerPanel.className).toContain("active");
+
+    const micCheckboxes = micPanel.findAll((el) => el.tagName === "input" && el.type === "checkbox");
+    const speakerCheckboxes = speakerPanel.findAll((el) => el.tagName === "input" && el.type === "checkbox");
+    expect(micCheckboxes[0]!.checked).toBe(false);
+    expect(micCheckboxes[1]!.checked).toBe(false);
+    expect(speakerCheckboxes[0]!.checked).toBe(true);
+    expect(speakerCheckboxes[1]!.checked).toBe(true);
+
+    const [micSelect, speakerSelect] = getDirectionSelects(rootEl);
+    expect(micSelect.value).toBe("en");
+    expect(speakerSelect.value).toBe("ru");
+
+    const stopOffline = stopApp;
+    stopApp = null;
+    stopOffline();
+
+    currentSnapshot = makeSnapshot({
+      voice_clone_available: true,
+      audio_mix: {
+        microphone_original_percent: 0,
+        microphone_translation_percent: 100,
+        speaker_original_percent: 70,
+        speaker_translation_percent: 90,
+      },
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: false,
+          voice_clone_enabled: true,
+          voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: true,
+          enabled: true,
+          voice_clone_enabled: false,
+          voice_clone_tts_model: DEFAULT_VOICE_CLONE_TTS_MODEL,
+        },
+      ],
+    });
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const daemonMicPanel = getDirectionPanel(rootEl, 0);
+    const voiceCloneCheckbox = daemonMicPanel.findOne(
+      (el) => el.tagName === "input" && el.getAttribute("data-control") === "voice-clone-enabled",
+    );
+    const voiceCloneModelSelect = daemonMicPanel.findOne(
+      (el) => el.tagName === "select" && el.getAttribute("data-control") === "voice-clone-tts-model",
+    );
+    expect(voiceCloneCheckbox.checked).toBe(true);
+    expect(voiceCloneModelSelect.value).toBe("gemini-3.8-flash-lite-tts");
+    expect(daemonMicPanel.textContent).toContain("Отключен");
+    expect(daemonMicPanel.textContent).toContain("Каскад TTS активен");
+    expect(getDirectionPanel(rootEl, 1).textContent).toContain("Включен");
+  });
+
   test("2s polls with identical snapshot keep language dropdowns and sliders attached", async () => {
     stopApp = await startApp(rootEl as unknown as HTMLElement);
     await flushAsync();

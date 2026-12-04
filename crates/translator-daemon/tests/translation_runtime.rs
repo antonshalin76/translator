@@ -435,12 +435,12 @@ fn reconfigure_holds_audio_operation_gate_lease_across_stop_and_start() {
 
     controller.start(RuntimeSnapshot::default()).unwrap();
     let mut updated = RuntimeSnapshot::default();
-    updated.directions[0].enabled = false;
+    updated.directions[0].enabled = true;
     controller.reconfigure(updated).unwrap();
 
     assert!(runner.gate_busy_during_second_start.load(Ordering::SeqCst));
     assert_eq!(runner.starts.load(Ordering::SeqCst), 2);
-    assert!(!runner.snapshots.lock().unwrap()[1].directions[0].enabled);
+    assert!(runner.snapshots.lock().unwrap()[1].directions[0].enabled);
 
     controller.stop().unwrap();
     let round_trip = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();

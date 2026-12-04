@@ -1759,7 +1759,7 @@ mod tests {
     }
 
     fn ready_snapshot() -> RuntimeSnapshot {
-        RuntimeSnapshot {
+        let mut snapshot = RuntimeSnapshot {
             audio_graph: Some(AudioGraphState {
                 health: GraphHealth::Ready,
                 endpoints: Vec::new(),
@@ -1767,7 +1767,12 @@ mod tests {
                 safe_error: None,
             }),
             ..RuntimeSnapshot::default()
+        };
+        for direction in &mut snapshot.directions {
+            direction.enabled = true;
+            direction.echo_target_language = false;
         }
+        snapshot
     }
 
     #[test]
@@ -1841,8 +1846,23 @@ mod tests {
         assert!(single.speaker.is_none());
 
         snapshot.directions[0].enabled = false;
-        let bypass = DuplexLaunch::try_with_audio_targets(snapshot, targets).unwrap();
+        let bypass = DuplexLaunch::try_with_audio_targets(snapshot, targets.clone()).unwrap();
         assert!(bypass.bypass_only());
+
+        let default_ready = RuntimeSnapshot {
+            audio_graph: Some(AudioGraphState {
+                health: GraphHealth::Ready,
+                endpoints: Vec::new(),
+                owned_module_ids: Vec::new(),
+                safe_error: None,
+            }),
+            ..RuntimeSnapshot::default()
+        };
+        let default_launch = DuplexLaunch::try_with_audio_targets(default_ready, targets).unwrap();
+        assert!(default_launch.microphone.is_none());
+        let speaker = default_launch.speaker.as_ref().unwrap();
+        assert_eq!(speaker.runtime.target_language.as_str(), "ru");
+        assert!(speaker.runtime.echo_target_language);
     }
 
     #[test]
