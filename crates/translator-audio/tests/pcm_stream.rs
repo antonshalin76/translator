@@ -100,6 +100,11 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
     assert!(
         capture
             .arguments()
+            .contains(&"--latency-msec=60".to_owned())
+    );
+    assert!(
+        capture
+            .arguments()
             .contains(&"--process-time-msec=20".to_owned())
     );
     assert!(
@@ -114,6 +119,16 @@ fn pulse_commands_request_pipewire_resampling_and_mark_owned_streams() {
         playback
             .arguments()
             .contains(&"--device=translator_mic_out".to_owned())
+    );
+    assert!(
+        playback
+            .arguments()
+            .contains(&"--latency-msec=160".to_owned())
+    );
+    assert!(
+        playback
+            .arguments()
+            .contains(&"--process-time-msec=20".to_owned())
     );
 
     let session_id = Uuid::new_v4();

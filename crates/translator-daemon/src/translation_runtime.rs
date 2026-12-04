@@ -16,10 +16,11 @@ use std::{
 use axum::http::StatusCode;
 use rustix::time::{ClockId, clock_gettime};
 use thiserror::Error;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use translator_audio::{
     AEC_SINK, AEC_SOURCE, AecCapability, BoundedPcmQueue, GraphHealth, MIC_OUT_SINK, OutputMode,
-    PulsePcmCapture, PulsePcmCommand, PulsePcmPlayback, REMOTE_IN_SINK, pcm_rms_i16,
+    PcmFrame, PulsePcmCapture, PulsePcmCommand, PulsePcmPlayback, REMOTE_IN_SINK, StreamPcmFormat,
+    pcm_rms_i16,
 };
 use translator_core::{AudioDirection, ProviderId, is_pinned_gemini_model_id};
 use translator_ipc::{
@@ -29,16 +30,24 @@ use translator_ipc::{
 };
 
 use crate::{
-    AudioOperationGate, AudioOperationLease, CLOSE_ACK_TIMEOUT, ControlFailure, DirectionEffect,
-    DirectionRuntimeConfig, DirectionSession, ProcessSidecarRuntime, RuntimeSnapshot, RuntimeStore,
-    SafeProviderErrorCode, SidecarSupervisor, TerminalOutcome, TranslationController,
+    AudioOperationGate, AudioOperationLease, CLOSE_ACK_TIMEOUT, CloseOutcome, ControlFailure,
+    DirectionEffect, DirectionRuntimeConfig, DirectionSession, ProcessSidecarRuntime,
+    RuntimeSnapshot, RuntimeStore, SafeProviderErrorCode, SidecarSupervisor, TerminalOutcome,
+    TranslationController,
 };
 
 const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const PROVIDER_HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const START_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
+const PLAYBACK_PREROLL_FRAMES: usize = 4;
+const PLAYBACK_PREROLL_MAX_WAIT: Duration = Duration::from_millis(100);
+const PLAYBACK_IDLE_FADEOUT_DELAY: Duration = Duration::from_millis(140);
+const PLAYBACK_TAIL_FLUSH_FRAMES: usize = 7;
+const PLAYBACK_TAIL_FLUSH_STEP: Duration = Duration::from_millis(20);
+const PLAYBACK_FADE_MS: usize = 5;
 const MAX_RUNTIME_RESTARTS: usize = 3;
 const SPEECH_ONSET_RMS: f64 = 250.0;
 const SPEECH_SILENCE_RMS: f64 = 100.0;
@@ -83,11 +92,24 @@ pub enum DuplexRuntimeError {
     StopFailed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InPlaceReconfigure {
+    Applied,
+    RuntimeExited,
+}
+
 pub trait ActiveDuplexRuntime: Send {
     fn stop(&mut self) -> Result<(), DuplexRuntimeError>;
 
     fn stop_for_reconfigure(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
         self.stop().map(|()| None)
+    }
+
+    fn reconfigure(
+        &mut self,
+        _snapshot: RuntimeSnapshot,
+    ) -> Option<Result<InPlaceReconfigure, DuplexRuntimeError>> {
+        None
     }
 
     fn is_finished(&self) -> bool {
@@ -224,14 +246,15 @@ impl ProcessDuplexRunner {
         snapshot: RuntimeSnapshot,
         targets: DuplexAudioTargets,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
-        let launch = DuplexLaunch::try_with_audio_targets(snapshot, targets)?;
-        self.start_launch(launch, None)
+        let launch = DuplexLaunch::try_with_audio_targets(snapshot, targets.clone())?;
+        self.start_launch(launch, None, Some(targets))
     }
 
     fn start_launch(
         &self,
         launch: DuplexLaunch,
         mut lease: Option<AudioOperationLease>,
+        explicit_targets: Option<DuplexAudioTargets>,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
         if launch.bypass_only() {
             return Ok(Box::new(BypassActiveDuplex::new(lease, self.store.clone())));
@@ -244,6 +267,7 @@ impl ProcessDuplexRunner {
         let keep_lease_on_stop = Arc::new(AtomicBool::new(false));
         let thread_keep_lease = Arc::clone(&keep_lease_on_stop);
         let (stop_sender, stop_receiver) = watch::channel(false);
+        let (reconfigure_tx, reconfigure_rx) = mpsc::unbounded_channel();
         let (ack_sender, ack_receiver) = std_mpsc::sync_channel(1);
         let (done_sender, done_receiver) = std_mpsc::sync_channel(1);
         let lifecycle = RunLifecycle::new(store.clone());
@@ -261,6 +285,7 @@ impl ProcessDuplexRunner {
                         config,
                         launch,
                         stop_receiver,
+                        reconfigure_rx,
                         ack_sender,
                         observer,
                         store,
@@ -281,6 +306,8 @@ impl ProcessDuplexRunner {
         match ack_receiver.recv_timeout(START_ACK_TIMEOUT) {
             Ok(Ok(())) => Ok(Box::new(ProcessActiveDuplex {
                 stop_sender,
+                reconfigure_tx,
+                explicit_targets,
                 done_receiver,
                 thread: Some(thread),
                 finished,
@@ -310,7 +337,7 @@ impl DuplexRunner for ProcessDuplexRunner {
         snapshot: RuntimeSnapshot,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
         let launch = DuplexLaunch::try_from(snapshot)?;
-        self.start_launch(launch, None)
+        self.start_launch(launch, None, None)
     }
 
     fn start_with_lease(
@@ -320,7 +347,7 @@ impl DuplexRunner for ProcessDuplexRunner {
     ) -> Result<(Box<dyn ActiveDuplexRuntime>, Option<AudioOperationLease>), DuplexRuntimeError>
     {
         let launch = DuplexLaunch::try_from(snapshot)?;
-        let active = self.start_launch(launch, Some(lease))?;
+        let active = self.start_launch(launch, Some(lease), None)?;
         Ok((active, None))
     }
 }
@@ -399,8 +426,15 @@ fn take_worker_stop_lease(
     }
 }
 
+struct ReconfigureRequest {
+    launch: DuplexLaunch,
+    reply_tx: std_mpsc::SyncSender<Result<(), DuplexRuntimeError>>,
+}
+
 struct ProcessActiveDuplex {
     stop_sender: watch::Sender<bool>,
+    reconfigure_tx: mpsc::UnboundedSender<ReconfigureRequest>,
+    explicit_targets: Option<DuplexAudioTargets>,
     done_receiver:
         std_mpsc::Receiver<(Result<(), DuplexRuntimeError>, Option<AudioOperationLease>)>,
     thread: Option<thread::JoinHandle<()>>,
@@ -431,6 +465,39 @@ impl ActiveDuplexRuntime for ProcessActiveDuplex {
     fn stop_for_reconfigure(&mut self) -> Result<Option<AudioOperationLease>, DuplexRuntimeError> {
         self.keep_lease_on_stop.store(true, Ordering::Release);
         self.finish_stop()
+    }
+
+    fn reconfigure(
+        &mut self,
+        snapshot: RuntimeSnapshot,
+    ) -> Option<Result<InPlaceReconfigure, DuplexRuntimeError>> {
+        if self.is_finished() {
+            return Some(Ok(InPlaceReconfigure::RuntimeExited));
+        }
+        let launch = match self.explicit_targets.clone() {
+            Some(targets) => DuplexLaunch::try_with_audio_targets(snapshot, targets),
+            None => DuplexLaunch::try_from(snapshot),
+        };
+        let launch = match launch {
+            Ok(launch) => launch,
+            Err(error) => return Some(Err(error)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if self
+            .reconfigure_tx
+            .send(ReconfigureRequest { launch, reply_tx })
+            .is_err()
+        {
+            return Some(Ok(InPlaceReconfigure::RuntimeExited));
+        }
+        match reply_rx.recv_timeout(START_ACK_TIMEOUT) {
+            Ok(Ok(())) => Some(Ok(InPlaceReconfigure::Applied)),
+            Ok(Err(error)) => Some(Err(error)),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Ok(InPlaceReconfigure::RuntimeExited))
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => Some(Err(DuplexRuntimeError::StartFailed)),
+        }
     }
 
     fn is_finished(&self) -> bool {
@@ -598,6 +665,22 @@ impl TranslationController for DuplexRuntimeHandle {
         let Some(mut previous) = state.take() else {
             return Ok(());
         };
+        if let Some(result) = previous.runtime.reconfigure(snapshot.clone()) {
+            match result {
+                Ok(InPlaceReconfigure::Applied) => {
+                    *state = Some(previous);
+                    return Ok(());
+                }
+                Ok(InPlaceReconfigure::RuntimeExited) => {
+                    let _ = previous.runtime.stop();
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = previous.runtime.stop();
+                    return Err(map_start_error(error));
+                }
+            }
+        }
         let held_lease = previous.lease.take();
         let reclaimed_lease =
             previous
@@ -642,6 +725,22 @@ struct DirectionLaunch {
     playback_stream_name: &'static str,
 }
 
+impl DirectionLaunch {
+    fn same_session_config(&self, other: &Self) -> bool {
+        self.runtime.direction == other.runtime.direction
+            && self.runtime.target_language == other.runtime.target_language
+            && self.runtime.echo_target_language == other.runtime.echo_target_language
+            && self.runtime.model_id == other.runtime.model_id
+            && self.runtime.voice_clone_enabled == other.runtime.voice_clone_enabled
+            && self.runtime.voice_clone_tts_model == other.runtime.voice_clone_tts_model
+            && self.capture_device == other.capture_device
+            && self.playback_device == other.playback_device
+            && self.capture_stream_name == other.capture_stream_name
+            && self.playback_stream_name == other.playback_stream_name
+    }
+}
+
+#[derive(Clone)]
 struct DuplexLaunch {
     microphone: Option<DirectionLaunch>,
     speaker: Option<DirectionLaunch>,
@@ -884,18 +983,224 @@ struct QueuedPlaybackMetadata {
     enqueued_monotonic_ns: u64,
 }
 
+struct RunningDirection {
+    launch: DirectionLaunch,
+    session_id: uuid::Uuid,
+    stop_sender: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<DirectionExit, DuplexRuntimeError>>,
+}
+
+fn spawn_direction_slot(
+    prepared: PreparedDirection,
+    stop: &watch::Receiver<bool>,
+    observer: &Arc<dyn DuplexRuntimeObserver>,
+    store: &Option<RuntimeStore>,
+) -> RunningDirection {
+    let launch = prepared.launch.clone();
+    let session_id = prepared.session.session_id();
+    let (stop_sender, generation_stop) = watch::channel(false);
+    let task = tokio::spawn(run_direction(
+        prepared,
+        stop.clone(),
+        generation_stop,
+        Arc::clone(observer),
+        store.clone(),
+    ));
+    RunningDirection {
+        launch,
+        session_id,
+        stop_sender,
+        task,
+    }
+}
+
+async fn wait_slot(
+    slot: &mut Option<RunningDirection>,
+) -> Result<DirectionExit, DuplexRuntimeError> {
+    match slot.as_mut() {
+        Some(running) => match (&mut running.task).await {
+            Ok(result) => result,
+            Err(_) => Err(DuplexRuntimeError::StartFailed),
+        },
+        None => std::future::pending().await,
+    }
+}
+
+async fn stop_all_for_shutdown(
+    mic_slot: &mut Option<RunningDirection>,
+    speaker_slot: &mut Option<RunningDirection>,
+) {
+    let mic = mic_slot.take();
+    let speaker = speaker_slot.take();
+    if let Some(running) = mic.as_ref() {
+        let _ = running.stop_sender.send(true);
+    }
+    if let Some(running) = speaker.as_ref() {
+        let _ = running.stop_sender.send(true);
+    }
+    match (mic, speaker) {
+        (Some(m), Some(s)) => {
+            let _ = tokio::join!(m.task, s.task);
+        }
+        (Some(m), None) => {
+            let _ = m.task.await;
+        }
+        (None, Some(s)) => {
+            let _ = s.task.await;
+        }
+        (None, None) => {}
+    }
+}
+
+async fn stop_direction_slot(
+    slot: &mut Option<RunningDirection>,
+    supervisor: &mut SidecarSupervisor<ProcessSidecarRuntime>,
+) -> bool {
+    let Some(running) = slot.take() else {
+        return true;
+    };
+    let _ = running.stop_sender.send(true);
+    let exited_cleanly = matches!(
+        running.task.await,
+        Ok(Ok(DirectionExit::Stopped | DirectionExit::RestartRequired))
+    );
+    if !exited_cleanly {
+        return false;
+    }
+    matches!(
+        supervisor
+            .close_session(running.session_id, std::future::ready(()))
+            .await,
+        Ok(CloseOutcome::Acknowledged)
+    )
+}
+
+async fn restart_sidecar_generation(
+    supervisor: &mut SidecarSupervisor<ProcessSidecarRuntime>,
+    config: &ProcessDuplexConfig,
+    stop: &mut watch::Receiver<bool>,
+    store: Option<&RuntimeStore>,
+    lifecycle: &RunLifecycle,
+) -> Result<bool, DuplexRuntimeError> {
+    let restart_res = tokio::select! {
+        _ = wait_for_stop(stop) => return Ok(false),
+        res = async {
+            if supervisor.is_ready()
+                && let Some(&session_id) = supervisor.active_sessions().first()
+            {
+                supervisor
+                    .close_session(session_id, std::future::pending())
+                    .await
+                    .map(|_| ())
+            } else {
+                supervisor.shutdown().await?;
+                supervisor.start().await
+            }
+        } => res,
+    };
+    if restart_res.is_err() {
+        shutdown_fatal(supervisor, store, true, lifecycle).await;
+        return Err(DuplexRuntimeError::StartFailed);
+    }
+    let Some(sidecar_launch) = supervisor.launch().cloned() else {
+        shutdown_fatal(supervisor, store, true, lifecycle).await;
+        return Err(DuplexRuntimeError::StartFailed);
+    };
+    let restart_ready = tokio::select! {
+        _ = wait_for_stop(stop) => return Ok(false),
+        result = wait_provider_ready(
+            &config.socket_path,
+            &sidecar_launch.token,
+            sidecar_launch.generation_id,
+            PROVIDER_READY_TIMEOUT,
+        ) => result,
+    };
+    if restart_ready.is_err() {
+        shutdown_fatal(supervisor, store, true, lifecycle).await;
+        return Err(DuplexRuntimeError::StartFailed);
+    }
+    Ok(true)
+}
+
+async fn prepare_and_spawn_directions(
+    need_mic: Option<DirectionLaunch>,
+    need_speaker: Option<DirectionLaunch>,
+    mic_slot: &mut Option<RunningDirection>,
+    speaker_slot: &mut Option<RunningDirection>,
+    supervisor: &mut SidecarSupervisor<ProcessSidecarRuntime>,
+    config: &ProcessDuplexConfig,
+    stop: &mut watch::Receiver<bool>,
+    observer: &Arc<dyn DuplexRuntimeObserver>,
+    store: &Option<RuntimeStore>,
+) -> Result<bool, DuplexRuntimeError> {
+    if need_mic.is_none() && need_speaker.is_none() {
+        return Ok(true);
+    }
+    let Some(sidecar_launch) = supervisor.launch().cloned() else {
+        return Err(DuplexRuntimeError::StartFailed);
+    };
+    let (microphone, speaker) = tokio::select! {
+        _ = wait_for_stop(stop) => return Ok(false),
+        results = async {
+            tokio::join!(
+                prepare_optional_direction(
+                    sync_direction_debug_text(need_mic, store.as_ref()),
+                    &config.socket_path,
+                    &sidecar_launch.token,
+                ),
+                prepare_optional_direction(
+                    sync_direction_debug_text(need_speaker, store.as_ref()),
+                    &config.socket_path,
+                    &sidecar_launch.token,
+                ),
+            )
+        } => results,
+    };
+    let (microphone, speaker) = match (microphone, speaker) {
+        (Ok(microphone), Ok(speaker)) => (microphone, speaker),
+        (microphone, speaker) => {
+            tracing::error!(
+                event = "duplex_direction_prepare_failed",
+                microphone_ready = microphone.is_ok(),
+                speaker_ready = speaker.is_ok()
+            );
+            return Err(DuplexRuntimeError::StartFailed);
+        }
+    };
+    for prepared in [microphone.as_ref(), speaker.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if supervisor
+            .register_session(prepared.session.session_id())
+            .is_err()
+        {
+            return Err(DuplexRuntimeError::StartFailed);
+        }
+    }
+    if let Some(prepared) = microphone {
+        *mic_slot = Some(spawn_direction_slot(prepared, stop, observer, store));
+    }
+    if let Some(prepared) = speaker {
+        *speaker_slot = Some(spawn_direction_slot(prepared, stop, observer, store));
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_process_duplex(
     config: ProcessDuplexConfig,
-    launch: DuplexLaunch,
+    mut current_launch: DuplexLaunch,
     mut stop: watch::Receiver<bool>,
+    mut reconfigure_rx: mpsc::UnboundedReceiver<ReconfigureRequest>,
     ack: std_mpsc::SyncSender<Result<(), DuplexRuntimeError>>,
     observer: Arc<dyn DuplexRuntimeObserver>,
     store: Option<RuntimeStore>,
     lifecycle: &RunLifecycle,
 ) -> Result<(), DuplexRuntimeError> {
     let runtime = ProcessSidecarRuntime::new(
-        config.python,
-        config.sidecar_root,
+        config.python.clone(),
+        config.sidecar_root.clone(),
         config.socket_path.clone(),
         config.expected_uid,
     )
@@ -936,240 +1241,305 @@ async fn run_process_duplex(
     }
     tracing::info!(event = "provider_ready");
 
+    let mut mic_slot: Option<RunningDirection> = None;
+    let mut speaker_slot: Option<RunningDirection> = None;
+    match prepare_and_spawn_directions(
+        current_launch.microphone.clone(),
+        current_launch.speaker.clone(),
+        &mut mic_slot,
+        &mut speaker_slot,
+        &mut supervisor,
+        &config,
+        &mut stop,
+        &observer,
+        &store,
+    )
+    .await
+    {
+        Ok(false) => {
+            let _ = supervisor.shutdown().await;
+            return Ok(());
+        }
+        Ok(true) if mic_slot.is_none() && speaker_slot.is_none() => {
+            let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
+            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
+            return Err(DuplexRuntimeError::StartFailed);
+        }
+        Ok(true) => {}
+        Err(error) => {
+            let _ = ack.send(Err(error));
+            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
+            return Err(error);
+        }
+    }
+    if !lifecycle.commit_running(&stop) {
+        stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+        let _ = supervisor.shutdown().await;
+        return Ok(());
+    }
+    let _ = ack.send(Ok(()));
+
     let mut restart_count = 0;
-    let mut ack = Some(ack);
     loop {
         if *stop.borrow() {
+            stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
             let _ = supervisor.shutdown().await;
             return Ok(());
         }
-        let Some(sidecar_launch) = supervisor.launch().cloned() else {
-            if let Some(ack) = ack.take() {
-                let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
-            }
-            shutdown_fatal(&mut supervisor, store.as_ref(), true, lifecycle).await;
-            return Err(DuplexRuntimeError::StartFailed);
+        enum LoopEvent {
+            Stop,
+            Reconfigure(Option<ReconfigureRequest>),
+            MicExited(Result<DirectionExit, DuplexRuntimeError>),
+            SpeakerExited(Result<DirectionExit, DuplexRuntimeError>),
+        }
+        let event = tokio::select! {
+            _ = wait_for_stop(&mut stop) => LoopEvent::Stop,
+            req = reconfigure_rx.recv() => LoopEvent::Reconfigure(req),
+            res = wait_slot(&mut mic_slot) => LoopEvent::MicExited(res),
+            res = wait_slot(&mut speaker_slot) => LoopEvent::SpeakerExited(res),
         };
-        let (microphone, speaker) = tokio::select! {
-            _ = wait_for_stop(&mut stop) => {
+        match event {
+            LoopEvent::Stop | LoopEvent::Reconfigure(None) => {
+                stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
                 let _ = supervisor.shutdown().await;
                 return Ok(());
             }
-            results = async {
-                tokio::join!(
-                    prepare_optional_direction(
-                        sync_direction_debug_text(launch.microphone.clone(), store.as_ref()),
-                        &config.socket_path,
-                        &sidecar_launch.token,
-                    ),
-                    prepare_optional_direction(
-                        sync_direction_debug_text(launch.speaker.clone(), store.as_ref()),
-                        &config.socket_path,
-                        &sidecar_launch.token,
-                    ),
+            LoopEvent::Reconfigure(Some(req)) => {
+                let keep_mic = matches!(
+                    (mic_slot.as_ref(), req.launch.microphone.as_ref()),
+                    (Some(active), Some(desired)) if active.launch.same_session_config(desired)
+                );
+                let keep_speaker = matches!(
+                    (speaker_slot.as_ref(), req.launch.speaker.as_ref()),
+                    (Some(active), Some(desired)) if active.launch.same_session_config(desired)
+                );
+                current_launch = req.launch;
+                let mic_clean = if keep_mic {
+                    true
+                } else {
+                    stop_direction_slot(&mut mic_slot, &mut supervisor).await
+                };
+                let spk_clean = if keep_speaker {
+                    true
+                } else {
+                    stop_direction_slot(&mut speaker_slot, &mut supervisor).await
+                };
+                if *stop.borrow() {
+                    let _ = req.reply_tx.send(Err(DuplexRuntimeError::StartFailed));
+                    stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                    let _ = supervisor.shutdown().await;
+                    return Ok(());
+                }
+                let mut need_mic = if keep_mic {
+                    None
+                } else {
+                    current_launch.microphone.clone()
+                };
+                let mut need_speaker = if keep_speaker {
+                    None
+                } else {
+                    current_launch.speaker.clone()
+                };
+                if !mic_clean || !spk_clean || !supervisor.is_ready() {
+                    if keep_mic {
+                        let _ = stop_direction_slot(&mut mic_slot, &mut supervisor).await;
+                        need_mic = current_launch.microphone.clone();
+                    }
+                    if keep_speaker {
+                        let _ = stop_direction_slot(&mut speaker_slot, &mut supervisor).await;
+                        need_speaker = current_launch.speaker.clone();
+                    }
+                    match restart_sidecar_generation(
+                        &mut supervisor,
+                        &config,
+                        &mut stop,
+                        store.as_ref(),
+                        lifecycle,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = req.reply_tx.send(Err(DuplexRuntimeError::StartFailed));
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            let _ = req.reply_tx.send(Err(error));
+                            return Err(error);
+                        }
+                    }
+                }
+                match prepare_and_spawn_directions(
+                    need_mic,
+                    need_speaker,
+                    &mut mic_slot,
+                    &mut speaker_slot,
+                    &mut supervisor,
+                    &config,
+                    &mut stop,
+                    &observer,
+                    &store,
                 )
-            } => results,
-        };
-        let (microphone, speaker) = match (microphone, speaker) {
-            (Ok(microphone), Ok(speaker)) => (microphone, speaker),
-            (microphone, speaker) => {
-                tracing::error!(
-                    event = "duplex_direction_prepare_failed",
-                    microphone_ready = microphone.is_ok(),
-                    speaker_ready = speaker.is_ok()
-                );
-                if let Some(ack) = ack.take() {
-                    let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
-                }
-                shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                return Err(DuplexRuntimeError::StartFailed);
-            }
-        };
-        if microphone.is_none() && speaker.is_none() {
-            if let Some(ack) = ack.take() {
-                let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
-            }
-            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-            return Err(DuplexRuntimeError::StartFailed);
-        }
-        let microphone_id = microphone
-            .as_ref()
-            .map(|direction| direction.session.session_id());
-        let speaker_id = speaker
-            .as_ref()
-            .map(|direction| direction.session.session_id());
-        for session_id in [microphone_id, speaker_id].into_iter().flatten() {
-            if supervisor.register_session(session_id).is_err() {
-                if let Some(ack) = ack.take() {
-                    let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
-                }
-                shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                return Err(DuplexRuntimeError::StartFailed);
-            }
-        }
-        if let Some(ack) = ack.take() {
-            if !lifecycle.commit_running(&stop) {
-                let _ = supervisor.shutdown().await;
-                return Ok(());
-            }
-            let _ = ack.send(Ok(()));
-        }
-
-        let (generation_stop_sender, generation_stop) = watch::channel(false);
-        let restart_session = match (microphone, speaker) {
-            (Some(microphone), Some(speaker)) => {
-                let Some(microphone_id) = microphone_id else {
-                    shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                    return Err(DuplexRuntimeError::StartFailed);
-                };
-                let Some(speaker_id) = speaker_id else {
-                    shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                    return Err(DuplexRuntimeError::StartFailed);
-                };
-                let microphone_future = run_direction(
-                    microphone,
-                    stop.clone(),
-                    generation_stop.clone(),
-                    observer.clone(),
-                    store.clone(),
-                );
-                let speaker_future = run_direction(
-                    speaker,
-                    stop.clone(),
-                    generation_stop,
-                    observer.clone(),
-                    store.clone(),
-                );
-                tokio::pin!(microphone_future);
-                tokio::pin!(speaker_future);
-                enum Finished {
-                    Stop,
-                    Microphone(Result<DirectionExit, DuplexRuntimeError>),
-                    Speaker(Result<DirectionExit, DuplexRuntimeError>),
-                }
-                let finished = tokio::select! {
-                    _ = wait_for_stop(&mut stop) => Finished::Stop,
-                    result = &mut microphone_future => Finished::Microphone(result),
-                    result = &mut speaker_future => Finished::Speaker(result),
-                };
-                match finished {
-                    Finished::Stop => {
-                        let _ = generation_stop_sender.send(true);
-                        let _ = tokio::join!(&mut microphone_future, &mut speaker_future);
+                .await
+                {
+                    Ok(true) => {
+                        let _ = req.reply_tx.send(Ok(()));
+                    }
+                    Ok(false) => {
+                        let _ = req.reply_tx.send(Err(DuplexRuntimeError::StartFailed));
+                        stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
                         let _ = supervisor.shutdown().await;
                         return Ok(());
                     }
-                    Finished::Microphone(result) => {
-                        let _ = generation_stop_sender.send(true);
-                        let _ = speaker_future.await;
-                        if matches!(result, Ok(DirectionExit::Stopped)) && *stop.borrow() {
-                            let _ = supervisor.shutdown().await;
-                            return Ok(());
-                        }
-                        if matches!(result, Ok(DirectionExit::Fatal)) {
-                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                            return Err(DuplexRuntimeError::StartFailed);
-                        }
-                        microphone_id
-                    }
-                    Finished::Speaker(result) => {
-                        let _ = generation_stop_sender.send(true);
-                        let _ = microphone_future.await;
-                        if matches!(result, Ok(DirectionExit::Stopped)) && *stop.borrow() {
-                            let _ = supervisor.shutdown().await;
-                            return Ok(());
-                        }
-                        if matches!(result, Ok(DirectionExit::Fatal)) {
-                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                            return Err(DuplexRuntimeError::StartFailed);
-                        }
-                        speaker_id
+                    Err(error) => {
+                        let _ = req.reply_tx.send(Err(error));
+                        stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                        shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
+                        return Err(error);
                     }
                 }
             }
-            (Some(direction), None) | (None, Some(direction)) => {
-                let session_id = direction.session.session_id();
-                let direction_future = run_direction(
-                    direction,
-                    stop.clone(),
-                    generation_stop,
-                    observer.clone(),
-                    store.clone(),
-                );
-                tokio::pin!(direction_future);
-                enum Finished {
-                    Stop,
-                    Direction(Result<DirectionExit, DuplexRuntimeError>),
-                }
-                let finished = tokio::select! {
-                    _ = wait_for_stop(&mut stop) => Finished::Stop,
-                    result = &mut direction_future => Finished::Direction(result),
+            event @ (LoopEvent::MicExited(_) | LoopEvent::SpeakerExited(_)) => {
+                let (failed_dir, joined, exited_slot, direction_launch) = match event {
+                    LoopEvent::MicExited(joined) => (
+                        AudioDirection::Microphone,
+                        joined,
+                        mic_slot.take(),
+                        current_launch.microphone.clone(),
+                    ),
+                    LoopEvent::SpeakerExited(joined) => (
+                        AudioDirection::Speaker,
+                        joined,
+                        speaker_slot.take(),
+                        current_launch.speaker.clone(),
+                    ),
+                    LoopEvent::Stop | LoopEvent::Reconfigure(_) => unreachable!(),
                 };
-                match finished {
-                    Finished::Stop => {
-                        let _ = generation_stop_sender.send(true);
-                        let _ = direction_future.await;
-                        let _ = supervisor.shutdown().await;
-                        return Ok(());
-                    }
-                    Finished::Direction(result) => {
-                        if matches!(result, Ok(DirectionExit::Stopped)) && *stop.borrow() {
+                let Some(failed_running) = exited_slot else {
+                    continue;
+                };
+                if *stop.borrow() {
+                    stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                    let _ = supervisor.shutdown().await;
+                    return Ok(());
+                }
+                if matches!(joined, Ok(DirectionExit::Fatal)) {
+                    stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                    shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
+                    return Err(DuplexRuntimeError::StartFailed);
+                }
+                if register_fault_restart(&mut restart_count, observer.as_ref()).is_err() {
+                    stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                    shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
+                    return Err(DuplexRuntimeError::StartFailed);
+                }
+                tracing::warn!(
+                    event = "direction_fault_restart",
+                    direction = ?failed_dir,
+                    attempt = restart_count
+                );
+                let sidecar_healthy = if supervisor.is_ready()
+                    && let Some(sidecar_launch) = supervisor.launch().cloned()
+                {
+                    let ready = tokio::select! {
+                        _ = wait_for_stop(&mut stop) => {
+                            stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
                             let _ = supervisor.shutdown().await;
                             return Ok(());
                         }
-                        if matches!(result, Ok(DirectionExit::Fatal)) {
-                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                            return Err(DuplexRuntimeError::StartFailed);
+                        res = wait_provider_ready(
+                            &config.socket_path,
+                            &sidecar_launch.token,
+                            sidecar_launch.generation_id,
+                            PROVIDER_HEALTHCHECK_TIMEOUT,
+                        ) => res,
+                    };
+                    ready.is_ok()
+                        && matches!(
+                            supervisor
+                                .close_session(failed_running.session_id, std::future::ready(()))
+                                .await,
+                            Ok(CloseOutcome::Acknowledged)
+                        )
+                } else {
+                    false
+                };
+                let isolated_recovered = if sidecar_healthy {
+                    let (need_mic, need_speaker) = match failed_dir {
+                        AudioDirection::Microphone => (direction_launch, None),
+                        AudioDirection::Speaker => (None, direction_launch),
+                    };
+                    match prepare_and_spawn_directions(
+                        need_mic,
+                        need_speaker,
+                        &mut mic_slot,
+                        &mut speaker_slot,
+                        &mut supervisor,
+                        &config,
+                        &mut stop,
+                        &observer,
+                        &store,
+                    )
+                    .await
+                    {
+                        Ok(false) => {
+                            stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
                         }
-                        session_id
+                        Ok(true) => true,
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                if !isolated_recovered {
+                    tracing::warn!(event = "duplex_generation_restart", attempt = restart_count);
+                    stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                    match restart_sidecar_generation(
+                        &mut supervisor,
+                        &config,
+                        &mut stop,
+                        store.as_ref(),
+                        lifecycle,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    match prepare_and_spawn_directions(
+                        current_launch.microphone.clone(),
+                        current_launch.speaker.clone(),
+                        &mut mic_slot,
+                        &mut speaker_slot,
+                        &mut supervisor,
+                        &config,
+                        &mut stop,
+                        &observer,
+                        &store,
+                    )
+                    .await
+                    {
+                        Ok(false) => {
+                            stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                            let _ = supervisor.shutdown().await;
+                            return Ok(());
+                        }
+                        Ok(true) => {}
+                        Err(error) => {
+                            stop_all_for_shutdown(&mut mic_slot, &mut speaker_slot).await;
+                            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
+                            return Err(error);
+                        }
                     }
                 }
             }
-            (None, None) => {
-                shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-                return Err(DuplexRuntimeError::StartFailed);
-            }
-        };
-        if *stop.borrow() {
-            let _ = supervisor.shutdown().await;
-            return Ok(());
-        }
-
-        if register_fault_restart(&mut restart_count, observer.as_ref()).is_err() {
-            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-            return Err(DuplexRuntimeError::StartFailed);
-        }
-        tracing::warn!(event = "duplex_generation_restart", attempt = restart_count);
-        let close_result = tokio::select! {
-            _ = wait_for_stop(&mut stop) => {
-                let _ = supervisor.shutdown().await;
-                return Ok(());
-            }
-            result = supervisor.close_session(restart_session, std::future::pending()) => result,
-        };
-        if close_result.is_err() {
-            shutdown_fatal(&mut supervisor, store.as_ref(), false, lifecycle).await;
-            return Err(DuplexRuntimeError::StartFailed);
-        }
-        let Some(sidecar_launch) = supervisor.launch().cloned() else {
-            shutdown_fatal(&mut supervisor, store.as_ref(), true, lifecycle).await;
-            return Err(DuplexRuntimeError::StartFailed);
-        };
-        let restart_ready = tokio::select! {
-            _ = wait_for_stop(&mut stop) => {
-                let _ = supervisor.shutdown().await;
-                return Ok(());
-            }
-            result = wait_provider_ready(
-                &config.socket_path,
-                &sidecar_launch.token,
-                sidecar_launch.generation_id,
-                PROVIDER_READY_TIMEOUT,
-            ) => result,
-        };
-        if restart_ready.is_err() {
-            shutdown_fatal(&mut supervisor, store.as_ref(), true, lifecycle).await;
-            return Err(DuplexRuntimeError::StartFailed);
         }
     }
 }
@@ -1285,6 +1655,12 @@ struct PlaybackBuffer {
     notify: Arc<Notify>,
 }
 
+enum PlaybackPop {
+    Frame(PcmFrame, QueuedPlaybackMetadata),
+    Empty,
+    Closed,
+}
+
 impl PlaybackBuffer {
     fn new(capacity_ms: u32) -> Self {
         Self {
@@ -1297,7 +1673,7 @@ impl PlaybackBuffer {
         }
     }
 
-    fn push_frame(&self, frame: translator_audio::PcmFrame, metadata: QueuedPlaybackMetadata) {
+    fn push_frame(&self, frame: PcmFrame, metadata: QueuedPlaybackMetadata) {
         let mut state = self.state.lock().expect("playback buffer mutex poisoned");
         if state.closed {
             return;
@@ -1322,22 +1698,254 @@ impl PlaybackBuffer {
         self.notify.notify_one();
     }
 
-    async fn pop_next(&self) -> Option<(translator_audio::PcmFrame, QueuedPlaybackMetadata)> {
+    fn try_pop(&self) -> PlaybackPop {
+        let mut state = self.state.lock().expect("playback buffer mutex poisoned");
+        if state.closed {
+            return PlaybackPop::Closed;
+        }
+        if let Some(frame) = state.queue.pop() {
+            let metadata = state
+                .metadata
+                .pop_front()
+                .expect("playback metadata synchronized with queue");
+            PlaybackPop::Frame(frame, metadata)
+        } else {
+            PlaybackPop::Empty
+        }
+    }
+
+    #[cfg(test)]
+    async fn pop_next(&self) -> Option<(PcmFrame, QueuedPlaybackMetadata)> {
         loop {
+            match self.try_pop() {
+                PlaybackPop::Frame(frame, metadata) => return Some((frame, metadata)),
+                PlaybackPop::Closed => return None,
+                PlaybackPop::Empty => self.notify.notified().await,
+            }
+        }
+    }
+
+    async fn pop_next_timeout(&self, timeout: Duration) -> PlaybackPop {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.try_pop() {
+                PlaybackPop::Empty => {}
+                other => return other,
+            }
+            if tokio::time::timeout_at(deadline, self.notify.notified())
+                .await
+                .is_err()
             {
+                return self.try_pop();
+            }
+        }
+    }
+
+    async fn wait_preroll(
+        &self,
+        min_frames: usize,
+        max_wait: Duration,
+    ) -> Option<(PcmFrame, QueuedPlaybackMetadata)> {
+        let target_ms = u32::try_from(min_frames)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(20);
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let buffered_ms = {
                 let mut state = self.state.lock().expect("playback buffer mutex poisoned");
                 if state.closed {
                     return None;
                 }
-                if let Some(frame) = state.queue.pop() {
+                let buffered = state.queue.buffered_ms();
+                if buffered >= target_ms
+                    && let Some(frame) = state.queue.pop()
+                {
                     let metadata = state
                         .metadata
                         .pop_front()
                         .expect("playback metadata synchronized with queue");
                     return Some((frame, metadata));
                 }
+                buffered
+            };
+            if buffered_ms == 0 {
+                self.notify.notified().await;
+                continue;
             }
-            self.notify.notified().await;
+            let limit = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + max_wait);
+            if tokio::time::timeout_at(limit, self.notify.notified())
+                .await
+                .is_err()
+            {
+                return match self.try_pop() {
+                    PlaybackPop::Frame(frame, metadata) => Some((frame, metadata)),
+                    PlaybackPop::Closed | PlaybackPop::Empty => None,
+                };
+            }
+        }
+    }
+}
+
+fn fade_sample_count(sample_rate_hz: u32) -> usize {
+    ((sample_rate_hz as usize) * PLAYBACK_FADE_MS / 1_000).max(1)
+}
+
+fn apply_fade_in_pcm(pcm: &mut [u8], sample_rate_hz: u32) {
+    let total_samples = pcm.len() / 2;
+    let count = fade_sample_count(sample_rate_hz).min(total_samples);
+    for (idx, chunk) in pcm.chunks_exact_mut(2).take(count).enumerate() {
+        let sample = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+        let scaled = (sample * idx as i32) / count as i32;
+        chunk.copy_from_slice(&(scaled as i16).to_le_bytes());
+    }
+}
+
+fn fade_in_frame(frame: PcmFrame) -> PcmFrame {
+    let sequence = frame.sequence();
+    let capture_monotonic_ns = frame.capture_monotonic_ns();
+    let format = frame.format();
+    let mut pcm = frame.into_pcm();
+    apply_fade_in_pcm(&mut pcm, format.sample_rate_hz());
+    PcmFrame::try_new(sequence, capture_monotonic_ns, format, pcm)
+        .expect("fade-in preserves frame length")
+}
+
+fn last_pcm_sample(pcm: &[u8]) -> i16 {
+    let len = pcm.len();
+    if len < 2 {
+        return 0;
+    }
+    i16::from_le_bytes([pcm[len - 2], pcm[len - 1]])
+}
+
+fn build_fade_out_frame(format: StreamPcmFormat, start_sample: i16) -> PcmFrame {
+    let mut pcm = vec![0_u8; format.frame_bytes()];
+    if start_sample != 0 {
+        let total_samples = pcm.len() / 2;
+        let count = fade_sample_count(format.sample_rate_hz()).min(total_samples);
+        let start = i32::from(start_sample);
+        for (idx, chunk) in pcm.chunks_exact_mut(2).take(count).enumerate() {
+            let scaled = (start * (count - 1 - idx) as i32) / count as i32;
+            chunk.copy_from_slice(&(scaled as i16).to_le_bytes());
+        }
+    }
+    PcmFrame::try_new(0, 0, format, pcm).expect("fade-out frame matches format")
+}
+
+fn build_silence_frame(format: StreamPcmFormat) -> PcmFrame {
+    PcmFrame::try_new(0, 0, format, vec![0_u8; format.frame_bytes()])
+        .expect("silence frame matches format")
+}
+
+trait PlaybackSink: Send {
+    async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), &'static str>;
+}
+
+struct LazyPulsePlayback {
+    device: String,
+    stream_name: &'static str,
+    playback: Option<PulsePcmPlayback>,
+}
+
+impl PlaybackSink for LazyPulsePlayback {
+    async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), &'static str> {
+        if self.playback.is_none() {
+            let spawned = PulsePcmPlayback::spawn(&PulsePcmCommand::playback_provider_output(
+                &self.device,
+                self.stream_name,
+            ))
+            .map_err(|_| "playback_respawn")?;
+            self.playback = Some(spawned);
+        }
+        self.playback
+            .as_mut()
+            .expect("playback is present")
+            .write_frame(frame)
+            .await
+            .map_err(|_| "playback_write")
+    }
+}
+
+async fn drive_playback_smoothing<W: PlaybackSink>(
+    direction_id: AudioDirection,
+    buffer: &PlaybackBuffer,
+    sink: &mut W,
+    observer: &dyn DuplexRuntimeObserver,
+) -> Result<(), &'static str> {
+    let mut streaming = false;
+    let mut last_sample = 0_i16;
+    let mut last_format = StreamPcmFormat::provider_output_default();
+
+    loop {
+        if !streaming {
+            let Some((frame, metadata)) = buffer
+                .wait_preroll(PLAYBACK_PREROLL_FRAMES, PLAYBACK_PREROLL_MAX_WAIT)
+                .await
+            else {
+                return Ok(());
+            };
+            let smoothed = fade_in_frame(frame);
+            last_format = smoothed.format();
+            last_sample = last_pcm_sample(smoothed.pcm());
+            sink.write_frame(&smoothed).await?;
+            let _ = observe_playback_write::<()>(
+                Ok(()),
+                direction_id,
+                metadata,
+                monotonic_ns(),
+                observer,
+            );
+            streaming = true;
+            continue;
+        }
+
+        match buffer.pop_next_timeout(PLAYBACK_IDLE_FADEOUT_DELAY).await {
+            PlaybackPop::Closed => return Ok(()),
+            PlaybackPop::Frame(frame, metadata) => {
+                last_format = frame.format();
+                last_sample = last_pcm_sample(frame.pcm());
+                sink.write_frame(&frame).await?;
+                let _ = observe_playback_write::<()>(
+                    Ok(()),
+                    direction_id,
+                    metadata,
+                    monotonic_ns(),
+                    observer,
+                );
+            }
+            PlaybackPop::Empty => {
+                let fade_out = build_fade_out_frame(last_format, last_sample);
+                last_sample = 0;
+                sink.write_frame(&fade_out).await?;
+                let mut resumed = false;
+                for _ in 0..PLAYBACK_TAIL_FLUSH_FRAMES {
+                    match buffer.pop_next_timeout(PLAYBACK_TAIL_FLUSH_STEP).await {
+                        PlaybackPop::Closed => return Ok(()),
+                        PlaybackPop::Frame(frame, metadata) => {
+                            let smoothed = fade_in_frame(frame);
+                            last_format = smoothed.format();
+                            last_sample = last_pcm_sample(smoothed.pcm());
+                            sink.write_frame(&smoothed).await?;
+                            let _ = observe_playback_write::<()>(
+                                Ok(()),
+                                direction_id,
+                                metadata,
+                                monotonic_ns(),
+                                observer,
+                            );
+                            resumed = true;
+                            break;
+                        }
+                        PlaybackPop::Empty => {
+                            let silence = build_silence_frame(last_format);
+                            sink.write_frame(&silence).await?;
+                        }
+                    }
+                }
+                if !resumed {
+                    streaming = false;
+                }
+            }
         }
     }
 }
@@ -1346,7 +1954,7 @@ fn spawn_playback_worker(
     direction_id: AudioDirection,
     playback_device: String,
     playback_stream_name: &'static str,
-    mut playback: Option<PulsePcmPlayback>,
+    playback: Option<PulsePcmPlayback>,
     buffer: PlaybackBuffer,
     observer: Arc<dyn DuplexRuntimeObserver>,
 ) -> (
@@ -1355,39 +1963,17 @@ fn spawn_playback_worker(
 ) {
     let (error_tx, error_rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
-        while let Some((frame, metadata)) = buffer.pop_next().await {
-            if playback.is_none() {
-                match PulsePcmPlayback::spawn(&PulsePcmCommand::playback_provider_output(
-                    &playback_device,
-                    playback_stream_name,
-                )) {
-                    Ok(spawned) => playback = Some(spawned),
-                    Err(_) => {
-                        let _ = error_tx
-                            .send(direction_runtime_error(direction_id, "playback_respawn"));
-                        break;
-                    }
-                }
-            }
-            let write_result = playback
-                .as_mut()
-                .expect("playback is present")
-                .write_frame(&frame)
-                .await;
-            if observe_playback_write(
-                write_result,
-                direction_id,
-                metadata,
-                monotonic_ns(),
-                observer.as_ref(),
-            )
-            .is_err()
-            {
-                let _ = error_tx.send(direction_runtime_error(direction_id, "playback_write"));
-                break;
-            }
+        let mut sink = LazyPulsePlayback {
+            device: playback_device,
+            stream_name: playback_stream_name,
+            playback,
+        };
+        if let Err(stage) =
+            drive_playback_smoothing(direction_id, &buffer, &mut sink, observer.as_ref()).await
+        {
+            let _ = error_tx.send(direction_runtime_error(direction_id, stage));
         }
-        if let Some(mut handle) = playback.take() {
+        if let Some(mut handle) = sink.playback.take() {
             let _ = handle.stop().await;
         }
     });
@@ -1618,6 +2204,10 @@ async fn run_direction(
     if let Some(task) = playback_task.take() {
         let _ = task.await;
     }
+    let _ = direction.capture.stop().await;
+    if let Some(playback) = direction.playback.as_mut() {
+        let _ = playback.stop().await;
+    }
     exit_result
 }
 
@@ -1745,7 +2335,7 @@ fn monotonic_ns() -> u64 {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use translator_audio::{AudioGraphState, StreamPcmFormat};
+    use translator_audio::AudioGraphState;
 
     #[derive(Default)]
     struct RecordingObserver {
@@ -2020,6 +2610,7 @@ mod tests {
     #[test]
     fn process_active_duplex_stop_succeeds_after_runtime_thread_exited_with_error() {
         let (stop_sender, _stop_receiver) = watch::channel(false);
+        let (reconfigure_tx, _reconfigure_rx) = mpsc::unbounded_channel();
         let (done_sender, done_receiver) = std_mpsc::sync_channel(1);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_thread = Arc::clone(&finished);
@@ -2030,6 +2621,8 @@ mod tests {
         });
         let mut active = ProcessActiveDuplex {
             stop_sender,
+            reconfigure_tx,
+            explicit_targets: None,
             done_receiver,
             thread: Some(thread),
             finished,
@@ -2047,6 +2640,7 @@ mod tests {
         // Case A: fatal teardown race returns Ok(None) and releases AudioOperationGate lease.
         let mut lease_a = Some(gate.acquire_production().unwrap());
         let (stop_tx_a, mut stop_rx_a) = watch::channel(false);
+        let (reconfigure_tx_a, _reconfigure_rx_a) = mpsc::unbounded_channel();
         let (done_tx_a, done_rx_a) = std_mpsc::sync_channel(1);
         let finished_a = Arc::new(AtomicBool::new(false));
         let finished_a_worker = Arc::clone(&finished_a);
@@ -2064,6 +2658,8 @@ mod tests {
         });
         let mut active_a = ProcessActiveDuplex {
             stop_sender: stop_tx_a,
+            reconfigure_tx: reconfigure_tx_a,
+            explicit_targets: None,
             done_receiver: done_rx_a,
             thread: Some(thread_a),
             finished: finished_a,
@@ -2078,6 +2674,7 @@ mod tests {
         // Case B: clean stop_for_reconfigure retains Some(lease) while keeping gate busy.
         let mut lease_b = Some(gate.acquire_production().unwrap());
         let (stop_tx_b, mut stop_rx_b) = watch::channel(false);
+        let (reconfigure_tx_b, _reconfigure_rx_b) = mpsc::unbounded_channel();
         let (done_tx_b, done_rx_b) = std_mpsc::sync_channel(1);
         let finished_b = Arc::new(AtomicBool::new(false));
         let finished_b_worker = Arc::clone(&finished_b);
@@ -2095,6 +2692,8 @@ mod tests {
         });
         let mut active_b = ProcessActiveDuplex {
             stop_sender: stop_tx_b,
+            reconfigure_tx: reconfigure_tx_b,
+            explicit_targets: None,
             done_receiver: done_rx_b,
             thread: Some(thread_b),
             finished: finished_b,
@@ -2138,5 +2737,221 @@ mod tests {
         assert!(!store.snapshot().translation_running);
         running.finish();
         assert!(!store.snapshot().translation_running);
+    }
+
+    fn pcm_frame_with_sample(sequence: u64, sample: i16) -> PcmFrame {
+        let format = StreamPcmFormat::provider_output_default();
+        let samples = format.frame_bytes() / 2;
+        let mut pcm = Vec::with_capacity(format.frame_bytes());
+        for _ in 0..samples {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        PcmFrame::try_new(sequence, sequence * 20_000_000, format, pcm).unwrap()
+    }
+
+    fn decode_samples(pcm: &[u8]) -> Vec<i16> {
+        pcm.chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn playback_fade_helpers_ramp_edges_smoothly_without_clicks() {
+        let format = StreamPcmFormat::provider_output_default();
+        let fade_len = fade_sample_count(format.sample_rate_hz());
+        assert_eq!(fade_len, 120);
+
+        let faded_in = fade_in_frame(pcm_frame_with_sample(0, 10_000));
+        let in_samples = decode_samples(faded_in.pcm());
+        assert_eq!(in_samples[0], 0);
+        assert!(in_samples[fade_len / 2] > 4_000 && in_samples[fade_len / 2] < 6_000);
+        assert_eq!(in_samples[fade_len], 10_000);
+
+        let fade_out = build_fade_out_frame(format, 10_000);
+        let out_samples = decode_samples(fade_out.pcm());
+        assert!(out_samples[0] > 9_800);
+        assert_eq!(out_samples[fade_len - 1], 0);
+        assert_eq!(out_samples[fade_len], 0);
+        assert_eq!(*out_samples.last().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_buffer_wait_preroll_flushes_bursts_immediately_and_times_out_short_turns() {
+        let buffer = PlaybackBuffer::new(10_000);
+        let uid = uuid::Uuid::new_v4();
+
+        for seq in 0..4_u64 {
+            buffer.push_frame(
+                pcm_frame_with_sample(seq, 1_000),
+                QueuedPlaybackMetadata {
+                    utterance_id: uid,
+                    sequence: seq,
+                    provider_monotonic_ns: seq * 20_000_000,
+                    enqueued_monotonic_ns: seq * 20_000_000,
+                },
+            );
+        }
+        let started = tokio::time::Instant::now();
+        let (first, _) = buffer
+            .wait_preroll(PLAYBACK_PREROLL_FRAMES, PLAYBACK_PREROLL_MAX_WAIT)
+            .await
+            .unwrap();
+        assert_eq!(first.sequence(), 0);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        for _ in 0..3 {
+            let _ = buffer.pop_next().await.unwrap();
+        }
+
+        // Single-frame short utterance waits at most PLAYBACK_PREROLL_MAX_WAIT then releases.
+        buffer.push_frame(
+            pcm_frame_with_sample(4, 2_000),
+            QueuedPlaybackMetadata {
+                utterance_id: uid,
+                sequence: 4,
+                provider_monotonic_ns: 80_000_000,
+                enqueued_monotonic_ns: 80_000_000,
+            },
+        );
+        let waited = tokio::time::Instant::now();
+        let (short, _) = buffer
+            .wait_preroll(PLAYBACK_PREROLL_FRAMES, PLAYBACK_PREROLL_MAX_WAIT)
+            .await
+            .unwrap();
+        assert_eq!(short.sequence(), 4);
+        assert_eq!(waited.elapsed(), PLAYBACK_PREROLL_MAX_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_smoothing_applies_fade_in_fade_out_tail_flush_and_interruptible_resume() {
+        struct RecordingSink {
+            frames: Arc<Mutex<Vec<PcmFrame>>>,
+        }
+        impl PlaybackSink for RecordingSink {
+            async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), &'static str> {
+                self.frames.lock().unwrap().push(frame.clone());
+                Ok(())
+            }
+        }
+
+        let buffer = PlaybackBuffer::new(10_000);
+        let observer = Arc::new(RecordingObserver::default());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            frames: Arc::clone(&written),
+        };
+        let worker_buffer = buffer.clone();
+        let worker_observer = Arc::clone(&observer);
+        let task = tokio::spawn(async move {
+            drive_playback_smoothing(
+                AudioDirection::Speaker,
+                &worker_buffer,
+                &mut sink,
+                worker_observer.as_ref(),
+            )
+            .await
+        });
+
+        let uid = uuid::Uuid::new_v4();
+        let push_burst = |start_seq: u64, count: u64, sample: i16| {
+            for offset in 0..count {
+                let seq = start_seq + offset;
+                buffer.push_frame(
+                    pcm_frame_with_sample(seq, sample),
+                    QueuedPlaybackMetadata {
+                        utterance_id: uid,
+                        sequence: seq,
+                        provider_monotonic_ns: seq * 20_000_000,
+                        enqueued_monotonic_ns: seq * 20_000_000,
+                    },
+                );
+            }
+        };
+
+        // 1. Burst of 4 frames -> frame 0 fades in, frames 1..3 pass unmodified.
+        push_burst(0, 4, 8_000);
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 4);
+        assert_eq!(observer.events.lock().unwrap().len(), 4);
+        assert_eq!(decode_samples(written.lock().unwrap()[0].pcm())[0], 0);
+        assert_eq!(decode_samples(written.lock().unwrap()[1].pcm())[0], 8_000);
+
+        // 2. Idle pause past 140ms writes fade-out frame, then 2 silence flush frames before
+        // a new frame interrupts mid-tail-flush and fades in smoothly.
+        tokio::time::advance(PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        for _ in 0..2 {
+            tokio::time::advance(PLAYBACK_TAIL_FLUSH_STEP + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 7); // 4 real + 1 fade-out + 2 silence
+            assert!(decode_samples(frames[4].pcm())[0] > 7_000);
+            assert_eq!(decode_samples(frames[4].pcm())[120], 0);
+            assert!(decode_samples(frames[5].pcm()).iter().all(|&s| s == 0));
+            assert!(decode_samples(frames[6].pcm()).iter().all(|&s| s == 0));
+        }
+        assert_eq!(observer.events.lock().unwrap().len(), 4);
+
+        push_burst(4, 1, 6_000);
+        tokio::task::yield_now().await;
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 8);
+            assert_eq!(decode_samples(frames[7].pcm())[0], 0);
+            assert_eq!(decode_samples(frames[7].pcm())[120], 6_000);
+        }
+        assert_eq!(observer.events.lock().unwrap().len(), 5);
+
+        buffer.close();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn direction_launch_same_session_config_ignores_debug_text_and_detects_audio_or_model_changes()
+    {
+        let base = DirectionLaunch {
+            runtime: DirectionRuntimeConfig {
+                direction: AudioDirection::Microphone,
+                target_language: translator_core::TargetLanguageCode::try_new("en").unwrap(),
+                echo_target_language: false,
+                debug_text_enabled: false,
+                model_id: translator_core::DEFAULT_GEMINI_MODEL_ID.to_owned(),
+                voice_clone_enabled: true,
+                voice_clone_tts_model: translator_core::VoiceCloneTtsModel::try_new(
+                    "gemini-3.8-flash-lite-tts",
+                )
+                .unwrap(),
+            },
+            capture_device: "alsa_input.usb".to_owned(),
+            playback_device: "translator_mic_out".to_owned(),
+            capture_stream_name: "translator-outgoing-capture",
+            playback_stream_name: "translator-outgoing-playback",
+        };
+        let mut debug_only = base.clone();
+        debug_only.runtime.debug_text_enabled = true;
+        assert!(base.same_session_config(&debug_only));
+
+        let mut language_changed = base.clone();
+        language_changed.runtime.target_language =
+            translator_core::TargetLanguageCode::try_new("de").unwrap();
+        assert!(!base.same_session_config(&language_changed));
+
+        let mut echo_changed = base.clone();
+        echo_changed.runtime.echo_target_language = true;
+        assert!(!base.same_session_config(&echo_changed));
+
+        let mut voice_clone_changed = base.clone();
+        voice_clone_changed.runtime.voice_clone_enabled = false;
+        assert!(!base.same_session_config(&voice_clone_changed));
+
+        let mut tts_model_changed = base.clone();
+        tts_model_changed.runtime.voice_clone_tts_model =
+            translator_core::VoiceCloneTtsModel::try_new("gemini-3.8-flash-tts").unwrap();
+        assert!(!base.same_session_config(&tts_model_changed));
+
+        let mut device_changed = base.clone();
+        device_changed.capture_device = "alsa_input.other".to_owned();
+        assert!(!base.same_session_config(&device_changed));
     }
 }

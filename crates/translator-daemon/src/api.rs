@@ -339,13 +339,7 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
             sync_effective_audio_mix(manual_routes, audio_mix, state.store.clone()).await;
             Json(state.store.snapshot()).into_response()
         }
-        Ok(Err(error)) => {
-            if error.code == "translation_not_running" {
-                sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
-                    .await;
-            }
-            ProblemDetails::new(error.status, error.code).into_response()
-        }
+        Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
         Err(_) => ProblemDetails::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "translation_controller_failed",

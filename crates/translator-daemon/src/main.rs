@@ -26,7 +26,7 @@ use translator_daemon::{
 
 const SPEAKER_ORIGINAL_LOOPBACK: &str = "loopback-speaker-original";
 const MICROPHONE_ORIGINAL_LOOPBACK: &str = "loopback-microphone-original";
-const ORIGINAL_LOOPBACK_LATENCY_MS: u16 = 20;
+const ORIGINAL_LOOPBACK_LATENCY_MS: u16 = 64;
 
 struct LifecycleProtected<T> {
     stopping: AtomicBool,
@@ -985,7 +985,7 @@ async fn watcher_loop(
     audio_mix: Arc<dyn AudioMixController>,
     store: RuntimeStore,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(args[1], "module-loopback");
         assert!(args.contains(&format!("source={REMOTE_IN_SINK}.monitor")));
         assert!(args.contains(&"sink=alsa_output.headphones".to_owned()));
-        assert!(args.contains(&"latency_msec=20".to_owned()));
+        assert!(args.contains(&"latency_msec=64".to_owned()));
         assert!(args.contains(
             &"source_output_properties=media.name=loopback-speaker-original translator.owner=true"
                 .to_owned()

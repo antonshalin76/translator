@@ -96,7 +96,11 @@ where
             let Some(target) = classify_sink_input(&input, &remote_loopback_modules) else {
                 continue;
             };
-            self.set_sink_input_volume(input.index, target.percent_from(volumes))?;
+            let target_percent = target.percent_from(volumes);
+            if sink_input_matches_volume(&input, target_percent) {
+                continue;
+            }
+            self.set_sink_input_volume(input.index, target_percent)?;
             updated_targets.push(target);
         }
 
@@ -180,13 +184,34 @@ fn remote_loopback_modules(source_outputs: &[RawSourceOutput]) -> HashSet<String
         .collect()
 }
 
+fn sink_input_matches_volume(input: &RawSinkInput, percent: u8) -> bool {
+    if input.mute || input.volume.is_empty() {
+        return false;
+    }
+    let expected = format!("{percent}%");
+    input
+        .volume
+        .values()
+        .all(|channel| channel.value_percent.trim() == expected)
+}
+
 fn property<'a>(properties: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     properties.get(key).map(String::as_str)
 }
 
 #[derive(Debug, Deserialize)]
+struct RawChannelVolume {
+    #[serde(default)]
+    value_percent: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawSinkInput {
     index: u32,
+    #[serde(default)]
+    mute: bool,
+    #[serde(default)]
+    volume: HashMap<String, RawChannelVolume>,
     #[serde(default)]
     properties: HashMap<String, String>,
 }

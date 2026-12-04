@@ -67,6 +67,6 @@ pub use sidecar_supervisor::{
 };
 pub use translation_runtime::{
     ActiveDuplexRuntime, DuplexAudioTargets, DuplexRunner, DuplexRuntimeError, DuplexRuntimeEvent,
-    DuplexRuntimeHandle, DuplexRuntimeObserver, ProcessDuplexConfig, ProcessDuplexRunner,
-    resolve_duplex_audio_targets,
+    DuplexRuntimeHandle, DuplexRuntimeObserver, InPlaceReconfigure, ProcessDuplexConfig,
+    ProcessDuplexRunner, resolve_duplex_audio_targets,
 };

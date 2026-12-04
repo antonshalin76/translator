@@ -1047,9 +1047,9 @@ where
                         RouteResolution::Routed,
                     ));
                 }
-                if active.route_method == RouteMethod::PipeWireLinks {
-                    self.persist_active_route(&active, RoutingErrorCode::MoveFailed)?;
-                } else if candidate.current_sink_name != REMOTE_IN_SINK {
+                if active.route_method != RouteMethod::PipeWireLinks
+                    && candidate.current_sink_name != REMOTE_IN_SINK
+                {
                     self.move_stream(
                         candidate.stream_id,
                         REMOTE_IN_SINK,

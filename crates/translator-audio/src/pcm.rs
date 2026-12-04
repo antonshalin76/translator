@@ -9,6 +9,9 @@ use uuid::Uuid;
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 const MAX_BUFFERED_MS: u32 = 400;
+const CAPTURE_LATENCY_MS: u16 = 60;
+const PLAYBACK_LATENCY_MS: u16 = 160;
+const PROCESS_TIME_MS: u16 = 20;
 const DEFAULT_SPEECH_CONFIRMATION_FRAMES: usize = 10;
 const MIN_SPEECH_CONFIRMATION_FRAMES: usize = 3;
 const MAX_SPEECH_CONFIRMATION_FRAMES: usize = 25;
@@ -664,9 +667,9 @@ impl PulsePcmCommand {
         stream_name: &str,
         sample_rate_hz: u32,
     ) -> Self {
-        let mode = match operation {
-            PulsePcmOperation::Capture => "--record",
-            PulsePcmOperation::Playback => "--playback",
+        let (mode, latency_ms) = match operation {
+            PulsePcmOperation::Capture => ("--record", CAPTURE_LATENCY_MS),
+            PulsePcmOperation::Playback => ("--playback", PLAYBACK_LATENCY_MS),
         };
         Self {
             operation,
@@ -679,8 +682,8 @@ impl PulsePcmCommand {
                 format!("--rate={sample_rate_hz}"),
                 "--channels=1".to_owned(),
                 "--channel-map=mono".to_owned(),
-                "--latency-msec=20".to_owned(),
-                "--process-time-msec=20".to_owned(),
+                format!("--latency-msec={latency_ms}"),
+                format!("--process-time-msec={PROCESS_TIME_MS}"),
                 "--client-name=translator-daemon".to_owned(),
                 format!("--stream-name={stream_name}"),
                 "--property=translator.owner=true".to_owned(),
@@ -716,6 +719,8 @@ pub struct PulsePcmCapture {
     child: Child,
     output: ChildStdout,
     format: StreamPcmFormat,
+    pending: Vec<u8>,
+    filled: usize,
 }
 
 impl PulsePcmCapture {
@@ -732,10 +737,13 @@ impl PulsePcmCapture {
             .spawn()
             .map_err(|_| PulsePcmError::Start)?;
         let output = child.stdout.take().ok_or(PulsePcmError::PipeUnavailable)?;
+        let format = StreamPcmFormat::provider_default();
         Ok(Self {
             child,
             output,
-            format: StreamPcmFormat::provider_default(),
+            format,
+            pending: vec![0; format.frame_bytes()],
+            filled: 0,
         })
     }
 
@@ -744,18 +752,45 @@ impl PulsePcmCapture {
         sequence: u64,
         capture_monotonic_ns: u64,
     ) -> Result<PcmFrame, PulsePcmError> {
-        let mut pcm = vec![0; self.format.frame_bytes()];
-        self.output
-            .read_exact(&mut pcm)
-            .await
-            .map_err(|_| PulsePcmError::Capture)?;
-        PcmFrame::try_new(sequence, capture_monotonic_ns, self.format, pcm)
-            .map_err(|_| PulsePcmError::Capture)
+        read_frame_from_reader(
+            &mut self.output,
+            &mut self.pending,
+            &mut self.filled,
+            self.format,
+            sequence,
+            capture_monotonic_ns,
+        )
+        .await
     }
 
     pub async fn stop(&mut self) -> Result<(), PulsePcmError> {
         stop_child(&mut self.child).await
     }
+}
+
+async fn read_frame_from_reader<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    filled: &mut usize,
+    format: StreamPcmFormat,
+    sequence: u64,
+    capture_monotonic_ns: u64,
+) -> Result<PcmFrame, PulsePcmError> {
+    let frame_bytes = format.frame_bytes();
+    while *filled < frame_bytes {
+        let read_bytes = reader
+            .read(&mut pending[*filled..frame_bytes])
+            .await
+            .map_err(|_| PulsePcmError::Capture)?;
+        if read_bytes == 0 {
+            return Err(PulsePcmError::Capture);
+        }
+        *filled += read_bytes;
+    }
+    *filled = 0;
+    let pcm = std::mem::replace(pending, vec![0; frame_bytes]);
+    PcmFrame::try_new(sequence, capture_monotonic_ns, format, pcm)
+        .map_err(|_| PulsePcmError::Capture)
 }
 
 pub struct PulsePcmPlayback {
@@ -877,5 +912,58 @@ mod tests {
             PulsePcmError::Stop
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn capture_read_frame_preserves_partial_bytes_across_select_cancellation() {
+        let format = StreamPcmFormat::provider_default();
+        let frame_bytes = format.frame_bytes();
+        let expected: Vec<u8> = (0..(frame_bytes * 2))
+            .map(|idx| u8::try_from((idx * 37 + 11) % 251).unwrap())
+            .collect();
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let mut pending = vec![0; frame_bytes];
+        let mut filled = 0_usize;
+
+        writer.write_all(&expected[..171]).await.unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = cancel_tx.send(());
+        tokio::select! {
+            biased;
+            _ = read_frame_from_reader(&mut reader, &mut pending, &mut filled, format, 0, 100) => {
+                panic!("first partial chunk must not complete a full frame");
+            }
+            _ = cancel_rx => {}
+        }
+        assert_eq!(filled, 171);
+
+        writer.write_all(&expected[171..344]).await.unwrap();
+        let (cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel::<()>();
+        let _ = cancel_tx2.send(());
+        tokio::select! {
+            biased;
+            _ = read_frame_from_reader(&mut reader, &mut pending, &mut filled, format, 0, 200) => {
+                panic!("second partial chunk must not complete a full frame");
+            }
+            _ = cancel_rx2 => {}
+        }
+        assert_eq!(filled, 344);
+
+        let expected_tail = expected.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&expected_tail[344..]).await.unwrap();
+        });
+
+        let frame0 = read_frame_from_reader(&mut reader, &mut pending, &mut filled, format, 0, 300)
+            .await
+            .unwrap();
+        let frame1 = read_frame_from_reader(&mut reader, &mut pending, &mut filled, format, 1, 400)
+            .await
+            .unwrap();
+        writer_task.await.unwrap();
+
+        assert_eq!(frame0.pcm(), &expected[..frame_bytes]);
+        assert_eq!(frame1.pcm(), &expected[frame_bytes..(frame_bytes * 2)]);
+        assert_eq!(filled, 0);
     }
 }

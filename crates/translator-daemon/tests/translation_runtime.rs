@@ -10,7 +10,7 @@ use translator_audio::{
 };
 use translator_daemon::{
     ActiveDuplexRuntime, AudioOperationGate, AudioOperationLease, DuplexRunner, DuplexRuntimeError,
-    DuplexRuntimeHandle, RuntimeSnapshot, RuntimeStore, TranslationController,
+    DuplexRuntimeHandle, InPlaceReconfigure, RuntimeSnapshot, RuntimeStore, TranslationController,
     resolve_duplex_audio_targets,
 };
 use uuid::Uuid;
@@ -534,4 +534,116 @@ fn reconfigure_returns_ok_without_restarting_after_background_fatal_exit() {
 
     let round_trip = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
     drop(round_trip);
+}
+
+#[test]
+fn reconfigure_prefers_in_place_updates_and_preserves_gate_lease() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Applied,
+        RuntimeExited,
+        InvalidConfig,
+    }
+
+    struct InPlaceRunner {
+        gate: AudioOperationGate,
+        starts: AtomicUsize,
+        stops: Arc<AtomicUsize>,
+        reconfigure_calls: Arc<AtomicUsize>,
+        mode: Arc<Mutex<Mode>>,
+    }
+
+    impl DuplexRunner for InPlaceRunner {
+        fn start(
+            &self,
+            _snapshot: RuntimeSnapshot,
+        ) -> Result<Box<dyn ActiveDuplexRuntime>, DuplexRuntimeError> {
+            unreachable!("controller calls start_with_lease");
+        }
+
+        fn start_with_lease(
+            &self,
+            _snapshot: RuntimeSnapshot,
+            lease: AudioOperationLease,
+        ) -> Result<(Box<dyn ActiveDuplexRuntime>, Option<AudioOperationLease>), DuplexRuntimeError>
+        {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            struct InPlaceActive {
+                stops: Arc<AtomicUsize>,
+                reconfigure_calls: Arc<AtomicUsize>,
+                mode: Arc<Mutex<Mode>>,
+                lease: Option<AudioOperationLease>,
+            }
+            impl ActiveDuplexRuntime for InPlaceActive {
+                fn stop(&mut self) -> Result<(), DuplexRuntimeError> {
+                    self.stops.fetch_add(1, Ordering::SeqCst);
+                    if let Some(mut lease) = self.lease.take() {
+                        let _ = lease.release();
+                    }
+                    Ok(())
+                }
+
+                fn reconfigure(
+                    &mut self,
+                    _snapshot: RuntimeSnapshot,
+                ) -> Option<Result<InPlaceReconfigure, DuplexRuntimeError>> {
+                    self.reconfigure_calls.fetch_add(1, Ordering::SeqCst);
+                    match *self.mode.lock().unwrap() {
+                        Mode::Applied => Some(Ok(InPlaceReconfigure::Applied)),
+                        Mode::RuntimeExited => Some(Ok(InPlaceReconfigure::RuntimeExited)),
+                        Mode::InvalidConfig => Some(Err(DuplexRuntimeError::InvalidConfiguration)),
+                    }
+                }
+            }
+            Ok((
+                Box::new(InPlaceActive {
+                    stops: Arc::clone(&self.stops),
+                    reconfigure_calls: Arc::clone(&self.reconfigure_calls),
+                    mode: Arc::clone(&self.mode),
+                    lease: Some(lease),
+                }),
+                None,
+            ))
+        }
+    }
+
+    let gate = AudioOperationGate::new();
+    let mode = Arc::new(Mutex::new(Mode::Applied));
+    let runner = Arc::new(InPlaceRunner {
+        gate: gate.clone(),
+        starts: AtomicUsize::new(0),
+        stops: Arc::new(AtomicUsize::new(0)),
+        reconfigure_calls: Arc::new(AtomicUsize::new(0)),
+        mode: Arc::clone(&mode),
+    });
+    let controller = DuplexRuntimeHandle::with_runner_and_gate(runner.clone(), gate.clone());
+
+    // 1. InPlaceReconfigure::Applied preserves the single active runtime & gate lease (no restart).
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    let mut updated = RuntimeSnapshot::default();
+    updated.directions[0].enabled = true;
+    controller.reconfigure(updated.clone()).unwrap();
+    assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(runner.reconfigure_calls.load(Ordering::SeqCst), 1);
+    assert!(controller.is_running());
+    assert!(gate.acquire_human_round_trip(Uuid::new_v4()).is_err());
+
+    // 2. InPlaceReconfigure::RuntimeExited reaps active runtime & releases gate without restart.
+    *mode.lock().unwrap() = Mode::RuntimeExited;
+    controller.reconfigure(updated.clone()).unwrap();
+    assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.stops.load(Ordering::SeqCst), 1);
+    assert!(!controller.is_running());
+    let rt_lease = gate.acquire_human_round_trip(Uuid::new_v4()).unwrap();
+    drop(rt_lease);
+
+    // 3. InvalidConfiguration error stops active runtime, releases gate, and returns CONFLICT.
+    *mode.lock().unwrap() = Mode::InvalidConfig;
+    controller.start(RuntimeSnapshot::default()).unwrap();
+    let err = controller.reconfigure(updated).unwrap_err();
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert_eq!(err.code, "translation_precondition_failed");
+    assert!(!controller.is_running());
+    assert!(runner.gate.acquire_human_round_trip(Uuid::new_v4()).is_ok());
 }
