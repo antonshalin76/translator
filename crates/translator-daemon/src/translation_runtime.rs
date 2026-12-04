@@ -1085,17 +1085,8 @@ async fn restart_sidecar_generation(
     let restart_res = tokio::select! {
         _ = wait_for_stop(stop) => return Ok(false),
         res = async {
-            if supervisor.is_ready()
-                && let Some(&session_id) = supervisor.active_sessions().first()
-            {
-                supervisor
-                    .close_session(session_id, std::future::pending())
-                    .await
-                    .map(|_| ())
-            } else {
-                supervisor.shutdown().await?;
-                supervisor.start().await
-            }
+            supervisor.shutdown().await?;
+            supervisor.start().await
         } => res,
     };
     if restart_res.is_err() {
@@ -1980,6 +1971,36 @@ fn spawn_playback_worker(
     (handle, error_rx)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    Stopped,
+    GenerationStopped,
+    Failed,
+}
+
+async fn race_stop_during_send<F, E>(
+    send: F,
+    stop: &mut watch::Receiver<bool>,
+    generation_stop: &mut watch::Receiver<bool>,
+) -> SendOutcome
+where
+    F: std::future::Future<Output = Result<(), E>>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(stop) => SendOutcome::Stopped,
+        _ = wait_for_stop(generation_stop) => SendOutcome::GenerationStopped,
+        res = send => {
+            if res.is_ok() {
+                SendOutcome::Sent
+            } else {
+                SendOutcome::Failed
+            }
+        }
+    }
+}
+
 async fn run_direction(
     mut direction: PreparedDirection,
     mut stop: watch::Receiver<bool>,
@@ -1990,18 +2011,6 @@ async fn run_direction(
     let mut capture_sequence = 0;
     let mut onset_detector = SpeechOnsetDetector::default();
     let mut debug_text_rx = store.as_ref().map(RuntimeStore::subscribe_debug_text);
-    if let Some(enabled) = debug_text_rx.as_mut().map(|rx| *rx.borrow_and_update())
-        && enabled != direction.session.debug_text_enabled()
-    {
-        let request = direction.session.update_debug_text_request(enabled);
-        direction.provider.send(request).await.map_err(|_| {
-            direction_runtime_error(
-                direction.launch.runtime.direction,
-                "debug_text_initial_sync",
-            )
-        })?;
-    }
-
     let playback_buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
     let initial_playback = direction.playback.take();
     let (playback_task, mut playback_error_rx) = spawn_playback_worker(
@@ -2014,188 +2023,300 @@ async fn run_direction(
     );
     let mut playback_task = Some(playback_task);
 
-    let exit_result: Result<DirectionExit, DuplexRuntimeError> = 'run_loop: loop {
-        tokio::select! {
-            biased;
-            _ = wait_for_stop(&mut stop) => {
+    let mut initial_exit: Option<Result<DirectionExit, DuplexRuntimeError>> = None;
+    if let Some(enabled) = debug_text_rx.as_mut().map(|rx| *rx.borrow_and_update())
+        && enabled != direction.session.debug_text_enabled()
+    {
+        let request = direction.session.update_debug_text_request(enabled);
+        match race_stop_during_send(
+            direction.provider.send(request),
+            &mut stop,
+            &mut generation_stop,
+        )
+        .await
+        {
+            SendOutcome::Sent => {}
+            SendOutcome::Stopped => {
                 playback_buffer.close();
                 if let Some(task) = playback_task.take() {
                     let _ = task.await;
                 }
-                let _ = close_direction(
-                    &mut direction,
-                    CloseRequestReason::DaemonShutdown,
-                )
-                .await;
-                break 'run_loop Ok(DirectionExit::Stopped);
+                let _ = close_direction(&mut direction, CloseRequestReason::DaemonShutdown).await;
+                initial_exit = Some(Ok(DirectionExit::Stopped));
             }
-            _ = wait_for_stop(&mut generation_stop) => {
+            SendOutcome::GenerationStopped => {
                 playback_buffer.close();
                 if let Some(task) = playback_task.take() {
                     let _ = task.await;
                 }
-                close_direction(
-                    &mut direction,
-                    CloseRequestReason::ProviderSwitch,
-                )
-                .await?;
-                break 'run_loop Ok(DirectionExit::RestartRequired);
+                initial_exit = Some(
+                    close_direction(&mut direction, CloseRequestReason::ProviderSwitch)
+                        .await
+                        .map(|()| DirectionExit::RestartRequired),
+                );
             }
-            playback_result = &mut playback_error_rx => {
-                match playback_result {
-                    Ok(error) => break 'run_loop Err(error),
-                    Err(_) => break 'run_loop Err(direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "playback_worker_stopped",
-                    )),
+            SendOutcome::Failed => {
+                initial_exit = Some(Err(direction_runtime_error(
+                    direction.launch.runtime.direction,
+                    "debug_text_initial_sync",
+                )));
+            }
+        }
+    }
+
+    let exit_result: Result<DirectionExit, DuplexRuntimeError> = if let Some(result) = initial_exit
+    {
+        result
+    } else {
+        'run_loop: loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut stop) => {
+                    playback_buffer.close();
+                    if let Some(task) = playback_task.take() {
+                        let _ = task.await;
+                    }
+                    let _ = close_direction(
+                        &mut direction,
+                        CloseRequestReason::DaemonShutdown,
+                    )
+                    .await;
+                    break 'run_loop Ok(DirectionExit::Stopped);
                 }
-            }
-            changed = wait_debug_text_change(&mut debug_text_rx) => {
-                if changed && let Some(enabled) = debug_text_rx.as_ref().map(|rx| *rx.borrow()) {
-                    let request = direction.session.update_debug_text_request(enabled);
-                    if direction.provider.send(request).await.is_err() {
-                        break 'run_loop Err(direction_runtime_error(
+                _ = wait_for_stop(&mut generation_stop) => {
+                    playback_buffer.close();
+                    if let Some(task) = playback_task.take() {
+                        let _ = task.await;
+                    }
+                    break 'run_loop close_direction(
+                        &mut direction,
+                        CloseRequestReason::ProviderSwitch,
+                    )
+                    .await
+                    .map(|()| DirectionExit::RestartRequired);
+                }
+                playback_result = &mut playback_error_rx => {
+                    match playback_result {
+                        Ok(error) => break 'run_loop Err(error),
+                        Err(_) => break 'run_loop Err(direction_runtime_error(
                             direction.launch.runtime.direction,
-                            "debug_text_update_send",
-                        ));
+                            "playback_worker_stopped",
+                        )),
                     }
                 }
-            }
-            event = direction.provider.next_event() => {
-                let event = match event {
-                    Ok(Some(event)) => event,
-                    Ok(None) => break 'run_loop Err(direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "provider_event_closed",
-                    )),
-                    Err(error) => {
-                        tracing::error!(
-                            event = "direction_runtime_stage_failed",
-                            direction = ?direction.launch.runtime.direction,
-                            stage = "provider_event_receive",
-                            error = ?error
-                        );
-                        break 'run_loop Err(DuplexRuntimeError::StartFailed);
-                    }
-                };
-                let effects = match direction.session.handle_provider_event(&event, monotonic_ns()) {
-                    Ok(effects) => effects,
-                    Err(error) => {
-                        tracing::error!(
-                            event = "direction_runtime_stage_failed",
-                            direction = ?direction.launch.runtime.direction,
-                            stage = "provider_event_validation",
-                            error = ?error
-                        );
-                        break 'run_loop Err(DuplexRuntimeError::StartFailed);
-                    }
-                };
-                for effect in effects {
-                    match effect {
-                        DirectionEffect::Playback {
-                            utterance_id,
-                            frame,
-                            ..
-                        } => {
-                            let metadata = QueuedPlaybackMetadata {
-                                utterance_id,
-                                sequence: frame.sequence(),
-                                provider_monotonic_ns: frame.capture_monotonic_ns(),
-                                enqueued_monotonic_ns: monotonic_ns(),
-                            };
-                            playback_buffer.push_frame(frame, metadata);
-                        }
-                        DirectionEffect::DebugTranscript { text, is_final, .. } => {
-                            if let Some(store) = store.as_ref() {
-                                store.record_live_debug_text(
+                changed = wait_debug_text_change(&mut debug_text_rx) => {
+                    if changed && let Some(enabled) = debug_text_rx.as_ref().map(|rx| *rx.borrow()) {
+                        let request = direction.session.update_debug_text_request(enabled);
+                        match race_stop_during_send(
+                            direction.provider.send(request),
+                            &mut stop,
+                            &mut generation_stop,
+                        )
+                        .await
+                        {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Stopped => {
+                                playback_buffer.close();
+                                if let Some(task) = playback_task.take() {
+                                    let _ = task.await;
+                                }
+                                let _ = close_direction(
+                                    &mut direction,
+                                    CloseRequestReason::DaemonShutdown,
+                                )
+                                .await;
+                                break 'run_loop Ok(DirectionExit::Stopped);
+                            }
+                            SendOutcome::GenerationStopped => {
+                                playback_buffer.close();
+                                if let Some(task) = playback_task.take() {
+                                    let _ = task.await;
+                                }
+                                break 'run_loop close_direction(
+                                    &mut direction,
+                                    CloseRequestReason::ProviderSwitch,
+                                )
+                                .await
+                                .map(|()| DirectionExit::RestartRequired);
+                            }
+                            SendOutcome::Failed => {
+                                break 'run_loop Err(direction_runtime_error(
                                     direction.launch.runtime.direction,
-                                    Some((text, is_final)),
-                                    None,
-                                );
+                                    "debug_text_update_send",
+                                ));
                             }
                         }
-                        DirectionEffect::DebugTranslation { text, is_final, .. } => {
-                            if let Some(store) = store.as_ref() {
-                                store.record_live_debug_text(
-                                    direction.launch.runtime.direction,
-                                    None,
-                                    Some((text, is_final)),
-                                );
-                            }
-                        }
-                        DirectionEffect::Latency { .. } => {}
-                        DirectionEffect::ProviderError {
-                            utterance_id,
-                            code,
-                            retryable,
-                        } => {
-                            tracing::warn!(
-                                event = "direction_provider_error",
+                    }
+                }
+                event = direction.provider.next_event() => {
+                    let event = match event {
+                        Ok(Some(event)) => event,
+                        Ok(None) => break 'run_loop Err(direction_runtime_error(
+                            direction.launch.runtime.direction,
+                            "provider_event_closed",
+                        )),
+                        Err(error) => {
+                            tracing::error!(
+                                event = "direction_runtime_stage_failed",
                                 direction = ?direction.launch.runtime.direction,
-                                utterance_id = ?utterance_id,
-                                code = ?code,
-                                retryable
+                                stage = "provider_event_receive",
+                                error = ?error
                             );
-                            observer.observe(DuplexRuntimeEvent::ProviderError {
-                                direction: direction.launch.runtime.direction,
+                            break 'run_loop Err(DuplexRuntimeError::StartFailed);
+                        }
+                    };
+                    let effects = match direction.session.handle_provider_event(&event, monotonic_ns()) {
+                        Ok(effects) => effects,
+                        Err(error) => {
+                            tracing::error!(
+                                event = "direction_runtime_stage_failed",
+                                direction = ?direction.launch.runtime.direction,
+                                stage = "provider_event_validation",
+                                error = ?error
+                            );
+                            break 'run_loop Err(DuplexRuntimeError::StartFailed);
+                        }
+                    };
+                    for effect in effects {
+                        match effect {
+                            DirectionEffect::Playback {
+                                utterance_id,
+                                frame,
+                                ..
+                            } => {
+                                let metadata = QueuedPlaybackMetadata {
+                                    utterance_id,
+                                    sequence: frame.sequence(),
+                                    provider_monotonic_ns: frame.capture_monotonic_ns(),
+                                    enqueued_monotonic_ns: monotonic_ns(),
+                                };
+                                playback_buffer.push_frame(frame, metadata);
+                            }
+                            DirectionEffect::DebugTranscript { text, is_final, .. } => {
+                                if let Some(store) = store.as_ref() {
+                                    store.record_live_debug_text(
+                                        direction.launch.runtime.direction,
+                                        Some((text, is_final)),
+                                        None,
+                                    );
+                                }
+                            }
+                            DirectionEffect::DebugTranslation { text, is_final, .. } => {
+                                if let Some(store) = store.as_ref() {
+                                    store.record_live_debug_text(
+                                        direction.launch.runtime.direction,
+                                        None,
+                                        Some((text, is_final)),
+                                    );
+                                }
+                            }
+                            DirectionEffect::Latency { .. } => {}
+                            DirectionEffect::ProviderError {
                                 utterance_id,
                                 code,
                                 retryable,
-                            });
-                            if !retryable {
-                                break 'run_loop Ok(DirectionExit::Fatal);
+                            } => {
+                                tracing::warn!(
+                                    event = "direction_provider_error",
+                                    direction = ?direction.launch.runtime.direction,
+                                    utterance_id = ?utterance_id,
+                                    code = ?code,
+                                    retryable
+                                );
+                                observer.observe(DuplexRuntimeEvent::ProviderError {
+                                    direction: direction.launch.runtime.direction,
+                                    utterance_id,
+                                    code,
+                                    retryable,
+                                });
+                                if !retryable {
+                                    break 'run_loop Ok(DirectionExit::Fatal);
+                                }
                             }
-                        }
-                        DirectionEffect::UtteranceTerminalOutcome {
-                            utterance_id,
-                            outcome,
-                        } => {
-                            observer.observe(DuplexRuntimeEvent::UtteranceTerminalOutcome {
-                                direction: direction.launch.runtime.direction,
+                            DirectionEffect::UtteranceTerminalOutcome {
                                 utterance_id,
                                 outcome,
-                            });
-                        }
-                        DirectionEffect::UtteranceTerminal { utterance_id } => {
-                            observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
-                                direction: direction.launch.runtime.direction,
-                                utterance_id,
-                            });
-                        }
-                        DirectionEffect::SessionClosed => {
-                            break 'run_loop Ok(DirectionExit::RestartRequired);
+                            } => {
+                                observer.observe(DuplexRuntimeEvent::UtteranceTerminalOutcome {
+                                    direction: direction.launch.runtime.direction,
+                                    utterance_id,
+                                    outcome,
+                                });
+                            }
+                            DirectionEffect::UtteranceTerminal { utterance_id } => {
+                                observer.observe(DuplexRuntimeEvent::UtteranceTerminal {
+                                    direction: direction.launch.runtime.direction,
+                                    utterance_id,
+                                });
+                            }
+                            DirectionEffect::SessionClosed => {
+                                break 'run_loop Ok(DirectionExit::RestartRequired);
+                            }
                         }
                     }
                 }
-            }
-            frame = direction.capture.read_frame(capture_sequence, monotonic_ns()) => {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(_) => break 'run_loop Err(direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "capture_read",
-                    )),
-                };
-                capture_sequence = capture_sequence.saturating_add(1);
-                if onset_detector.observe_pcm(frame.pcm()) {
-                    observer.observe(DuplexRuntimeEvent::SpeechStarted {
-                        direction: direction.launch.runtime.direction,
-                        utterance_id: direction.session.utterance_id(),
-                        capture_monotonic_ns: frame.capture_monotonic_ns(),
-                    });
-                }
-                let request = match direction.session.handle_capture_frame(frame) {
-                    Ok(request) => request,
-                    Err(_) => break 'run_loop Err(direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "capture_session",
-                    )),
-                };
-                if direction.provider.send(request).await.is_err() {
-                    break 'run_loop Err(direction_runtime_error(
-                        direction.launch.runtime.direction,
-                        "capture_provider_send",
-                    ));
+                frame = direction.capture.read_frame(capture_sequence, monotonic_ns()) => {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(_) => break 'run_loop Err(direction_runtime_error(
+                            direction.launch.runtime.direction,
+                            "capture_read",
+                        )),
+                    };
+                    capture_sequence = capture_sequence.saturating_add(1);
+                    if onset_detector.observe_pcm(frame.pcm()) {
+                        observer.observe(DuplexRuntimeEvent::SpeechStarted {
+                            direction: direction.launch.runtime.direction,
+                            utterance_id: direction.session.utterance_id(),
+                            capture_monotonic_ns: frame.capture_monotonic_ns(),
+                        });
+                    }
+                    let request = match direction.session.handle_capture_frame(frame) {
+                        Ok(request) => request,
+                        Err(_) => break 'run_loop Err(direction_runtime_error(
+                            direction.launch.runtime.direction,
+                            "capture_session",
+                        )),
+                    };
+                    match race_stop_during_send(
+                        direction.provider.send(request),
+                        &mut stop,
+                        &mut generation_stop,
+                    )
+                    .await
+                    {
+                        SendOutcome::Sent => {}
+                        SendOutcome::Stopped => {
+                            playback_buffer.close();
+                            if let Some(task) = playback_task.take() {
+                                let _ = task.await;
+                            }
+                            let _ = close_direction(
+                                &mut direction,
+                                CloseRequestReason::DaemonShutdown,
+                            )
+                            .await;
+                            break 'run_loop Ok(DirectionExit::Stopped);
+                        }
+                        SendOutcome::GenerationStopped => {
+                            playback_buffer.close();
+                            if let Some(task) = playback_task.take() {
+                                let _ = task.await;
+                            }
+                            break 'run_loop close_direction(
+                                &mut direction,
+                                CloseRequestReason::ProviderSwitch,
+                            )
+                            .await
+                            .map(|()| DirectionExit::RestartRequired);
+                        }
+                        SendOutcome::Failed => {
+                            break 'run_loop Err(direction_runtime_error(
+                                direction.launch.runtime.direction,
+                                "capture_provider_send",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2272,12 +2393,13 @@ async fn close_direction(
         let _ = playback.stop().await;
     }
     direction.playback = None;
-    direction
-        .provider
-        .send(direction.session.close_request(reason))
-        .await
-        .map_err(|_| DuplexRuntimeError::StartFailed)?;
+    let close_request = direction.session.close_request(reason);
     tokio::time::timeout(CLOSE_ACK_TIMEOUT, async {
+        direction
+            .provider
+            .send(close_request)
+            .await
+            .map_err(|_| DuplexRuntimeError::StartFailed)?;
         loop {
             let event = direction
                 .provider
@@ -2953,5 +3075,30 @@ mod tests {
         let mut device_changed = base.clone();
         device_changed.capture_device = "alsa_input.other".to_owned();
         assert!(!base.same_session_config(&device_changed));
+    }
+
+    #[tokio::test]
+    async fn race_stop_during_send_unblocks_wedged_send_on_stop_and_generation_stop() {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (_gen_tx, mut gen_rx) = watch::channel(false);
+        let _ = stop_tx.send(true);
+        let outcome = race_stop_during_send(
+            std::future::pending::<Result<(), ()>>(),
+            &mut stop_rx,
+            &mut gen_rx,
+        )
+        .await;
+        assert_eq!(outcome, SendOutcome::Stopped);
+
+        let (_stop_tx2, mut stop_rx2) = watch::channel(false);
+        let (gen_tx2, mut gen_rx2) = watch::channel(false);
+        let _ = gen_tx2.send(true);
+        let outcome = race_stop_during_send(
+            std::future::pending::<Result<(), ()>>(),
+            &mut stop_rx2,
+            &mut gen_rx2,
+        )
+        .await;
+        assert_eq!(outcome, SendOutcome::GenerationStopped);
     }
 }

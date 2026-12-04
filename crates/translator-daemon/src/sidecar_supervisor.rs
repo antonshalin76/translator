@@ -244,7 +244,9 @@ impl<R: SidecarRuntime> SidecarSupervisor<R> {
             .shutdown_and_reap()
             .await
             .map_err(|_| SupervisorError::KillAndReapFailed)?;
-        self.cleanup_reaped(child_state).await
+        self.cleanup_reaped(child_state).await?;
+        self.launch = None;
+        Ok(())
     }
 
     async fn reap_and_cleanup(&mut self) -> Result<(), SupervisorError> {

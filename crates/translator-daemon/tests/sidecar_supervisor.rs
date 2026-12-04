@@ -609,3 +609,25 @@ fn launch_debug_never_exposes_the_bearer_token() {
     assert!(!debug.contains(&token));
     assert!(debug.contains("[REDACTED]"));
 }
+
+#[tokio::test]
+async fn shutdown_then_start_rotates_generation_id_and_bearer_token() {
+    let mut supervisor = SidecarSupervisor::new(FakeRuntime::default());
+    supervisor.start().await.unwrap();
+    let first = supervisor.launch().unwrap().clone();
+
+    supervisor.shutdown().await.unwrap();
+    assert!(supervisor.launch().is_none());
+
+    supervisor.start().await.unwrap();
+    let second = supervisor.launch().unwrap();
+    assert_ne!(second.generation_id, first.generation_id);
+    assert_ne!(second.token, first.token);
+    assert_eq!(second.token.len(), 64);
+    assert!(
+        second
+            .token
+            .bytes()
+            .all(|value| value.is_ascii_hexdigit() && !value.is_ascii_uppercase())
+    );
+}
