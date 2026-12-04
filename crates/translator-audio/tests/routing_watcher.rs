@@ -2719,3 +2719,57 @@ fn same_app_manual_switch_restores_unchosen_sibling_on_remote_in() {
     assert_eq!(active.original_sink_name, "alsa_output.second");
     runner.assert_drained();
 }
+
+#[test]
+fn failed_same_app_switch_restores_virtual_mic_source_outputs() {
+    let sources = sources_with_one_running_physical();
+    let sinks = sinks_with_one_running_physical();
+    let initial_inputs = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "communication",
+        "Meet"
+    )]);
+    let initial_outputs = serde_json::json!([source_output(201, 503, "Google Chrome", "chrome")]);
+    let switch_inputs = serde_json::json!([
+        stream(11, 900, "Google Chrome", "chrome", "communication", "Meet"),
+        stream(
+            13,
+            66,
+            "Google Chrome",
+            "chrome",
+            "communication",
+            "Other Meet"
+        )
+    ]);
+    let switch_outputs = serde_json::json!([source_output(201, 502, "Google Chrome", "chrome")]);
+
+    let mut expected = discovery_with_io(
+        initial_inputs,
+        initial_outputs,
+        sources.clone(),
+        sinks.clone(),
+    );
+    expected.push(move_stream(11, REMOTE_IN_SINK));
+    expected.push(move_source_output(201, "translator_virtual_mic"));
+    expected.extend(discovery_with_io(
+        switch_inputs,
+        switch_outputs,
+        sources,
+        sinks,
+    ));
+    expected.push(move_stream(11, "alsa_output.first"));
+    expected.push(failed_command(&["move-sink-input", "13", REMOTE_IN_SINK]));
+    expected.push(move_source_output(201, "alsa_input.second"));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    watcher.reconcile(Some(11)).unwrap();
+    let error = watcher.reconcile(Some(13)).unwrap_err();
+    assert_eq!(error.code(), RoutingErrorCode::MoveFailed);
+    assert!(watcher.active_route().is_none());
+    runner.assert_drained();
+}

@@ -1965,13 +1965,8 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
                     match buffer.pop_next_timeout(PLAYBACK_TAIL_FLUSH_STEP).await {
                         PlaybackPop::Closed => return Ok(()),
                         PlaybackPop::Frame(frame, metadata) => {
-                            if is_silent_pcm_frame(&frame) {
-                                let silence = build_silence_frame(last_format);
-                                sink.write_frame(&silence).await?;
-                                continue;
-                            }
-                            silent_frames = 0;
                             let smoothed = fade_in_frame(frame);
+                            silent_frames = usize::from(is_silent_pcm_frame(&smoothed));
                             last_format = smoothed.format();
                             last_sample = last_pcm_sample(smoothed.pcm());
                             sink.write_frame(&smoothed).await?;
@@ -3362,6 +3357,82 @@ mod tests {
         push_n(&mut seq, 12, 0);
         tokio::task::yield_now().await;
         assert_eq!(written.lock().unwrap().len(), 80);
+
+        buffer.close();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_smoothing_tail_flush_resumes_immediately_on_leading_silence_burst() {
+        struct RecordingSink {
+            frames: Arc<Mutex<Vec<PcmFrame>>>,
+        }
+        impl PlaybackSink for RecordingSink {
+            async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), &'static str> {
+                self.frames.lock().unwrap().push(frame.clone());
+                Ok(())
+            }
+        }
+
+        let buffer = PlaybackBuffer::new(10_000);
+        let observer = Arc::new(RecordingObserver::default());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            frames: Arc::clone(&written),
+        };
+        let worker_buffer = buffer.clone();
+        let worker_observer = Arc::clone(&observer);
+        let task = tokio::spawn(async move {
+            drive_playback_smoothing(
+                AudioDirection::Speaker,
+                &worker_buffer,
+                &mut sink,
+                worker_observer.as_ref(),
+            )
+            .await
+        });
+
+        let uid = uuid::Uuid::new_v4();
+        let mut seq = 0_u64;
+        let push_n = |seq: &mut u64, count: usize, sample: i16| {
+            for _ in 0..count {
+                let current = *seq;
+                *seq += 1;
+                buffer.push_frame(
+                    pcm_frame_with_sample(current, sample),
+                    QueuedPlaybackMetadata {
+                        utterance_id: uid,
+                        sequence: current,
+                        provider_monotonic_ns: current * 20_000_000,
+                        enqueued_monotonic_ns: current * 20_000_000,
+                    },
+                );
+            }
+        };
+
+        // 1. Initial 4-frame burst + idle timeout into the tail-flush window.
+        push_n(&mut seq, 4, 8_000);
+        tokio::task::yield_now().await;
+        tokio::time::advance(
+            Duration::from_millis(80) + PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1),
+        )
+        .await;
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 5); // 4 real + 1 fade-out
+
+        // 2. While inside the 7-step tail flush, a burst starting with 7 silent frames + 2 audible
+        // frames arrives: resumes immediately on frame 0 and emits all 9 frames without stalling.
+        push_n(&mut seq, 7, 0);
+        push_n(&mut seq, 2, 6_000);
+        tokio::task::yield_now().await;
+
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 14);
+            assert_eq!(decode_samples(frames[12].pcm())[0], 6_000);
+            assert_eq!(decode_samples(frames[13].pcm())[0], 6_000);
+        }
+        assert_eq!(observer.events.lock().unwrap().len(), 13);
 
         buffer.close();
         task.await.unwrap().unwrap();
