@@ -339,7 +339,13 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
             sync_effective_audio_mix(manual_routes, audio_mix, state.store.clone()).await;
             Json(state.store.snapshot()).into_response()
         }
-        Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
+        Ok(Err(error)) => {
+            if error.code == "translation_not_running" {
+                sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
+                    .await;
+            }
+            ProblemDetails::new(error.status, error.code).into_response()
+        }
         Err(_) => ProblemDetails::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "translation_controller_failed",
@@ -383,7 +389,13 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
             }
             Json(state.store.snapshot()).into_response()
         }
-        Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
+        Ok(Err(error)) => {
+            if error.code == "translation_not_running" {
+                sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
+                    .await;
+            }
+            ProblemDetails::new(error.status, error.code).into_response()
+        }
         Err(_) => ProblemDetails::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "translation_controller_failed",
@@ -482,38 +494,35 @@ async fn patch_direction(
 ) -> axum::response::Response {
     let _guard = state.translation_op.lock().await;
     let was_running = state.store.snapshot().translation_running;
-    match state.store.set_direction(patch) {
-        Ok(()) => {
-            if was_running {
-                let Some(controller) = state.translation else {
-                    return ProblemDetails::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "translation_controller_unavailable",
-                    )
-                    .into_response();
-                };
-                let snapshot = state.store.snapshot();
-                match tokio::task::spawn_blocking(move || controller.reconfigure(snapshot)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) if error.code == "translation_not_running" => {}
-                    Ok(Err(error)) => {
-                        return ProblemDetails::new(error.status, error.code).into_response();
-                    }
-                    Err(_) => {
-                        return ProblemDetails::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "translation_controller_failed",
-                        )
-                        .into_response();
-                    }
-                }
-            }
-            sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
-                .await;
-            Json(state.store.snapshot()).into_response()
-        }
-        Err(error) => mutation_error_response(error),
+    if let Err(error) = state.store.set_direction(patch) {
+        return mutation_error_response(error);
     }
+    let mut reconfigure_error = None;
+    if was_running {
+        if let Some(controller) = state.translation {
+            let snapshot = state.store.snapshot();
+            reconfigure_error =
+                match tokio::task::spawn_blocking(move || controller.reconfigure(snapshot)).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) if error.code == "translation_not_running" => None,
+                    Ok(Err(error)) => Some(ProblemDetails::new(error.status, error.code)),
+                    Err(_) => Some(ProblemDetails::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "translation_controller_failed",
+                    )),
+                };
+        } else {
+            reconfigure_error = Some(ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "translation_controller_unavailable",
+            ));
+        }
+    }
+    sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone()).await;
+    if let Some(problem) = reconfigure_error {
+        return problem.into_response();
+    }
+    Json(state.store.snapshot()).into_response()
 }
 
 async fn patch_audio_mix(

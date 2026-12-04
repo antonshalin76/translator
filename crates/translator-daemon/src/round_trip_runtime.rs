@@ -171,7 +171,12 @@ impl RoundTripController for RoundTripRuntimeHandle {
             })?;
         let runtime = self
             .runner
-            .start(snapshot, session_id, self.progress.clone(), lease)
+            .start(
+                snapshot.for_round_trip_self_test(),
+                session_id,
+                self.progress.clone(),
+                lease,
+            )
             .map_err(|_| {
                 self.progress
                     .fail(session_id, RoundTripErrorCode::RuntimeFailed);

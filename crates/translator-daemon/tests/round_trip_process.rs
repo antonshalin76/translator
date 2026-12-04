@@ -51,6 +51,7 @@ enum Scenario {
 struct Shared {
     scenario: Scenario,
     actions: Mutex<Vec<&'static str>>,
+    started_snapshots: Mutex<Vec<RuntimeSnapshot>>,
     observer: Mutex<Option<Arc<dyn DuplexRuntimeObserver>>>,
     expected_frames: Vec<PcmFrame>,
     reinjected_frames: Mutex<Vec<PcmFrame>>,
@@ -66,6 +67,7 @@ impl Shared {
         Arc::new(Self {
             scenario,
             actions: Mutex::new(Vec::new()),
+            started_snapshots: Mutex::new(Vec::new()),
             observer: Mutex::new(None),
             expected_frames: frames(),
             reinjected_frames: Mutex::new(Vec::new()),
@@ -210,10 +212,11 @@ struct FakeDuplexFactory {
 impl RoundTripDuplexFactory for FakeDuplexFactory {
     fn start(
         &self,
-        _snapshot: RuntimeSnapshot,
+        snapshot: RuntimeSnapshot,
         observer: Arc<dyn DuplexRuntimeObserver>,
     ) -> Result<Box<dyn ActiveDuplexRuntime>, RoundTripProcessError> {
         self.shared.action("duplex_start");
+        self.shared.started_snapshots.lock().unwrap().push(snapshot);
         *self.shared.observer.lock().unwrap() = Some(observer);
         Ok(Box::new(FakeDuplex {
             shared: Arc::clone(&self.shared),
@@ -816,6 +819,23 @@ fn dropped_or_corrupt_write_receipt_rejects_exact_pcm_proof() {
             "stop_writes",
         );
     }
+}
+
+#[test]
+fn round_trip_enables_both_directions_without_mutating_store() {
+    let shared = Shared::new(Scenario::Happy);
+    let (store, gate, controller) = controller(Arc::clone(&shared), Duration::from_secs(2));
+    assert!(!store.snapshot().directions[0].enabled);
+
+    RoundTripController::start(&controller).unwrap();
+    let snapshot = wait_for_checkpoint(&store, RoundTripCheckpoint::Completed);
+    wait_for_gate(&gate, AudioOperationState::Idle);
+
+    assert!(!snapshot.directions[0].enabled);
+    assert!(snapshot.directions[1].enabled);
+    let captured = shared.started_snapshots.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].directions.iter().all(|d| d.enabled));
 }
 
 #[test]

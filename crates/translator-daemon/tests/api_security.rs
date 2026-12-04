@@ -1978,3 +1978,134 @@ async fn channel_toggle_and_audio_mix_apply_effective_bypass_without_mutating_sl
         ]
     );
 }
+
+#[tokio::test]
+async fn patch_direction_reconfigure_failure_and_stop_not_running_sync_effective_audio_mix() {
+    struct ReconfigureFailingController {
+        store: RuntimeStore,
+    }
+
+    impl TranslationController for ReconfigureFailingController {
+        fn start(&self, _snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+            self.store.set_translation_running(true);
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), ControlFailure> {
+            self.store.set_translation_running(false);
+            Err(ControlFailure {
+                status: StatusCode::CONFLICT,
+                code: "translation_not_running",
+            })
+        }
+
+        fn reconfigure(&self, _snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+            self.store.set_translation_running(false);
+            Err(ControlFailure {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "provider_unavailable",
+            })
+        }
+    }
+
+    struct RecordingManualRoutes {
+        loopback_refreshes: AtomicUsize,
+    }
+
+    impl ManualRouteController for RecordingManualRoutes {
+        fn reconcile(&self, _stream_id: u32) -> Result<RoutingState, RoutingSafeError> {
+            Ok(RoutingState {
+                candidates: Vec::new(),
+                source_outputs: Vec::new(),
+                conflicting_stream_ids: Vec::new(),
+                active_route: None,
+                resolution: RouteResolution::NoCandidate,
+            })
+        }
+
+        fn refresh_original_loopbacks(&self, _store: &RuntimeStore) {
+            self.loopback_refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct RecordingAudioMixController {
+        applied: Mutex<Vec<AudioMixState>>,
+    }
+
+    impl AudioMixController for RecordingAudioMixController {
+        fn apply(&self, volumes: AudioMixState) -> Result<(), ControlFailure> {
+            self.applied.lock().unwrap().push(volumes);
+            Ok(())
+        }
+    }
+
+    let store = RuntimeStore::default();
+    store.set_translation_running(true);
+    let manual_routes = Arc::new(RecordingManualRoutes {
+        loopback_refreshes: AtomicUsize::new(0),
+    });
+    let audio_mix = Arc::new(RecordingAudioMixController {
+        applied: Mutex::new(Vec::new()),
+    });
+    let controller = Arc::new(ReconfigureFailingController {
+        store: store.clone(),
+    });
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            manual_routes: Some(manual_routes.clone()),
+            audio_mix: Some(audio_mix.clone()),
+            translation: Some(controller),
+            ..ApiControllers::default()
+        },
+    );
+
+    let patch_resp = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"microphone","enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        patch_resp,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+        "provider_unavailable",
+    )
+    .await;
+
+    let stop_resp = router
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/stop",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        stop_resp,
+        StatusCode::CONFLICT,
+        "Conflict",
+        "translation_not_running",
+    )
+    .await;
+
+    let expected_bypass = AudioMixState {
+        microphone_original_percent: 100,
+        microphone_translation_percent: 0,
+        speaker_original_percent: 100,
+        speaker_translation_percent: 0,
+    };
+    assert_eq!(manual_routes.loopback_refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *audio_mix.applied.lock().unwrap(),
+        vec![expected_bypass, expected_bypass]
+    );
+}

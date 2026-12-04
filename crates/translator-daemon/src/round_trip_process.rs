@@ -332,7 +332,8 @@ async fn run_round_trip(
             .and_then(|devices| devices.sink.selected.as_ref())
             .map(|sink| sink.name.clone())
             .ok_or(RoundTripProcessError::Audio)?;
-        resources.duplex = Some(duplex_factory.start(snapshot, observer.clone())?);
+        resources.duplex =
+            Some(duplex_factory.start(snapshot.for_round_trip_self_test(), observer.clone())?);
         resources.audio = Some(audio_factory.create(session_id, &physical_sink)?);
         execute_round_trip(
             session_id,

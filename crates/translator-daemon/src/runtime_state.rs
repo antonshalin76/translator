@@ -71,6 +71,13 @@ impl RuntimeSnapshot {
             speaker_translation_percent,
         }
     }
+
+    pub(crate) fn for_round_trip_self_test(mut self) -> Self {
+        for direction in &mut self.directions {
+            direction.enabled = true;
+        }
+        self
+    }
 }
 
 impl Default for RuntimeSnapshot {
