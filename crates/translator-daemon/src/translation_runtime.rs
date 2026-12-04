@@ -1331,6 +1331,13 @@ async fn run_process_duplex(
                 } else {
                     current_launch.speaker.clone()
                 };
+                if current_launch.bypass_only() {
+                    if !mic_clean || !spk_clean {
+                        let _ = supervisor.shutdown().await;
+                    }
+                    let _ = req.reply_tx.send(Ok(()));
+                    continue;
+                }
                 if !mic_clean || !spk_clean || !supervisor.is_ready() {
                     if keep_mic {
                         let _ = stop_direction_slot(&mut mic_slot, &mut supervisor).await;
@@ -1857,6 +1864,15 @@ impl PlaybackSink for LazyPulsePlayback {
     }
 }
 
+fn advance_playout_horizon(
+    playout_until: tokio::time::Instant,
+    format: StreamPcmFormat,
+) -> tokio::time::Instant {
+    let frame_dur = Duration::from_millis(u64::from(format.frame_duration_ms()));
+    let now = tokio::time::Instant::now();
+    playout_until.max(now) + frame_dur
+}
+
 async fn drive_playback_smoothing<W: PlaybackSink>(
     direction_id: AudioDirection,
     buffer: &PlaybackBuffer,
@@ -1866,6 +1882,7 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
     let mut streaming = false;
     let mut last_sample = 0_i16;
     let mut last_format = StreamPcmFormat::provider_output_default();
+    let mut playout_until = tokio::time::Instant::now();
 
     loop {
         if !streaming {
@@ -1879,6 +1896,7 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
             last_format = smoothed.format();
             last_sample = last_pcm_sample(smoothed.pcm());
             sink.write_frame(&smoothed).await?;
+            playout_until = advance_playout_horizon(playout_until, last_format);
             let _ = observe_playback_write::<()>(
                 Ok(()),
                 direction_id,
@@ -1890,12 +1908,16 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
             continue;
         }
 
-        match buffer.pop_next_timeout(PLAYBACK_IDLE_FADEOUT_DELAY).await {
+        let idle_wait = playout_until
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_add(PLAYBACK_IDLE_FADEOUT_DELAY);
+        match buffer.pop_next_timeout(idle_wait).await {
             PlaybackPop::Closed => return Ok(()),
             PlaybackPop::Frame(frame, metadata) => {
                 last_format = frame.format();
                 last_sample = last_pcm_sample(frame.pcm());
                 sink.write_frame(&frame).await?;
+                playout_until = advance_playout_horizon(playout_until, last_format);
                 let _ = observe_playback_write::<()>(
                     Ok(()),
                     direction_id,
@@ -1917,6 +1939,7 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
                             last_format = smoothed.format();
                             last_sample = last_pcm_sample(smoothed.pcm());
                             sink.write_frame(&smoothed).await?;
+                            playout_until = advance_playout_horizon(playout_until, last_format);
                             let _ = observe_playback_write::<()>(
                                 Ok(()),
                                 direction_id,
@@ -2001,6 +2024,26 @@ where
     }
 }
 
+async fn teardown_direction_stop(
+    playback_buffer: &PlaybackBuffer,
+    playback_task: &mut Option<tokio::task::JoinHandle<()>>,
+    direction: &mut PreparedDirection,
+    generation_only: bool,
+) -> Result<DirectionExit, DuplexRuntimeError> {
+    playback_buffer.close();
+    if let Some(task) = playback_task.take() {
+        let _ = task.await;
+    }
+    if generation_only {
+        close_direction(direction, CloseRequestReason::ProviderSwitch)
+            .await
+            .map(|()| DirectionExit::RestartRequired)
+    } else {
+        let _ = close_direction(direction, CloseRequestReason::DaemonShutdown).await;
+        Ok(DirectionExit::Stopped)
+    }
+}
+
 async fn run_direction(
     mut direction: PreparedDirection,
     mut stop: watch::Receiver<bool>,
@@ -2037,22 +2080,25 @@ async fn run_direction(
         {
             SendOutcome::Sent => {}
             SendOutcome::Stopped => {
-                playback_buffer.close();
-                if let Some(task) = playback_task.take() {
-                    let _ = task.await;
-                }
-                let _ = close_direction(&mut direction, CloseRequestReason::DaemonShutdown).await;
-                initial_exit = Some(Ok(DirectionExit::Stopped));
+                initial_exit = Some(
+                    teardown_direction_stop(
+                        &playback_buffer,
+                        &mut playback_task,
+                        &mut direction,
+                        false,
+                    )
+                    .await,
+                );
             }
             SendOutcome::GenerationStopped => {
-                playback_buffer.close();
-                if let Some(task) = playback_task.take() {
-                    let _ = task.await;
-                }
                 initial_exit = Some(
-                    close_direction(&mut direction, CloseRequestReason::ProviderSwitch)
-                        .await
-                        .map(|()| DirectionExit::RestartRequired),
+                    teardown_direction_stop(
+                        &playback_buffer,
+                        &mut playback_task,
+                        &mut direction,
+                        true,
+                    )
+                    .await,
                 );
             }
             SendOutcome::Failed => {
@@ -2072,28 +2118,22 @@ async fn run_direction(
             tokio::select! {
                 biased;
                 _ = wait_for_stop(&mut stop) => {
-                    playback_buffer.close();
-                    if let Some(task) = playback_task.take() {
-                        let _ = task.await;
-                    }
-                    let _ = close_direction(
+                    break 'run_loop teardown_direction_stop(
+                        &playback_buffer,
+                        &mut playback_task,
                         &mut direction,
-                        CloseRequestReason::DaemonShutdown,
+                        false,
                     )
                     .await;
-                    break 'run_loop Ok(DirectionExit::Stopped);
                 }
                 _ = wait_for_stop(&mut generation_stop) => {
-                    playback_buffer.close();
-                    if let Some(task) = playback_task.take() {
-                        let _ = task.await;
-                    }
-                    break 'run_loop close_direction(
+                    break 'run_loop teardown_direction_stop(
+                        &playback_buffer,
+                        &mut playback_task,
                         &mut direction,
-                        CloseRequestReason::ProviderSwitch,
+                        true,
                     )
-                    .await
-                    .map(|()| DirectionExit::RestartRequired);
+                    .await;
                 }
                 playback_result = &mut playback_error_rx => {
                     match playback_result {
@@ -2116,28 +2156,22 @@ async fn run_direction(
                         {
                             SendOutcome::Sent => {}
                             SendOutcome::Stopped => {
-                                playback_buffer.close();
-                                if let Some(task) = playback_task.take() {
-                                    let _ = task.await;
-                                }
-                                let _ = close_direction(
+                                break 'run_loop teardown_direction_stop(
+                                    &playback_buffer,
+                                    &mut playback_task,
                                     &mut direction,
-                                    CloseRequestReason::DaemonShutdown,
+                                    false,
                                 )
                                 .await;
-                                break 'run_loop Ok(DirectionExit::Stopped);
                             }
                             SendOutcome::GenerationStopped => {
-                                playback_buffer.close();
-                                if let Some(task) = playback_task.take() {
-                                    let _ = task.await;
-                                }
-                                break 'run_loop close_direction(
+                                break 'run_loop teardown_direction_stop(
+                                    &playback_buffer,
+                                    &mut playback_task,
                                     &mut direction,
-                                    CloseRequestReason::ProviderSwitch,
+                                    true,
                                 )
-                                .await
-                                .map(|()| DirectionExit::RestartRequired);
+                                .await;
                             }
                             SendOutcome::Failed => {
                                 break 'run_loop Err(direction_runtime_error(
@@ -2287,28 +2321,22 @@ async fn run_direction(
                     {
                         SendOutcome::Sent => {}
                         SendOutcome::Stopped => {
-                            playback_buffer.close();
-                            if let Some(task) = playback_task.take() {
-                                let _ = task.await;
-                            }
-                            let _ = close_direction(
+                            break 'run_loop teardown_direction_stop(
+                                &playback_buffer,
+                                &mut playback_task,
                                 &mut direction,
-                                CloseRequestReason::DaemonShutdown,
+                                false,
                             )
                             .await;
-                            break 'run_loop Ok(DirectionExit::Stopped);
                         }
                         SendOutcome::GenerationStopped => {
-                            playback_buffer.close();
-                            if let Some(task) = playback_task.take() {
-                                let _ = task.await;
-                            }
-                            break 'run_loop close_direction(
+                            break 'run_loop teardown_direction_stop(
+                                &playback_buffer,
+                                &mut playback_task,
                                 &mut direction,
-                                CloseRequestReason::ProviderSwitch,
+                                true,
                             )
-                            .await
-                            .map(|()| DirectionExit::RestartRequired);
+                            .await;
                         }
                         SendOutcome::Failed => {
                             break 'run_loop Err(direction_runtime_error(
@@ -2997,9 +3025,12 @@ mod tests {
         assert_eq!(decode_samples(written.lock().unwrap()[0].pcm())[0], 0);
         assert_eq!(decode_samples(written.lock().unwrap()[1].pcm())[0], 8_000);
 
-        // 2. Idle pause past 140ms writes fade-out frame, then 2 silence flush frames before
-        // a new frame interrupts mid-tail-flush and fades in smoothly.
-        tokio::time::advance(PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1)).await;
+        // 2. Idle pause past remaining playout horizon (80ms) + 140ms writes fade-out frame,
+        // then 2 silence flush frames before a new frame interrupts mid-tail-flush and fades in smoothly.
+        tokio::time::advance(
+            Duration::from_millis(80) + PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1),
+        )
+        .await;
         tokio::task::yield_now().await;
         for _ in 0..2 {
             tokio::time::advance(PLAYBACK_TAIL_FLUSH_STEP + Duration::from_millis(1)).await;
@@ -3024,6 +3055,113 @@ mod tests {
             assert_eq!(decode_samples(frames[7].pcm())[120], 6_000);
         }
         assert_eq!(observer.events.lock().unwrap().len(), 5);
+
+        buffer.close();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_smoothing_does_not_fade_out_during_continuous_long_bursts() {
+        struct RecordingSink {
+            frames: Arc<Mutex<Vec<PcmFrame>>>,
+        }
+        impl PlaybackSink for RecordingSink {
+            async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), &'static str> {
+                self.frames.lock().unwrap().push(frame.clone());
+                Ok(())
+            }
+        }
+
+        let buffer = PlaybackBuffer::new(10_000);
+        let observer = Arc::new(RecordingObserver::default());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            frames: Arc::clone(&written),
+        };
+        let worker_buffer = buffer.clone();
+        let worker_observer = Arc::clone(&observer);
+        let task = tokio::spawn(async move {
+            drive_playback_smoothing(
+                AudioDirection::Speaker,
+                &worker_buffer,
+                &mut sink,
+                worker_observer.as_ref(),
+            )
+            .await
+        });
+
+        let uid = uuid::Uuid::new_v4();
+        let push_burst = |start_seq: u64, count: u64, sample: i16| {
+            for offset in 0..count {
+                let seq = start_seq + offset;
+                buffer.push_frame(
+                    pcm_frame_with_sample(seq, sample),
+                    QueuedPlaybackMetadata {
+                        utterance_id: uid,
+                        sequence: seq,
+                        provider_monotonic_ns: seq * 20_000_000,
+                        enqueued_monotonic_ns: seq * 20_000_000,
+                    },
+                );
+            }
+        };
+
+        // (a) Three consecutive 10-frame (200ms) bursts at t=0, t=200ms, t=400ms.
+        // Without playout_until tracking, the 140ms buffer-empty timer would have fired at t=140ms!
+        push_burst(0, 10, 8_000);
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 10);
+
+        tokio::time::advance(Duration::from_millis(199)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 10);
+
+        push_burst(10, 10, 7_000);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+
+        push_burst(20, 10, 6_000);
+        tokio::task::yield_now().await;
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 30);
+            assert_eq!(decode_samples(frames[10].pcm())[0], 7_000);
+            assert_eq!(decode_samples(frames[20].pcm())[0], 6_000);
+        }
+        assert_eq!(observer.events.lock().unwrap().len(), 30);
+
+        // (b) 20-frame (400ms) burst at t=600ms (queued playout ends around t=1000ms);
+        // continuation of 10 frames arrives at t=900ms (300ms later, still 100ms ahead of playout).
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        push_burst(30, 20, 5_000);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(written.lock().unwrap().len(), 50);
+
+        push_burst(50, 10, 4_000);
+        tokio::task::yield_now().await;
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 60);
+            assert_eq!(decode_samples(frames[50].pcm())[0], 4_000);
+        }
+        assert_eq!(observer.events.lock().unwrap().len(), 60);
+
+        // Only after full remaining playout (~300ms) + 140ms idle grace does fade-out emit.
+        tokio::time::advance(
+            Duration::from_millis(300) + PLAYBACK_IDLE_FADEOUT_DELAY + Duration::from_millis(1),
+        )
+        .await;
+        tokio::task::yield_now().await;
+        {
+            let frames = written.lock().unwrap();
+            assert_eq!(frames.len(), 61);
+            assert!(decode_samples(frames[60].pcm())[0] > 3_500);
+            assert_eq!(decode_samples(frames[60].pcm())[120], 0);
+        }
 
         buffer.close();
         task.await.unwrap().unwrap();
