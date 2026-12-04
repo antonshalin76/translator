@@ -2684,3 +2684,38 @@ fn recycled_stream_id_restores_siblings_and_dead_active_manual_switch_skips_dead
     assert_eq!(active_c.original_sink_name, "alsa_output.first");
     runner_c.assert_drained();
 }
+
+#[test]
+fn same_app_manual_switch_restores_unchosen_sibling_on_remote_in() {
+    let initial = serde_json::json!([stream(
+        11,
+        55,
+        "Google Chrome",
+        "chrome",
+        "music",
+        "YouTube"
+    )]);
+    let switch_with_sibling = serde_json::json!([
+        stream(11, 900, "Google Chrome", "chrome", "music", "YouTube"),
+        stream(12, 900, "Google Chrome", "chrome", "music", "Other Tab"),
+        stream(13, 66, "Google Chrome", "chrome", "communication", "Meet")
+    ]);
+
+    let mut expected = discovery(initial);
+    expected.push(move_stream(11, REMOTE_IN_SINK));
+    expected.extend(discovery(switch_with_sibling));
+    expected.push(move_stream(11, "alsa_output.first"));
+    expected.push(move_stream(12, "alsa_output.first"));
+    expected.push(move_stream(13, REMOTE_IN_SINK));
+
+    let runner = FakeRunner::new(expected);
+    let mut watcher = PulseRoutingWatcher::new(runner.clone(), RoutingProfile::Production);
+
+    watcher.reconcile(Some(11)).unwrap();
+    let switched = watcher.reconcile(Some(13)).unwrap();
+    let active = switched.active_route.unwrap();
+    assert_eq!(active.stream_id, 13);
+    assert_eq!(active.original_sink_id, 66);
+    assert_eq!(active.original_sink_name, "alsa_output.second");
+    runner.assert_drained();
+}

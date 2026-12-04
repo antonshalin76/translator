@@ -100,10 +100,10 @@ where
             if sink_input_matches_volume(&input, target_percent) {
                 continue;
             }
+            self.set_sink_input_volume(input.index, target_percent)?;
             if input.mute {
                 self.set_sink_input_mute(input.index, false)?;
             }
-            self.set_sink_input_volume(input.index, target_percent)?;
             updated_targets.push(target);
         }
 

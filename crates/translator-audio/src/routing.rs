@@ -545,9 +545,7 @@ where
             if active_still_live && self.restore_route(&active).is_err() {
                 return Err(RoutingError::new(RoutingErrorCode::RestoreFailed));
             }
-            if active.route_method == RouteMethod::PulseMove
-                && active.stable_app_key != candidate.stable_app_key
-            {
+            if active.route_method == RouteMethod::PulseMove {
                 for sibling in candidates.iter().filter(|sibling| {
                     sibling.stream_id != active.stream_id
                         && sibling.stream_id != candidate.stream_id
