@@ -7,15 +7,23 @@ from collections import deque
 import signal
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import cv2
 import numpy as np
 
 from face_tracker import DEFAULT_LANDMARKER_PATH, LandmarkFaceTracker
 from ipc_client import VideoIpcClient
-from muse_engine import DEFAULT_MODELS_DIR, MuseTalkEngine, configure_video_cache_env
 from timing import FrameRingBuffer, PcmTimelineBuffer, SlewedDelayClock
+
+if TYPE_CHECKING:
+    from muse_engine import MuseTalkEngine
+
+
+def _default_engine_factory() -> "MuseTalkEngine":
+    from muse_engine import DEFAULT_MODELS_DIR, MuseTalkEngine
+
+    return MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30)
 
 DEFAULT_PROFILES: tuple[tuple[int, int, int], ...] = (
     (1280, 720, 30),
@@ -123,9 +131,7 @@ class CameraPipeline:
         self._tracker_factory = tracker_factory or (
             lambda: LandmarkFaceTracker(model_path=DEFAULT_LANDMARKER_PATH, detect_every=3)
         )
-        self._engine_factory = engine_factory or (
-            lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30)
-        )
+        self._engine_factory = engine_factory or _default_engine_factory
         self._engine: MuseTalkEngine | None = None
         self._was_lipsync = False
 
@@ -203,9 +209,6 @@ def _open_v4l2_capture(device: str) -> cv2.VideoCapture:
 
 
 def run_worker(socket_path: str, token_file: str) -> int:
-    import pyvirtualcam
-
-    configure_video_cache_env()
     stop_event = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
@@ -224,6 +227,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
     reset_ref_event = threading.Event()
 
     try:
+        import pyvirtualcam
+
         # Wait briefly for initial CTRL_JSON before opening devices
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not ipc.state().camera_enabled and not stop_event.is_set():
@@ -234,6 +239,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
         def capture_loop() -> None:
             cap: cv2.VideoCapture | None = None
             active_camera_dev = initial_camera_dev
+            last_retry_at = 0.0
             try:
                 cap = _open_v4l2_capture(active_camera_dev)
                 if not cap.isOpened():
@@ -256,6 +262,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         reset_ref_event.set()
                         cap = _open_v4l2_capture(desired_dev)
                         active_camera_dev = desired_dev
+                        last_retry_at = time.monotonic()
                         if cap.isOpened():
                             capture_error.clear()
                         else:
@@ -267,6 +274,13 @@ def run_worker(socket_path: str, token_file: str) -> int:
                                 error_code="camera_open_failed",
                             )
                     if not cap.isOpened():
+                        now_m = time.monotonic()
+                        if (now_m - last_retry_at) >= 1.0:
+                            last_retry_at = now_m
+                            cap.release()
+                            cap = _open_v4l2_capture(active_camera_dev)
+                            if cap.isOpened():
+                                capture_error.clear()
                         time.sleep(0.05)
                         continue
                     ok, frame = cap.read()
@@ -312,7 +326,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
             tracker_factory=lambda: LandmarkFaceTracker(
                 model_path=DEFAULT_LANDMARKER_PATH, detect_every=3
             ),
-            engine_factory=lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30),
+            engine_factory=_default_engine_factory,
         )
         profile_ctrl = AdaptiveProfileController()
         pacer = SynthPacer(native_fps=30)
@@ -398,14 +412,22 @@ def run_worker(socket_path: str, token_file: str) -> int:
                     cam.send(send_frame)
 
                 now_mono = time.monotonic()
-                if not capture_error.is_set() and (now_mono - last_tel_at) >= 1.0:
+                if (now_mono - last_tel_at) >= 1.0:
                     last_tel_at = now_mono
-                    ipc.send_telemetry(
-                        worker="camera",
-                        state="running",
-                        active_fps=fps,
-                        active_resolution=f"{width}x{height}",
-                    )
+                    if capture_error.is_set():
+                        ipc.send_telemetry(
+                            worker="camera",
+                            state="error",
+                            active_fps=0,
+                            error_code="camera_open_failed",
+                        )
+                    else:
+                        ipc.send_telemetry(
+                            worker="camera",
+                            state="running",
+                            active_fps=fps,
+                            active_resolution=f"{width}x{height}",
+                        )
                 cam.sleep_until_next_frame()
     except Exception:
         errored = True

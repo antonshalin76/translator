@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -224,6 +225,22 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         self.assertEqual(sum(1 for t in ticks_ns if pacer.should_synthesize(t, 25)), 25)
         pacer.reset()
         self.assertEqual(sum(1 for t in ticks_ns if pacer.should_synthesize(t, 20)), 20)
+
+    def test_camera_worker_import_does_not_load_torch_or_muse_engine(self) -> None:
+        probe = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(VIDEO_DIR)!r})\n"
+            "import camera_worker\n"
+            "assert 'torch' not in sys.modules, 'torch must remain lazy until lip-sync'\n"
+            "assert 'muse_engine' not in sys.modules, 'muse_engine must remain lazy until lip-sync'\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
 
 if __name__ == "__main__":

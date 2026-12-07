@@ -183,9 +183,16 @@ def _draw_sync_pill(frame: np.ndarray, delay_ms: float, label: str) -> np.ndarra
     return canvas
 
 
-def run_worker(socket_path: str, token_file: str) -> int:
-    import mss
+def _open_monitor_v4l2(device: str) -> cv2.VideoCapture:
+    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    return cap
 
+
+def run_worker(socket_path: str, token_file: str) -> int:
     stop_event = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
@@ -207,16 +214,20 @@ def run_worker(socket_path: str, token_file: str) -> int:
     capture_failed = threading.Event()
 
     def capture_loop() -> None:
-        sct = mss.mss()
+        sct = None
         v4l2_cap: cv2.VideoCapture | None = None
         active_raw: str | None = None
         cached_auto_source: str | None = None
         last_auto_probe = 0.0
+        last_v4l2_retry = 0.0
         spec: MonitorSourceSpec | None = None
         cached_geom: tuple[int, int, int, int] | None = None
         last_geom_check = 0.0
 
         try:
+            import mss
+
+            sct = mss.mss()
             while not stop_event.is_set():
                 loop_t0 = time.monotonic()
                 explicit = ipc.state().monitor_source
@@ -240,11 +251,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
                     except ValueError:
                         spec = parse_monitor_source("region:0,0,1280,720")
                     if spec.kind == "v4l2" and spec.device is not None:
-                        v4l2_cap = cv2.VideoCapture(spec.device, cv2.CAP_V4L2)
-                        v4l2_cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                        v4l2_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-                        v4l2_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-                        v4l2_cap.set(cv2.CAP_PROP_FPS, 30)
+                        v4l2_cap = _open_monitor_v4l2(spec.device)
+                        last_v4l2_retry = loop_t0
                         if v4l2_cap.isOpened():
                             v4l2_error.clear()
                         else:
@@ -263,6 +271,13 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 frame_bgr: np.ndarray | None = None
                 if spec.kind == "v4l2" and v4l2_cap is not None:
                     if not v4l2_cap.isOpened():
+                        now_m = time.monotonic()
+                        if spec.device is not None and (now_m - last_v4l2_retry) >= 1.0:
+                            last_v4l2_retry = now_m
+                            v4l2_cap.release()
+                            v4l2_cap = _open_monitor_v4l2(spec.device)
+                            if v4l2_cap.isOpened():
+                                v4l2_error.clear()
                         time.sleep(0.05)
                         continue
                     ok, cap_frame = v4l2_cap.read()
@@ -303,7 +318,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
         finally:
             if v4l2_cap is not None:
                 v4l2_cap.release()
-            sct.close()
+            if sct is not None:
+                sct.close()
 
     cap_thread = threading.Thread(target=capture_loop, name="monitor-capture", daemon=True)
     cap_thread.start()
@@ -342,9 +358,16 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 break
 
             now_m = time.monotonic()
-            if not v4l2_error.is_set() and (now_m - last_tel_at) >= 1.0:
+            if (now_m - last_tel_at) >= 1.0:
                 last_tel_at = now_m
-                ipc.send_telemetry(worker="monitor", state="running")
+                if v4l2_error.is_set():
+                    ipc.send_telemetry(
+                        worker="monitor",
+                        state="error",
+                        error_code="monitor_v4l2_open_failed",
+                    )
+                else:
+                    ipc.send_telemetry(worker="monitor", state="running")
     except Exception:
         errored = True
         ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_window_failed")

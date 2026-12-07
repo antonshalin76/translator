@@ -717,7 +717,10 @@ impl VideoController for VideoProcessSupervisor {
             code: "video_picker_failed",
         })?;
         if !output.status.success() {
-            return Ok(None);
+            return Err(ControlFailure {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "video_picker_failed",
+            });
         }
         let parsed: RegionPickerResult =
             serde_json::from_slice(&output.stdout).map_err(|_| ControlFailure {
@@ -1016,5 +1019,31 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
             super::resolve_video_cache_root(None, None, temp.path()),
             temp.path().join("translator").join("video-cache")
         );
+    }
+
+    #[test]
+    fn pick_monitor_region_fails_closed_when_picker_exits_nonzero() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fake_py = temp.path().join("fake-python");
+        std::fs::write(&fake_py, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+        std::fs::write(temp.path().join("region_picker.py"), "").unwrap();
+
+        let supervisor = super::VideoProcessSupervisor::new(
+            super::VideoSupervisorConfig {
+                socket_path: temp.path().join("video.sock"),
+                token_path: temp.path().join("control.token"),
+                video_root: temp.path().to_path_buf(),
+                python: fake_py,
+            },
+            RuntimeStore::default(),
+        );
+        let err = supervisor.pick_monitor_region().unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code, "video_picker_failed");
     }
 }
