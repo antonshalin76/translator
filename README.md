@@ -33,17 +33,22 @@ The daemon owns audio routing and device selection. The Python sidecar owns Gemi
 - Ubuntu 24.04 (or comparable Linux desktop) with PipeWire and PulseAudio compatibility (`pactl`, `pw-link`, `wpctl`).
 - Rust 1.88+, Python 3.12 with `uv`, Bun, and `protobuf-compiler`.
 - Google AI Studio / Gemini API key configured in `.env` (`GEMINI_API_KEY=...`).
+- Optional video channel: `v4l2loopback-dkms`, `v4l-utils`, `x11-utils`, and an NVIDIA CUDA GPU for MuseTalk 1.5 lip-sync.
 
 ## Development & Validation
 
+Clone the repository and run from the repository root:
+
 ```bash
-cd /home/anton/Source/translator
+git clone https://github.com/antonshalin76/translator.git
+cd translator
+cp .env.example .env  # set GEMINI_API_KEY=...
 
 cargo fmt --all -- --check
 RUST_TEST_THREADS=1 cargo test --workspace
 
 (cd sidecar && uv sync --locked --all-groups && uv run pytest -v)
-video/.venv/bin/python -m unittest discover -s video/tests -v
+(cd video && uv sync --locked && uv run python -m unittest discover -s tests -v)
 (cd apps/translator-ui && bun install --frozen-lockfile && bun test src/*.test.ts && bun run build)
 
 PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest \
@@ -60,8 +65,9 @@ PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest \
 
 ## Desktop Service
 
+Run from the repository root:
+
 ```bash
-cd /home/anton/Source/translator
 cargo build --release -p translator-daemon
 (cd apps/translator-ui && bun run build)
 cargo build --release -p translator-ui --features custom-protocol
