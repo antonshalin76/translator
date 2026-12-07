@@ -21,7 +21,8 @@ use translator_daemon::{
     AudioOperationState, ControlToken, DebugCaptureLimits, DebugCaptureStore, DuplexRuntimeHandle,
     ManualRouteController, ProcessDuplexConfig, ProcessDuplexRunner, RoundTripController,
     RoundTripProcessRunner, RoundTripRuntimeHandle, RuntimeLease, RuntimeSnapshot, RuntimeStore,
-    TranslationController, build_router_with_controllers, validate_listen_address,
+    TranslationController, VideoController, VideoFeedServer, VideoProcessSupervisor,
+    VideoSupervisorConfig, build_router_with_controllers, validate_listen_address,
 };
 
 const SPEAKER_ORIGINAL_LOOPBACK: &str = "loopback-speaker-original";
@@ -760,6 +761,18 @@ async fn main() -> ExitCode {
             operation_gate.clone(),
         ))
     });
+    let mut video_server = None;
+    let video_supervisor = VideoSupervisorConfig::from_runtime(lease.token_path()).map(|cfg| {
+        match VideoFeedServer::bind(cfg.socket_path.clone(), token.clone(), store.clone()) {
+            Ok(server) => {
+                video_server = Some(server);
+            }
+            Err(error) => {
+                tracing::warn!(event = "video_ipc_bind_failed", error = %error);
+            }
+        }
+        Arc::new(VideoProcessSupervisor::new(cfg, store.clone()))
+    });
     let router = build_router_with_controllers(
         store.clone(),
         token,
@@ -773,6 +786,9 @@ async fn main() -> ExitCode {
             round_trip: round_trip
                 .as_ref()
                 .map(|controller| controller.clone() as Arc<dyn RoundTripController>),
+            video: video_supervisor
+                .as_ref()
+                .map(|controller| controller.clone() as Arc<dyn VideoController>),
         },
     );
     tracing::info!(
@@ -830,6 +846,12 @@ async fn main() -> ExitCode {
     }
     store.set_translation_running(false);
     let _ = store.set_debug_capture_enabled(false);
+    if let Some(supervisor) = video_supervisor.as_ref() {
+        supervisor.stop_all();
+    }
+    if let Some(server) = video_server.take() {
+        server.shutdown().await;
+    }
     if let Err(error) = manual_routes.restore() {
         tracing::error!(event = "route_restore_failed", code = ?error.code);
     }

@@ -14,6 +14,9 @@ const DEFAULT_DAEMON_BASE_URL: &str = "http://127.0.0.1:47681";
 const RUNTIME_DIRECTORY: &str = "translator";
 const TOKEN_FILE: &str = "control.token";
 const FAST_REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
+const VIDEO_PATCH_TIMEOUT: Duration = Duration::from_secs(10);
+const VIDEO_SOURCES_TIMEOUT: Duration = Duration::from_secs(3);
+const VIDEO_PICK_REGION_TIMEOUT: Duration = Duration::from_secs(65);
 const TRANSLATION_START_TIMEOUT: Duration = Duration::from_secs(135);
 const TRANSLATION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const TRAY_ID: &str = "translator-control";
@@ -35,6 +38,9 @@ enum DaemonCommand {
     PatchDebugCapture,
     PatchDirection,
     PatchAudioMix,
+    PatchVideo,
+    VideoSources,
+    PickMonitorRegion,
     ManualRouteOverride,
     RoundTripStatus,
     StartRoundTrip,
@@ -87,6 +93,9 @@ fn main() {
             translator_set_debug_capture,
             translator_set_direction,
             translator_set_audio_mix,
+            translator_set_video,
+            translator_video_sources,
+            translator_pick_monitor_region,
             translator_select_route,
             translator_round_trip_status,
             translator_start_round_trip,
@@ -204,6 +213,55 @@ fn translator_select_route(app: AppHandle, stream_id: u32) -> Result<Value, UiEr
 }
 
 #[tauri::command]
+fn translator_set_video(
+    app: AppHandle,
+    camera_enabled: Option<bool>,
+    lipsync_enabled: Option<bool>,
+    camera_device: Option<String>,
+    virtual_camera_device: Option<String>,
+    monitor_enabled: Option<bool>,
+    monitor_source: Option<String>,
+    clear_monitor_source: Option<bool>,
+) -> Result<Value, UiError> {
+    let mut payload = serde_json::Map::new();
+    if let Some(val) = camera_enabled {
+        payload.insert("camera_enabled".to_owned(), Value::Bool(val));
+    }
+    if let Some(val) = lipsync_enabled {
+        payload.insert("lipsync_enabled".to_owned(), Value::Bool(val));
+    }
+    if let Some(val) = camera_device {
+        payload.insert("camera_device".to_owned(), Value::String(val));
+    }
+    if let Some(val) = virtual_camera_device {
+        payload.insert("virtual_camera_device".to_owned(), Value::String(val));
+    }
+    if let Some(val) = monitor_enabled {
+        payload.insert("monitor_enabled".to_owned(), Value::Bool(val));
+    }
+    if clear_monitor_source == Some(true) {
+        payload.insert("monitor_source".to_owned(), Value::Null);
+    } else if let Some(val) = monitor_source {
+        payload.insert("monitor_source".to_owned(), Value::String(val));
+    }
+    daemon_request_from_webview(
+        &app,
+        DaemonCommand::PatchVideo,
+        Some(Value::Object(payload)),
+    )
+}
+
+#[tauri::command]
+fn translator_video_sources() -> Result<Value, UiError> {
+    daemon_request(DaemonCommand::VideoSources, None)
+}
+
+#[tauri::command]
+fn translator_pick_monitor_region(app: AppHandle) -> Result<Value, UiError> {
+    daemon_request_from_webview(&app, DaemonCommand::PickMonitorRegion, Some(json!({})))
+}
+
+#[tauri::command]
 fn translator_round_trip_status() -> Result<Value, UiError> {
     daemon_request(DaemonCommand::RoundTripStatus, None)
 }
@@ -246,11 +304,15 @@ struct TrayMenuState {
     debug_capture_enabled: bool,
     microphone: TrayDirectionState,
     speaker: TrayDirectionState,
+    camera_enabled: bool,
+    lipsync_enabled: bool,
+    monitor_enabled: bool,
 }
 
 impl TrayMenuState {
     fn from_snapshot(snapshot: Option<&Value>) -> Self {
         let snapshot = snapshot.unwrap_or(&Value::Null);
+        let video = snapshot.get("video").unwrap_or(&Value::Null);
         Self {
             translation_running: bool_field(snapshot, "translation_running", false),
             round_trip_active: round_trip_active(snapshot),
@@ -258,6 +320,9 @@ impl TrayMenuState {
             debug_capture_enabled: bool_field(snapshot, "debug_capture_enabled", false),
             microphone: direction_state(snapshot, "microphone", "en"),
             speaker: direction_state(snapshot, "speaker", "ru"),
+            camera_enabled: bool_field(video, "camera_enabled", false),
+            lipsync_enabled: bool_field(video, "lipsync_enabled", false),
+            monitor_enabled: bool_field(video, "monitor_enabled", false),
         }
     }
 
@@ -289,6 +354,9 @@ impl TrayMenuState {
             "speaker_target_en" => {
                 self.direction_target_item(&self.speaker, channel_controls_enabled, "en")
             }
+            "video_camera_toggle" => TrayItemState::new(true, self.camera_enabled),
+            "video_lipsync_toggle" => TrayItemState::new(true, self.lipsync_enabled),
+            "video_monitor_toggle" => TrayItemState::new(true, self.monitor_enabled),
             _ => TrayItemState::new(true, false),
         }
     }
@@ -403,10 +471,29 @@ where
         "Speaker -> EN",
         state.item("speaker_target_en"),
     )?;
+    let video_camera = tray_check_item(
+        manager,
+        "video_camera_toggle",
+        "Video Camera",
+        state.item("video_camera_toggle"),
+    )?;
+    let video_lipsync = tray_check_item(
+        manager,
+        "video_lipsync_toggle",
+        "Lip-Sync",
+        state.item("video_lipsync_toggle"),
+    )?;
+    let video_monitor = tray_check_item(
+        manager,
+        "video_monitor_toggle",
+        "Sync Monitor",
+        state.item("video_monitor_toggle"),
+    )?;
     let quit = MenuItem::with_id(manager, "quit", "Quit", true, None::<&str>)?;
     let sep_runtime = PredefinedMenuItem::separator(manager)?;
     let sep_debug = PredefinedMenuItem::separator(manager)?;
     let sep_channels = PredefinedMenuItem::separator(manager)?;
+    let sep_video = PredefinedMenuItem::separator(manager)?;
     let sep_quit = PredefinedMenuItem::separator(manager)?;
 
     Menu::with_items(
@@ -428,6 +515,10 @@ where
             &mic_target_ru,
             &speaker_target_ru,
             &speaker_target_en,
+            &sep_video,
+            &video_camera,
+            &video_lipsync,
+            &video_monitor,
             &sep_quit,
             &quit,
         ],
@@ -489,6 +580,9 @@ fn handle_tray_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         "mic_target_ru" => set_direction_target_from_tray("microphone", "ru"),
         "speaker_target_ru" => set_direction_target_from_tray("speaker", "ru"),
         "speaker_target_en" => set_direction_target_from_tray("speaker", "en"),
+        "video_camera_toggle" => toggle_video_flag_from_tray("camera_enabled"),
+        "video_lipsync_toggle" => toggle_video_flag_from_tray("lipsync_enabled"),
+        "video_monitor_toggle" => toggle_video_flag_from_tray("monitor_enabled"),
         "quit" => {
             let _ = daemon_request(
                 DaemonCommand::PatchDebugText,
@@ -533,6 +627,8 @@ fn webview_command_refreshes_tray(command: DaemonCommand) -> bool {
             | DaemonCommand::PatchDebugText
             | DaemonCommand::PatchDebugCapture
             | DaemonCommand::PatchDirection
+            | DaemonCommand::PatchVideo
+            | DaemonCommand::PickMonitorRegion
             | DaemonCommand::StartRoundTrip
             | DaemonCommand::StopRoundTrip
     )
@@ -650,6 +746,17 @@ fn toggle_debug_flag(field_name: &str, command: DaemonCommand) -> Result<Value, 
     daemon_request(command, Some(json!({ "enabled": !enabled })))
 }
 
+fn toggle_video_flag_from_tray(field_name: &str) -> Result<Value, UiError> {
+    let snapshot = daemon_request(DaemonCommand::Status, None)?;
+    let enabled = snapshot
+        .pointer(&format!("/video/{field_name}"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut patch = serde_json::Map::new();
+    patch.insert(field_name.to_owned(), Value::Bool(!enabled));
+    daemon_request(DaemonCommand::PatchVideo, Some(Value::Object(patch)))
+}
+
 fn daemon_request(command: DaemonCommand, body: Option<Value>) -> Result<Value, UiError> {
     let token = read_control_token()?;
     let base_url = daemon_base_url()?;
@@ -702,6 +809,9 @@ fn daemon_endpoint(command: DaemonCommand) -> (HttpMethod, &'static str) {
         DaemonCommand::PatchDebugCapture => (HttpMethod::Patch, "/v1/debug-capture"),
         DaemonCommand::PatchDirection => (HttpMethod::Patch, "/v1/directions"),
         DaemonCommand::PatchAudioMix => (HttpMethod::Patch, "/v1/audio-mix"),
+        DaemonCommand::PatchVideo => (HttpMethod::Patch, "/v1/video"),
+        DaemonCommand::VideoSources => (HttpMethod::Get, "/v1/video/sources"),
+        DaemonCommand::PickMonitorRegion => (HttpMethod::Post, "/v1/video/pick-region"),
         DaemonCommand::ManualRouteOverride => (HttpMethod::Post, "/v1/routes/manual-override"),
         DaemonCommand::RoundTripStatus => (HttpMethod::Get, "/v1/self-test/round-trip"),
         DaemonCommand::StartRoundTrip => (HttpMethod::Post, "/v1/self-test/round-trip/start"),
@@ -714,6 +824,9 @@ fn daemon_request_timeout(command: DaemonCommand) -> Duration {
         DaemonCommand::StartTranslation => TRANSLATION_START_TIMEOUT,
         DaemonCommand::StopTranslation => TRANSLATION_STOP_TIMEOUT,
         DaemonCommand::PatchDirection => TRANSLATION_STOP_TIMEOUT + TRANSLATION_START_TIMEOUT,
+        DaemonCommand::PatchVideo => VIDEO_PATCH_TIMEOUT,
+        DaemonCommand::VideoSources => VIDEO_SOURCES_TIMEOUT,
+        DaemonCommand::PickMonitorRegion => VIDEO_PICK_REGION_TIMEOUT,
         _ => FAST_REQUEST_TIMEOUT,
     }
 }
@@ -798,6 +911,13 @@ fn problem_code(body: &str) -> Option<&'static str> {
         "audio_mix_apply_failed" => Some("audio_mix_apply_failed"),
         "audio_mix_controller_failed" => Some("audio_mix_controller_failed"),
         "invalid_audio_mix_volume" => Some("invalid_audio_mix_volume"),
+        "invalid_video_device" => Some("invalid_video_device"),
+        "invalid_video_coupling" => Some("invalid_video_coupling"),
+        "invalid_monitor_source" => Some("invalid_monitor_source"),
+        "video_worker_unavailable" => Some("video_worker_unavailable"),
+        "video_worker_spawn_failed" => Some("video_worker_spawn_failed"),
+        "video_picker_timeout" => Some("video_picker_timeout"),
+        "video_picker_unavailable" => Some("video_picker_unavailable"),
         "self_test_unavailable" => Some("self_test_unavailable"),
         "self_test_controller_failed" => Some("self_test_controller_failed"),
         "debug_capture_unavailable" => Some("debug_capture_unavailable"),
@@ -840,6 +960,26 @@ mod tests {
             daemon_endpoint(DaemonCommand::PatchAudioMix),
             (HttpMethod::Patch, "/v1/audio-mix")
         );
+    }
+
+    #[test]
+    fn daemon_endpoint_maps_video_commands_and_timeouts() {
+        assert_eq!(
+            daemon_endpoint(DaemonCommand::PatchVideo),
+            (HttpMethod::Patch, "/v1/video")
+        );
+        assert_eq!(
+            daemon_endpoint(DaemonCommand::VideoSources),
+            (HttpMethod::Get, "/v1/video/sources")
+        );
+        assert_eq!(
+            daemon_endpoint(DaemonCommand::PickMonitorRegion),
+            (HttpMethod::Post, "/v1/video/pick-region")
+        );
+        assert!(
+            daemon_request_timeout(DaemonCommand::PickMonitorRegion) >= Duration::from_secs(60)
+        );
+        assert!(daemon_request_timeout(DaemonCommand::PatchVideo) >= Duration::from_secs(5));
     }
 
     #[test]
@@ -931,6 +1071,8 @@ mod tests {
             DaemonCommand::PatchDebugText,
             DaemonCommand::PatchDebugCapture,
             DaemonCommand::PatchDirection,
+            DaemonCommand::PatchVideo,
+            DaemonCommand::PickMonitorRegion,
             DaemonCommand::StartRoundTrip,
             DaemonCommand::StopRoundTrip,
         ] {

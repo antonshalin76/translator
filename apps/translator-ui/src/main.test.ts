@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import {
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
+  DEFAULT_VIDEO_STATE,
   DEFAULT_VOICE_CLONE_TTS_MODEL,
   type DebugTextSnapshot,
   type RuntimeSnapshot,
@@ -225,6 +226,7 @@ function makeSnapshot(overrides: Partial<RuntimeSnapshot> = {}): RuntimeSnapshot
     model_id: DEFAULT_GEMINI_MODEL_ID,
     audio_leaves_machine: true,
     audio_mix: { ...DEFAULT_AUDIO_MIX },
+    video: { ...DEFAULT_VIDEO_STATE },
     directions: [
       {
         direction_id: "microphone",
@@ -275,6 +277,49 @@ mock.module("@tauri-apps/api/core", () => ({
     }
     if (command === "translator_debug_text") {
       return structuredClone(currentDebugText);
+    }
+    if (command === "translator_video_sources") {
+      return {
+        cameras: [
+          { device: "/dev/video0", label: "Integrated Camera (/dev/video0)" },
+          { device: "/dev/video2", label: "USB Webcam (/dev/video2)" },
+        ],
+        monitor_sources: [
+          { id: "x11:0x2000003", kind: "window", label: "Zoom Meeting", width: 1280, height: 720 },
+        ],
+      };
+    }
+    if (command === "translator_set_video") {
+      const v = (currentSnapshot.video ??= { ...DEFAULT_VIDEO_STATE });
+      if (args?.cameraEnabled === false) {
+        v.camera_enabled = false;
+        v.lipsync_enabled = false;
+      } else if (typeof args?.cameraEnabled === "boolean") {
+        v.camera_enabled = args.cameraEnabled;
+      }
+      if (typeof args?.lipsyncEnabled === "boolean") {
+        v.lipsync_enabled = args.lipsyncEnabled;
+        if (args.lipsyncEnabled) {
+          v.camera_enabled = true;
+        }
+      }
+      if (typeof args?.cameraDevice === "string") {
+        v.camera_device = args.cameraDevice;
+      }
+      if (typeof args?.monitorEnabled === "boolean") {
+        v.monitor_enabled = args.monitorEnabled;
+      }
+      if (args?.clearMonitorSource === true) {
+        v.monitor_source = null;
+      } else if (typeof args?.monitorSource === "string") {
+        v.monitor_source = args.monitorSource;
+      }
+      return structuredClone(currentSnapshot);
+    }
+    if (command === "translator_pick_monitor_region") {
+      const v = (currentSnapshot.video ??= { ...DEFAULT_VIDEO_STATE });
+      v.monitor_source = "region:50,60,800,450";
+      return structuredClone(currentSnapshot);
     }
     if (command === "translator_set_direction") {
       const directionId = args?.directionId;
@@ -552,7 +597,7 @@ describe("DOM control stability across status polls", () => {
       (el) => el.tagName === "select" && el.getAttribute("data-control") === "target-language",
     );
     const micCheckboxes = micPanel.findAll((el) => el.tagName === "input" && el.type === "checkbox");
-    expect(micCheckboxes.length).toBe(3);
+    expect(micCheckboxes.length).toBe(5);
     const micEnabledCheckbox = micCheckboxes[0]!;
     const micEchoCheckbox = micCheckboxes[1]!;
     const micVoiceCloneCheckbox = micPanel.findOne(
@@ -756,5 +801,54 @@ describe("DOM control stability across status polls", () => {
     ).toBe(true);
     expect(micOrigSlider.value).toBe("0");
     expect(micOrigValueNode.textContent).toBe("0%");
+  });
+
+  test("microphone and speaker cards expose coupled video camera, lipsync, and monitor controls", async () => {
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const speakerPanel = getDirectionPanel(rootEl, 1);
+
+    const camToggle = micPanel.findOne((el) => el.getAttribute("data-control") === "video-camera-toggle");
+    const lipsyncToggle = micPanel.findOne((el) => el.getAttribute("data-control") === "video-lipsync-toggle");
+    const camSelect = micPanel.findOne((el) => el.getAttribute("data-control") === "video-camera-device");
+
+    const monitorToggle = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-monitor-toggle");
+    const monitorSelect = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-monitor-source");
+    const pickRegionBtn = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-pick-region");
+
+    lipsyncToggle.checked = true;
+    lipsyncToggle.dispatchEvent("change");
+    await flushAsync();
+    expect(camToggle.checked).toBe(true);
+    expect(lipsyncToggle.checked).toBe(true);
+
+    camSelect.value = "/dev/video2";
+    camSelect.dispatchEvent("change");
+    await flushAsync();
+    expect(camSelect.value).toBe("/dev/video2");
+    expect(camSelect.detachCount).toBe(0);
+
+    camToggle.checked = false;
+    camToggle.dispatchEvent("change");
+    await flushAsync();
+    expect(camToggle.checked).toBe(false);
+    expect(lipsyncToggle.checked).toBe(false);
+
+    monitorSelect.value = "x11:0x2000003";
+    monitorSelect.dispatchEvent("change");
+    await flushAsync();
+    expect(monitorSelect.value).toBe("x11:0x2000003");
+
+    pickRegionBtn.dispatchEvent("click");
+    await flushAsync();
+    expect(monitorSelect.value).toBe("region:50,60,800,450");
+
+    monitorToggle.checked = true;
+    monitorToggle.dispatchEvent("change");
+    await flushAsync();
+    expect(monitorToggle.checked).toBe(true);
+    expect(speakerPanel.textContent).toContain("Translator Monitor");
   });
 });

@@ -15,9 +15,17 @@ import {
   directionToggleIntent,
   directionVoiceCloneIntent,
   directionVoiceCloneModelIntent,
+  formatIncomingMonitorHint,
+  formatOutgoingVideoHint,
   formatProviderHealth,
   lifecycleEventClearsDebugText,
   roundTripControlState,
+  videoCameraDeviceIntent,
+  videoCameraToggleIntent,
+  videoLipsyncToggleIntent,
+  videoMonitorSourceIntent,
+  videoMonitorToggleIntent,
+  videoPickRegionIntent,
   type RuntimeSnapshot,
 } from "./uiModel";
 
@@ -274,5 +282,55 @@ describe("direction controls", () => {
     expect(formatProviderHealth(true, { ...baseSnapshot, provider_ready: false })).toBe(
       "unavailable",
     );
+  });
+});
+
+describe("video controls model", () => {
+  test("outgoing camera and lipsync intents preserve coupling and monitor intents map to video commands", () => {
+    expect(videoCameraToggleIntent(false)).toEqual({
+      command: "translator_set_video",
+      args: { cameraEnabled: false, lipsyncEnabled: false },
+    });
+    expect(videoLipsyncToggleIntent(true)).toEqual({
+      command: "translator_set_video",
+      args: { cameraEnabled: true, lipsyncEnabled: true },
+    });
+    expect(videoCameraDeviceIntent("/dev/video2")).toEqual({
+      command: "translator_set_video",
+      args: { cameraDevice: "/dev/video2" },
+    });
+    expect(videoMonitorToggleIntent(true)).toEqual({
+      command: "translator_set_video",
+      args: { monitorEnabled: true },
+    });
+    expect(videoMonitorSourceIntent("x11:0x2000003")).toEqual({
+      command: "translator_set_video",
+      args: { monitorSource: "x11:0x2000003" },
+    });
+    expect(videoMonitorSourceIntent("")).toEqual({
+      command: "translator_set_video",
+      args: { clearMonitorSource: true },
+    });
+    expect(videoPickRegionIntent()).toEqual({
+      command: "translator_pick_monitor_region",
+      args: {},
+    });
+    expect(
+      formatOutgoingVideoHint({
+        camera_enabled: true,
+        lipsync_enabled: true,
+        camera_device: "/dev/video0",
+        virtual_camera_device: "/dev/video42",
+        monitor_enabled: false,
+        monitor_source: null,
+        microphone_delay_ms: 1900,
+        speaker_delay_ms: 0,
+        camera_worker_state: "running",
+        monitor_worker_state: "stopped",
+        active_fps: 30,
+        active_resolution: "1280x720",
+      }),
+    ).toBe("1280x720 @ 30 FPS · Lip-Sync ~1900 ms");
+    expect(formatIncomingMonitorHint(undefined)).toBe("Выкл — смотрите оригинал");
   });
 });

@@ -15,11 +15,13 @@ mod secure_state;
 mod sidecar_runtime;
 mod sidecar_supervisor;
 mod translation_runtime;
+mod video_ipc;
 
 pub use api::{
     ApiControllers, ApiLimits, AudioMixController, ControlFailure, ListenAddressError,
-    ManualRouteController, RoundTripController, TranslationController, build_router,
-    build_router_with_controllers, build_router_with_manual_routes, validate_listen_address,
+    ManualRouteController, RoundTripController, TranslationController, VideoController,
+    build_router, build_router_with_controllers, build_router_with_manual_routes,
+    validate_listen_address,
 };
 pub use audio_operation_gate::{
     AudioOperationAdmissionError, AudioOperationGate, AudioOperationLease, AudioOperationState,
@@ -54,8 +56,9 @@ pub use round_trip_runtime::{
 };
 pub(crate) use runtime_state::RuntimeEvent;
 pub use runtime_state::{
-    AudioMixPatch, AudioMixState, DirectionPatch, DirectionState, RoundTripSelfTestState,
-    RuntimeMutationError, RuntimeSnapshot, RuntimeStore,
+    AudioMixPatch, AudioMixState, DirectionPatch, DirectionState, OutgoingPcmChunk,
+    RoundTripSelfTestState, RuntimeMutationError, RuntimeSnapshot, RuntimeStore, VideoPatch,
+    VideoState, VideoWorkerStatus,
 };
 pub use secure_state::{ControlToken, RuntimeLease, SecureRuntimeError, SecureRuntimeErrorCode};
 pub use sidecar_runtime::{
@@ -69,4 +72,8 @@ pub use translation_runtime::{
     ActiveDuplexRuntime, DuplexAudioTargets, DuplexRunner, DuplexRuntimeError, DuplexRuntimeEvent,
     DuplexRuntimeHandle, DuplexRuntimeObserver, InPlaceReconfigure, ProcessDuplexConfig,
     ProcessDuplexRunner, resolve_duplex_audio_targets,
+};
+pub use video_ipc::{
+    MonitorSourceOption, VIDEO_SOCKET_NAME, VideoCameraOption, VideoFeedServer,
+    VideoProcessSupervisor, VideoSourcesSnapshot, VideoSupervisorConfig, discover_video_sources,
 };

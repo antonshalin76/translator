@@ -21,7 +21,8 @@ use translator_audio::{GraphHealth, RoutingSafeError, RoutingState};
 
 use crate::{
     AudioMixPatch, AudioMixState, ControlToken, DirectionPatch, RuntimeEvent, RuntimeMutationError,
-    RuntimeSnapshot, RuntimeStore,
+    RuntimeSnapshot, RuntimeStore, VideoPatch, VideoSourcesSnapshot, VideoState,
+    discover_video_sources,
 };
 
 const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -64,6 +65,8 @@ struct ApiState {
     translation: Option<Arc<dyn TranslationController>>,
     translation_op: Arc<tokio::sync::Mutex<()>>,
     round_trip: Option<Arc<dyn RoundTripController>>,
+    video: Option<Arc<dyn VideoController>>,
+    video_op: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,12 +151,25 @@ pub trait RoundTripController: Send + Sync {
     fn stop(&self) -> Result<crate::RoundTripSelfTestState, ControlFailure>;
 }
 
+pub trait VideoController: Send + Sync {
+    fn reconcile(&self, state: VideoState) -> Result<(), ControlFailure>;
+
+    fn list_sources(&self) -> Result<VideoSourcesSnapshot, ControlFailure> {
+        Ok(discover_video_sources())
+    }
+
+    fn pick_monitor_region(&self) -> Result<Option<String>, ControlFailure> {
+        Ok(None)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ApiControllers {
     pub manual_routes: Option<Arc<dyn ManualRouteController>>,
     pub audio_mix: Option<Arc<dyn AudioMixController>>,
     pub translation: Option<Arc<dyn TranslationController>>,
     pub round_trip: Option<Arc<dyn RoundTripController>>,
+    pub video: Option<Arc<dyn VideoController>>,
 }
 
 pub fn build_router(store: RuntimeStore, token: ControlToken, limits: ApiLimits) -> Router {
@@ -192,6 +208,8 @@ pub fn build_router_with_controllers(
         translation: controllers.translation,
         translation_op: Arc::new(tokio::sync::Mutex::new(())),
         round_trip: controllers.round_trip,
+        video: controllers.video,
+        video_op: Arc::new(tokio::sync::Mutex::new(())),
     };
     let middleware = ServiceBuilder::new()
         .layer(middleware::from_fn_with_state(token, authenticate))
@@ -207,6 +225,9 @@ pub fn build_router_with_controllers(
         .route("/v1/translation/stop", post(stop_translation))
         .route("/v1/directions", patch(patch_direction))
         .route("/v1/audio-mix", patch(patch_audio_mix))
+        .route("/v1/video", patch(patch_video))
+        .route("/v1/video/sources", get(video_sources))
+        .route("/v1/video/pick-region", post(pick_monitor_region))
         .route("/v1/debug-capture", patch(patch_debug_capture))
         .route(
             "/v1/debug-text",
@@ -442,6 +463,15 @@ fn mutation_error_response(error: RuntimeMutationError) -> axum::response::Respo
         RuntimeMutationError::InvalidAudioMixVolume => {
             ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_audio_mix_volume").into_response()
         }
+        RuntimeMutationError::InvalidVideoDevice => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_video_device").into_response()
+        }
+        RuntimeMutationError::InvalidVideoCoupling => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_video_coupling").into_response()
+        }
+        RuntimeMutationError::InvalidMonitorSource => {
+            ProblemDetails::new(StatusCode::BAD_REQUEST, "invalid_monitor_source").into_response()
+        }
     }
 }
 
@@ -550,6 +580,93 @@ async fn patch_audio_mix(
                 return ProblemDetails::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "audio_mix_controller_failed",
+                )
+                .into_response();
+            }
+        }
+    }
+    Json(state.store.snapshot()).into_response()
+}
+
+async fn patch_video(
+    State(state): State<ApiState>,
+    Json(patch): Json<VideoPatch>,
+) -> axum::response::Response {
+    let _guard = state.video_op.lock().await;
+    let snapshot = match state.store.patch_video(patch) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return mutation_error_response(error),
+    };
+    if let Some(controller) = state.video {
+        let video_state = snapshot.video.clone();
+        match tokio::task::spawn_blocking(move || controller.reconcile(video_state)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return ProblemDetails::new(error.status, error.code).into_response(),
+            Err(_) => {
+                return ProblemDetails::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "video_controller_failed",
+                )
+                .into_response();
+            }
+        }
+    }
+    Json(state.store.snapshot()).into_response()
+}
+
+async fn video_sources(State(state): State<ApiState>) -> axum::response::Response {
+    if let Some(controller) = state.video {
+        match tokio::task::spawn_blocking(move || controller.list_sources()).await {
+            Ok(Ok(sources)) => Json(sources).into_response(),
+            Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
+            Err(_) => {
+                ProblemDetails::new(StatusCode::INTERNAL_SERVER_ERROR, "video_sources_failed")
+                    .into_response()
+            }
+        }
+    } else {
+        let sources = tokio::task::spawn_blocking(discover_video_sources)
+            .await
+            .unwrap_or_default();
+        Json(sources).into_response()
+    }
+}
+
+async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::Response {
+    let Some(controller) = state.video else {
+        return ProblemDetails::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "video_controller_unavailable",
+        )
+        .into_response();
+    };
+    let _guard = state.video_op.lock().await;
+    let pick_ctrl = Arc::clone(&controller);
+    let selected = match tokio::task::spawn_blocking(move || pick_ctrl.pick_monitor_region()).await
+    {
+        Ok(Ok(source)) => source,
+        Ok(Err(error)) => return ProblemDetails::new(error.status, error.code).into_response(),
+        Err(_) => {
+            return ProblemDetails::new(StatusCode::INTERNAL_SERVER_ERROR, "video_picker_failed")
+                .into_response();
+        }
+    };
+    if let Some(source) = selected {
+        let snapshot = match state.store.patch_video(VideoPatch {
+            monitor_source: Some(Some(source)),
+            ..Default::default()
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return mutation_error_response(error),
+        };
+        let video_state = snapshot.video;
+        match tokio::task::spawn_blocking(move || controller.reconcile(video_state)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return ProblemDetails::new(error.status, error.code).into_response(),
+            Err(_) => {
+                return ProblemDetails::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "video_controller_failed",
                 )
                 .into_response();
             }

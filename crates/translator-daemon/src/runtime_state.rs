@@ -14,6 +14,82 @@ use crate::{
 };
 
 const DEFAULT_EVENT_CAPACITY: usize = 64;
+const DEFAULT_VIDEO_PCM_CAPACITY: usize = 128;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoWorkerStatus {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoState {
+    pub camera_enabled: bool,
+    pub lipsync_enabled: bool,
+    pub camera_device: String,
+    pub virtual_camera_device: String,
+    pub monitor_enabled: bool,
+    pub monitor_source: Option<String>,
+    pub microphone_delay_ms: u32,
+    pub speaker_delay_ms: u32,
+    pub camera_worker_state: VideoWorkerStatus,
+    pub monitor_worker_state: VideoWorkerStatus,
+    pub active_fps: u8,
+    pub active_resolution: Option<String>,
+    pub last_error_code: Option<String>,
+}
+
+impl Default for VideoState {
+    fn default() -> Self {
+        Self {
+            camera_enabled: false,
+            lipsync_enabled: false,
+            camera_device: "/dev/video0".to_owned(),
+            virtual_camera_device: "/dev/video42".to_owned(),
+            monitor_enabled: false,
+            monitor_source: None,
+            microphone_delay_ms: 0,
+            speaker_delay_ms: 0,
+            camera_worker_state: VideoWorkerStatus::Stopped,
+            monitor_worker_state: VideoWorkerStatus::Stopped,
+            active_fps: 0,
+            active_resolution: None,
+            last_error_code: None,
+        }
+    }
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoPatch {
+    pub camera_enabled: Option<bool>,
+    pub lipsync_enabled: Option<bool>,
+    pub camera_device: Option<String>,
+    pub virtual_camera_device: Option<String>,
+    pub monitor_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub monitor_source: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingPcmChunk {
+    pub playout_end_ns: u64,
+    pub sample_rate_hz: u32,
+    pub mic_delay_ms: u32,
+    pub pcm: Arc<[u8]>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSnapshot {
@@ -33,6 +109,8 @@ pub struct RuntimeSnapshot {
     pub routes: Option<RoutingState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devices: Option<DeviceState>,
+    #[serde(default)]
+    pub video: VideoState,
     pub self_test: RoundTripSelfTestState,
 }
 
@@ -105,6 +183,7 @@ impl Default for RuntimeSnapshot {
             audio_graph: None,
             routes: None,
             devices: None,
+            video: VideoState::default(),
             self_test: RoundTripSelfTestState::default(),
         }
     }
@@ -162,6 +241,9 @@ pub enum RuntimeMutationError {
     DebugCaptureUnavailable,
     DebugCaptureStopped(DebugCaptureStopReason),
     InvalidAudioMixVolume,
+    InvalidVideoDevice,
+    InvalidVideoCoupling,
+    InvalidMonitorSource,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -262,6 +344,8 @@ pub struct RuntimeStore {
     debug_text_watch: watch::Sender<bool>,
     debug_capture: Arc<Mutex<DebugCaptureRuntime>>,
     debug_capture_deadline: watch::Sender<Option<u64>>,
+    video_pcm_tx: broadcast::Sender<OutgoingPcmChunk>,
+    video_watch: watch::Sender<VideoState>,
     monotonic_origin: Instant,
 }
 
@@ -281,8 +365,11 @@ impl RuntimeStore {
     pub fn with_event_capacity(capacity: usize) -> Self {
         let (debug_capture_deadline, _) = watch::channel(None);
         let (debug_text_watch, _) = watch::channel(false);
+        let (video_pcm_tx, _) = broadcast::channel(DEFAULT_VIDEO_PCM_CAPACITY);
+        let snapshot = RuntimeSnapshot::default();
+        let (video_watch, _) = watch::channel(snapshot.video.clone());
         Self {
-            snapshot: Arc::new(RwLock::new(RuntimeSnapshot::default())),
+            snapshot: Arc::new(RwLock::new(snapshot)),
             events: Arc::new(EventBus::new(capacity)),
             debug_text: Arc::new(Mutex::new(DebugTextBuffer::default())),
             live_debug_partials: Arc::new(Mutex::new([
@@ -292,7 +379,172 @@ impl RuntimeStore {
             debug_text_watch,
             debug_capture: Arc::new(Mutex::new(DebugCaptureRuntime::default())),
             debug_capture_deadline,
+            video_pcm_tx,
+            video_watch,
             monotonic_origin: Instant::now(),
+        }
+    }
+
+    pub fn subscribe_video_state(&self) -> watch::Receiver<VideoState> {
+        self.video_watch.subscribe()
+    }
+
+    pub fn subscribe_outgoing_pcm(&self) -> broadcast::Receiver<OutgoingPcmChunk> {
+        self.video_pcm_tx.subscribe()
+    }
+
+    pub fn publish_outgoing_pcm(&self, playout_end_ns: u64, sample_rate_hz: u32, pcm: &[u8]) {
+        if self.video_pcm_tx.receiver_count() == 0 || pcm.is_empty() {
+            return;
+        }
+        let mic_delay_ms = self
+            .snapshot
+            .read()
+            .expect("runtime state lock poisoned")
+            .video
+            .microphone_delay_ms;
+        let _ = self.video_pcm_tx.send(OutgoingPcmChunk {
+            playout_end_ns,
+            sample_rate_hz,
+            mic_delay_ms,
+            pcm: Arc::from(pcm),
+        });
+    }
+
+    pub fn patch_video(&self, patch: VideoPatch) -> Result<RuntimeSnapshot, RuntimeMutationError> {
+        if let Some(device) = patch.camera_device.as_deref()
+            && !is_valid_video_device(device)
+        {
+            return Err(RuntimeMutationError::InvalidVideoDevice);
+        }
+        if let Some(device) = patch.virtual_camera_device.as_deref()
+            && !is_valid_video_device(device)
+        {
+            return Err(RuntimeMutationError::InvalidVideoDevice);
+        }
+        if let Some(Some(source)) = patch.monitor_source.as_ref()
+            && !is_valid_monitor_source(source)
+        {
+            return Err(RuntimeMutationError::InvalidMonitorSource);
+        }
+        if patch.camera_enabled == Some(false) && patch.lipsync_enabled == Some(true) {
+            return Err(RuntimeMutationError::InvalidVideoCoupling);
+        }
+
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        let previous = snapshot.video.clone();
+        if let Some(camera_device) = patch.camera_device {
+            snapshot.video.camera_device = camera_device;
+        }
+        if let Some(virtual_camera_device) = patch.virtual_camera_device {
+            snapshot.video.virtual_camera_device = virtual_camera_device;
+        }
+        if let Some(monitor_enabled) = patch.monitor_enabled {
+            snapshot.video.monitor_enabled = monitor_enabled;
+        }
+        if let Some(monitor_source) = patch.monitor_source {
+            snapshot.video.monitor_source = monitor_source;
+        }
+        match (patch.camera_enabled, patch.lipsync_enabled) {
+            (Some(false), _) => {
+                snapshot.video.camera_enabled = false;
+                snapshot.video.lipsync_enabled = false;
+            }
+            (Some(true), Some(lipsync)) => {
+                snapshot.video.camera_enabled = true;
+                snapshot.video.lipsync_enabled = lipsync;
+            }
+            (Some(true), None) => {
+                snapshot.video.camera_enabled = true;
+            }
+            (None, Some(true)) => {
+                snapshot.video.camera_enabled = true;
+                snapshot.video.lipsync_enabled = true;
+            }
+            (None, Some(false)) => {
+                snapshot.video.lipsync_enabled = false;
+            }
+            (None, None) => {}
+        }
+        if !snapshot.video.camera_enabled {
+            snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
+            snapshot.video.active_fps = 0;
+            snapshot.video.active_resolution = None;
+        }
+        if !snapshot.video.monitor_enabled {
+            snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
+        }
+        let changed = snapshot.video != previous;
+        let next_video = snapshot.video.clone();
+        let out = snapshot.clone();
+        drop(snapshot);
+        if changed {
+            self.video_watch.send_replace(next_video);
+            self.publish_snapshot_changed();
+        }
+        Ok(out)
+    }
+
+    pub fn record_direction_delay_ms(&self, direction: AudioDirection, delay_ms: u32) {
+        let clamped = delay_ms.clamp(400, 6000);
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        let target = match direction {
+            AudioDirection::Microphone => &mut snapshot.video.microphone_delay_ms,
+            AudioDirection::Speaker => &mut snapshot.video.speaker_delay_ms,
+        };
+        let prev = *target;
+        let next = if prev == 0 {
+            clamped
+        } else {
+            (prev * 3 + clamped) / 4
+        };
+        *target = next;
+        let next_video = snapshot.video.clone();
+        let publish = prev == 0 || prev.abs_diff(next) >= 25;
+        drop(snapshot);
+        if next != prev {
+            self.video_watch.send_replace(next_video);
+        }
+        if publish {
+            self.publish_snapshot_changed();
+        }
+    }
+
+    pub fn update_video_worker_telemetry(
+        &self,
+        worker: &str,
+        status: VideoWorkerStatus,
+        active_fps: Option<u8>,
+        active_resolution: Option<String>,
+        error_code: Option<String>,
+    ) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        let previous = snapshot.video.clone();
+        match worker {
+            "camera" => {
+                snapshot.video.camera_worker_state = status;
+                if let Some(fps) = active_fps {
+                    snapshot.video.active_fps = fps;
+                }
+                if active_resolution.is_some() || status == VideoWorkerStatus::Stopped {
+                    snapshot.video.active_resolution = active_resolution;
+                }
+                snapshot.video.last_error_code = error_code;
+            }
+            "monitor" => {
+                snapshot.video.monitor_worker_state = status;
+                if error_code.is_some() || status == VideoWorkerStatus::Stopped {
+                    snapshot.video.last_error_code = error_code;
+                }
+            }
+            _ => return,
+        }
+        let changed = snapshot.video != previous;
+        let next_video = snapshot.video.clone();
+        drop(snapshot);
+        if changed {
+            self.video_watch.send_replace(next_video);
+            self.publish_snapshot_changed();
         }
     }
 
@@ -784,6 +1036,20 @@ impl RuntimeStore {
     }
 }
 
+fn is_valid_video_device(device: &str) -> bool {
+    device.len() <= 64
+        && device.strip_prefix("/dev/video").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+}
+
+fn is_valid_monitor_source(source: &str) -> bool {
+    !source.is_empty() && source.len() <= 256 && !source.chars().any(char::is_control)
+}
+
 fn direction_mut(
     snapshot: &mut RuntimeSnapshot,
     direction_id: AudioDirection,
@@ -976,6 +1242,66 @@ mod tests {
 
         watchdog.abort();
         assert!(watchdog.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn patch_video_enforces_device_validation_and_coupling_rules() {
+        let store = RuntimeStore::default();
+        assert_eq!(
+            store
+                .patch_video(super::VideoPatch {
+                    camera_device: Some("/tmp/bad".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+            RuntimeMutationError::InvalidVideoDevice
+        );
+        assert_eq!(
+            store
+                .patch_video(super::VideoPatch {
+                    camera_enabled: Some(false),
+                    lipsync_enabled: Some(true),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+            RuntimeMutationError::InvalidVideoCoupling
+        );
+
+        let snap = store
+            .patch_video(super::VideoPatch {
+                lipsync_enabled: Some(true),
+                ..Default::default()
+            })
+            .expect("enabling lipsync should auto-enable camera");
+        assert!(snap.video.camera_enabled);
+        assert!(snap.video.lipsync_enabled);
+
+        let snap = store
+            .patch_video(super::VideoPatch {
+                camera_enabled: Some(false),
+                ..Default::default()
+            })
+            .expect("disabling camera should force lipsync off");
+        assert!(!snap.video.camera_enabled);
+        assert!(!snap.video.lipsync_enabled);
+    }
+
+    #[test]
+    fn video_delay_smoothing_clamps_and_outgoing_pcm_taps_subscribers() {
+        let store = RuntimeStore::default();
+        store.publish_outgoing_pcm(100, 24000, &[1, 2]);
+
+        let mut rx = store.subscribe_outgoing_pcm();
+        store.record_direction_delay_ms(translator_core::AudioDirection::Microphone, 2000);
+        store.publish_outgoing_pcm(123_456, 24000, &[10, 20, 30, 40]);
+
+        let chunk = rx
+            .try_recv()
+            .expect("subscriber should receive outgoing PCM");
+        assert_eq!(chunk.playout_end_ns, 123_456);
+        assert_eq!(chunk.sample_rate_hz, 24000);
+        assert_eq!(chunk.mic_delay_ms, 2000);
+        assert_eq!(&*chunk.pcm, &[10, 20, 30, 40]);
     }
 
     fn assert_single_change_then_no_duplicate(

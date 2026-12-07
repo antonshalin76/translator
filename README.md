@@ -10,7 +10,10 @@ Translator translates both directions concurrently via Google Gemini Live Transl
 - **Output audio:** native 24 kHz mono s16le translated speech from Gemini played to `Translator_Virtual_Mic` (for the call peer) and headphones (with independent original/translation mix levels).
 - **Optional microphone voice clone:** when `VOICE_ID` is configured in `.env` and toggled on for `microphone`, translation text cascades inside the sidecar through Gemini Voice Replication (`gemini-3.8-flash-lite-tts` default or `gemini-3.8-flash-tts`), keeping the stored voice's 1-year TTL renewed automatically via startup check + monthly `translator-voice-keepalive.timer`.
 - **Controls:** BCP-47 `target_language` per direction (20 supported languages, defaults `microphone -> en`, `speaker -> ru`), `echo_target_language` (default `false`), and optional `microphone` voice clone + TTS model selector.
-- **Cloud egress:** audio always leaves the machine for Gemini Live API inference (`audio_leaves_machine: true`).
+- **Synchronized video channel (v0.2.0):**
+  - Outgoing virtual camera (`Translator_Camera` on `/dev/video42` via `v4l2loopback`) with zero-latency passthrough when lip-sync is off, adaptive FPS/resolution scaling, and optional `MuseTalk 1.5` (`TAESD` + compiled UNet/VAE, cached reference latent, 30 s GPU Whisper, `MediaPipe` LiteRT jaw blending) driven by 24 kHz translated PCM streamed over authenticated `0600` UDS `video.sock`.
+  - Incoming delayed call monitor (`Translator Monitor`, zero-CUDA) synchronized to speaker translation latency across selectable X11 windows, mouse-selected screen regions (`cv2.selectROI`), or V4L2/OBS devices.
+- **Cloud egress:** audio always leaves the machine for Gemini Live API inference (`audio_leaves_machine: true`). Video frames stay local on the host.
 
 ## Architecture
 
@@ -40,6 +43,7 @@ cargo fmt --all -- --check
 RUST_TEST_THREADS=1 cargo test --workspace
 
 (cd sidecar && uv sync --locked --all-groups && uv run pytest -v)
+video/.venv/bin/python -m unittest discover -s video/tests -v
 (cd apps/translator-ui && bun install --frozen-lockfile && bun test src/*.test.ts && bun run build)
 
 PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest \
@@ -62,6 +66,9 @@ cargo build --release -p translator-daemon
 (cd apps/translator-ui && bun run build)
 cargo build --release -p translator-ui --features custom-protocol
 ./scripts/translator-desktop install
+# Optional one-time persistent v4l2loopback setup (/dev/video42 Translator_Camera):
+sudo ./scripts/translator-desktop video-setup
+./scripts/translator-desktop video-setup --check
 
 translator up
 translator status

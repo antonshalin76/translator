@@ -472,7 +472,8 @@ select {
   margin: 14px 0 10px;
 }
 
-.voice-clone-controls {
+.voice-clone-controls,
+.video-controls {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
@@ -482,7 +483,8 @@ select {
   border-top: 1px solid #e0e5e7;
 }
 
-.voice-clone-hint {
+.voice-clone-hint,
+.video-hint {
   color: #697880;
   font-size: 12px;
 }

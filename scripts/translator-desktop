@@ -23,7 +23,7 @@ daemon_binary_target="${user_bin_dir}/translator-daemon"
 ui_project_dir="${project_root}/apps/translator-ui"
 
 usage() {
-  printf 'usage: %s {install|up|start|stop|down|restart|status|logs|disable|uninstall}\n' "${0##*/}" >&2
+  printf 'usage: %s {install|up|start|stop|down|restart|status|logs|disable|uninstall|video-setup}\n' "${0##*/}" >&2
 }
 
 write_autostart() {
@@ -231,6 +231,72 @@ disable_unit_if_loaded() {
   fi
 }
 
+video_setup() {
+  etc_root="${TRANSLATOR_V4L2_ETC_ROOT:-/etc}"
+  sysfs_module="${TRANSLATOR_V4L2_SYSFS_MODULE:-/sys/module/v4l2loopback}"
+  modules_file="${etc_root}/modules-load.d/translator-v4l2loopback.conf"
+  modprobe_file="${etc_root}/modprobe.d/translator-v4l2loopback.conf"
+  modprobe_opts="options v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1"
+  mode="apply"
+
+  case "${1:-}" in
+    "") ;;
+    --check) mode="check" ;;
+    --dry-run) mode="dry-run" ;;
+    *)
+      printf 'usage: %s video-setup [--check|--dry-run]\n' "${0##*/}" >&2
+      exit 64
+      ;;
+  esac
+
+  if [ "${mode}" = "dry-run" ]; then
+    printf '# %s\n%s\n' "${modules_file}" 'v4l2loopback'
+    printf '# %s\n%s\n' "${modprobe_file}" "${modprobe_opts}"
+    printf 'modprobe v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1\n'
+    return 0
+  fi
+
+  if [ "${mode}" = "check" ]; then
+    ok=0
+    [ -f "${modules_file}" ] && grep -qx 'v4l2loopback' "${modules_file}" || ok=1
+    [ -f "${modprobe_file}" ] && grep -qxF "${modprobe_opts}" "${modprobe_file}" || ok=1
+    [ -e "${sysfs_module}" ] || ok=1
+    if command -v v4l2-ctl >/dev/null 2>&1; then
+      v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null || true)"
+      case "${v4l2_devices}" in
+        *Translator_Camera*) ;;
+        *) ok=1 ;;
+      esac
+    fi
+    if [ "${ok}" -eq 0 ]; then
+      printf 'v4l2loopback configured and loaded (Translator_Camera /dev/video42)\n'
+      return 0
+    fi
+    printf 'v4l2loopback setup incomplete or not loaded\n' >&2
+    return 1
+  fi
+
+  if [ "$(id -u)" -ne 0 ]; then
+    if command -v pkexec >/dev/null 2>&1; then
+      exec pkexec "${script_path}" video-setup "$@"
+    fi
+    printf '%s\n' 'video-setup requires root privileges' >&2
+    exit 77
+  fi
+
+  install -d -m 755 "${etc_root}/modules-load.d" "${etc_root}/modprobe.d"
+  printf 'v4l2loopback\n' >"${modules_file}"
+  chmod 644 "${modules_file}"
+  printf '%s\n' "${modprobe_opts}" >"${modprobe_file}"
+  chmod 644 "${modprobe_file}"
+  modprobe -r v4l2loopback 2>/dev/null || true
+  modprobe v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=3 2>/dev/null || true
+  fi
+  printf 'v4l2loopback configured and loaded (Translator_Camera /dev/video42)\n'
+}
+
 case "${1:-}" in
   install)
     install_unit
@@ -289,6 +355,10 @@ case "${1:-}" in
     systemctl --user daemon-reload
     systemctl --user reset-failed translator.service translator-voice-keepalive.service || true
     cleanup_audio_graph
+    ;;
+  video-setup)
+    shift
+    video_setup "$@"
     ;;
   *)
     usage

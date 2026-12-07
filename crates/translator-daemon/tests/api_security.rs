@@ -19,9 +19,10 @@ use translator_audio::{
 use translator_daemon::{
     ApiControllers, ApiLimits, AudioMixController, AudioMixState, ControlFailure, ControlToken,
     DebugCaptureLimits, DebugCaptureStore, DebugTextEvent, ManualRouteController,
-    RoundTripController, RoundTripDebugText, RoundTripSelfTestState, RoundTripStatus,
-    RuntimeSnapshot, RuntimeStore, TranslationController, build_router,
-    build_router_with_controllers, build_router_with_manual_routes, validate_listen_address,
+    MonitorSourceOption, RoundTripController, RoundTripDebugText, RoundTripSelfTestState,
+    RoundTripStatus, RuntimeSnapshot, RuntimeStore, TranslationController, VideoCameraOption,
+    VideoController, VideoSourcesSnapshot, VideoState, build_router, build_router_with_controllers,
+    build_router_with_manual_routes, validate_listen_address,
 };
 
 const TOKEN: &str = "4242424242424242424242424242424242424242424242424242424242424242";
@@ -2107,5 +2108,211 @@ async fn patch_direction_reconfigure_failure_and_stop_not_running_sync_effective
     assert_eq!(
         *audio_mix.applied.lock().unwrap(),
         vec![expected_bypass, expected_bypass]
+    );
+}
+
+struct RecordingVideoController {
+    reconciled: Mutex<Vec<VideoState>>,
+}
+
+impl VideoController for RecordingVideoController {
+    fn reconcile(&self, state: VideoState) -> Result<(), ControlFailure> {
+        self.reconciled.lock().unwrap().push(state);
+        Ok(())
+    }
+
+    fn list_sources(&self) -> Result<VideoSourcesSnapshot, ControlFailure> {
+        Ok(VideoSourcesSnapshot {
+            cameras: vec![VideoCameraOption {
+                device: "/dev/video0".to_owned(),
+                label: "Integrated Camera (/dev/video0)".to_owned(),
+            }],
+            monitor_sources: vec![MonitorSourceOption {
+                id: "x11:0x2000003".to_owned(),
+                kind: "window".to_owned(),
+                label: "Zoom Meeting".to_owned(),
+                width: Some(1280),
+                height: Some(720),
+            }],
+        })
+    }
+
+    fn pick_monitor_region(&self) -> Result<Option<String>, ControlFailure> {
+        Ok(Some("region:100,120,640,360".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn patch_video_enforces_auth_validation_coupling_and_invokes_controller() {
+    let store = RuntimeStore::default();
+    let video_ctrl = Arc::new(RecordingVideoController {
+        reconciled: Mutex::new(Vec::new()),
+    });
+    let router = build_router_with_controllers(
+        store,
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            video: Some(video_ctrl.clone()),
+            ..ApiControllers::default()
+        },
+    );
+
+    // Unauthenticated request rejected
+    let unauth = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            None,
+            Body::from(r#"{"camera_enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid video device path rejected
+    let bad_dev = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            Some(TOKEN),
+            Body::from(r#"{"camera_device":"/etc/passwd"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        bad_dev,
+        StatusCode::BAD_REQUEST,
+        "Bad Request",
+        "invalid_video_device",
+    )
+    .await;
+
+    // Invalid coupling (camera=false + lipsync=true) rejected
+    let bad_coupling = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            Some(TOKEN),
+            Body::from(r#"{"camera_enabled":false,"lipsync_enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        bad_coupling,
+        StatusCode::BAD_REQUEST,
+        "Bad Request",
+        "invalid_video_coupling",
+    )
+    .await;
+
+    // Valid lipsync=true auto-enables camera and reconciles controller
+    let ok_on = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            Some(TOKEN),
+            Body::from(r#"{"lipsync_enabled":true,"camera_device":"/dev/video0"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_on.status(), StatusCode::OK);
+    let body_on: Value =
+        serde_json::from_slice(&ok_on.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_on["video"]["camera_enabled"], Value::Bool(true));
+    assert_eq!(body_on["video"]["lipsync_enabled"], Value::Bool(true));
+
+    // Disabling camera forces lipsync off and reconciles controller again
+    let ok_off = router
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            Some(TOKEN),
+            Body::from(r#"{"camera_enabled":false}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_off.status(), StatusCode::OK);
+    let body_off: Value =
+        serde_json::from_slice(&ok_off.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_off["video"]["camera_enabled"], Value::Bool(false));
+    assert_eq!(body_off["video"]["lipsync_enabled"], Value::Bool(false));
+
+    let calls = video_ctrl.reconciled.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].camera_enabled && calls[0].lipsync_enabled);
+    assert!(!calls[1].camera_enabled && !calls[1].lipsync_enabled);
+}
+
+#[tokio::test]
+async fn video_sources_and_region_picker_endpoints_require_auth_and_update_snapshot() {
+    let store = RuntimeStore::default();
+    let video_ctrl = Arc::new(RecordingVideoController {
+        reconciled: Mutex::new(Vec::new()),
+    });
+    let router = build_router_with_controllers(
+        store,
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            video: Some(video_ctrl.clone()),
+            ..ApiControllers::default()
+        },
+    );
+
+    let unauth = router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/v1/video/sources",
+            None,
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let sources_resp = router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/v1/video/sources",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sources_resp.status(), StatusCode::OK);
+    let sources_json: Value =
+        serde_json::from_slice(&sources_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(sources_json["cameras"][0]["device"], "/dev/video0");
+    assert_eq!(sources_json["monitor_sources"][0]["id"], "x11:0x2000003");
+
+    let pick_resp = router
+        .oneshot(request(
+            Method::POST,
+            "/v1/video/pick-region",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pick_resp.status(), StatusCode::OK);
+    let pick_json: Value =
+        serde_json::from_slice(&pick_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        pick_json["video"]["monitor_source"],
+        "region:100,120,640,360"
+    );
+    assert_eq!(
+        video_ctrl.reconciled.lock().unwrap()[0]
+            .monitor_source
+            .as_deref(),
+        Some("region:100,120,640,360")
     );
 }

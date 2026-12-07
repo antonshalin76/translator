@@ -175,6 +175,58 @@ export interface RoundTripSelfTestState {
   status: RoundTripStatus;
 }
 
+export type VideoWorkerStatus = "stopped" | "starting" | "running" | "error";
+
+export interface VideoState {
+  camera_enabled: boolean;
+  lipsync_enabled: boolean;
+  camera_device: string;
+  virtual_camera_device: string;
+  monitor_enabled: boolean;
+  monitor_source: string | null;
+  microphone_delay_ms: number;
+  speaker_delay_ms: number;
+  camera_worker_state: VideoWorkerStatus;
+  monitor_worker_state: VideoWorkerStatus;
+  active_fps: number;
+  active_resolution?: string | null;
+  last_error_code?: string | null;
+}
+
+export interface VideoCameraOption {
+  device: string;
+  label: string;
+}
+
+export interface MonitorSourceOption {
+  id: string;
+  kind: string;
+  label: string;
+  width?: number | null;
+  height?: number | null;
+}
+
+export interface VideoSourcesSnapshot {
+  cameras: VideoCameraOption[];
+  monitor_sources: MonitorSourceOption[];
+}
+
+export const DEFAULT_VIDEO_STATE: VideoState = {
+  camera_enabled: false,
+  lipsync_enabled: false,
+  camera_device: "/dev/video0",
+  virtual_camera_device: "/dev/video42",
+  monitor_enabled: false,
+  monitor_source: null,
+  microphone_delay_ms: 0,
+  speaker_delay_ms: 0,
+  camera_worker_state: "stopped",
+  monitor_worker_state: "stopped",
+  active_fps: 0,
+  active_resolution: null,
+  last_error_code: null,
+};
+
 export interface RuntimeSnapshot {
   translation_running: boolean;
   debug_text_enabled: boolean;
@@ -189,6 +241,7 @@ export interface RuntimeSnapshot {
   audio_graph?: AudioGraphState | null;
   routes?: RoutingState | null;
   devices?: DeviceState | null;
+  video?: VideoState;
   self_test?: RoundTripSelfTestState;
 }
 
@@ -387,6 +440,79 @@ export function directionVoiceCloneModelIntent(
     command: "translator_set_direction",
     args: { directionId, voiceCloneTtsModel },
   };
+}
+
+export function videoCameraToggleIntent(cameraEnabled: boolean) {
+  return {
+    command: "translator_set_video",
+    args: cameraEnabled ? { cameraEnabled: true } : { cameraEnabled: false, lipsyncEnabled: false },
+  };
+}
+
+export function videoLipsyncToggleIntent(lipsyncEnabled: boolean) {
+  return {
+    command: "translator_set_video",
+    args: lipsyncEnabled ? { cameraEnabled: true, lipsyncEnabled: true } : { lipsyncEnabled: false },
+  };
+}
+
+export function videoCameraDeviceIntent(cameraDevice: string) {
+  return {
+    command: "translator_set_video",
+    args: { cameraDevice },
+  };
+}
+
+export function videoMonitorToggleIntent(monitorEnabled: boolean) {
+  return {
+    command: "translator_set_video",
+    args: { monitorEnabled },
+  };
+}
+
+export function videoMonitorSourceIntent(monitorSource: string) {
+  return {
+    command: "translator_set_video",
+    args: monitorSource === "" ? { clearMonitorSource: true } : { monitorSource },
+  };
+}
+
+export function videoPickRegionIntent() {
+  return {
+    command: "translator_pick_monitor_region",
+    args: {},
+  };
+}
+
+export function formatOutgoingVideoHint(video: VideoState | undefined): string {
+  const v = video ?? DEFAULT_VIDEO_STATE;
+  if (v.camera_worker_state === "error" && v.last_error_code) {
+    return `Ошибка камеры: ${v.last_error_code}`;
+  }
+  if (!v.camera_enabled) {
+    return "Translator_Camera (/dev/video42) выкл";
+  }
+  const mode = v.lipsync_enabled
+    ? `Lip-Sync ~${v.microphone_delay_ms > 0 ? v.microphone_delay_ms : 1800} ms`
+    : "Passthrough (0 ms)";
+  const profile = v.active_fps > 0
+    ? `${v.active_resolution ?? "1280x720"} @ ${v.active_fps} FPS`
+    : v.camera_worker_state === "starting"
+      ? "запуск..."
+      : v.virtual_camera_device;
+  return `${profile} · ${mode}`;
+}
+
+export function formatIncomingMonitorHint(video: VideoState | undefined): string {
+  const v = video ?? DEFAULT_VIDEO_STATE;
+  if (v.monitor_worker_state === "error" && v.last_error_code) {
+    return `Ошибка монитора: ${v.last_error_code}`;
+  }
+  if (!v.monitor_enabled) {
+    return "Выкл — смотрите оригинал";
+  }
+  const delay = v.speaker_delay_ms > 0 ? v.speaker_delay_ms : 1800;
+  return `Окно Translator Monitor · задержка ~${delay} ms`;
 }
 
 function audioMixArgument(field: AudioMixField): string {

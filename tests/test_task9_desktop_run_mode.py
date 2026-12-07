@@ -348,6 +348,111 @@ class Task9DesktopRunModeTests(unittest.TestCase):
         self.assertIn("~/.local/bin/translator", combined)
         self.assertIn("audio graph cleanup", combined.lower())
 
+    def test_video_setup_dry_run_prints_persistent_configs_and_does_not_write(self) -> None:
+        script_path = ROOT / "scripts/translator-desktop"
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_root = Path(tmp) / "etc"
+            env = os.environ.copy()
+            env["TRANSLATOR_V4L2_ETC_ROOT"] = str(etc_root)
+
+            result = subprocess.run(
+                [str(script_path), "video-setup", "--dry-run"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("/modules-load.d/translator-v4l2loopback.conf", result.stdout)
+            self.assertIn("/modprobe.d/translator-v4l2loopback.conf", result.stdout)
+            self.assertIn("video_nr=42", result.stdout)
+            self.assertIn("card_label=Translator_Camera", result.stdout)
+            self.assertIn("exclusive_caps=1", result.stdout)
+            self.assertFalse(etc_root.exists())
+
+    def test_video_setup_check_fails_when_missing_and_installs_under_root_override(self) -> None:
+        script_path = ROOT / "scripts/translator-desktop"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            etc_root = tmp_path / "etc"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            calls_log = tmp_path / "modprobe.log"
+            loaded_flag = tmp_path / "v4l2_loaded"
+
+            (fake_bin / "id").write_text("#!/usr/bin/env bash\nprintf '0\\n'\n")
+            (fake_bin / "modprobe").write_text(
+                "#!/usr/bin/env bash\n"
+                "printf 'modprobe %s\\n' \"$*\" >>\"${TRANSLATOR_V4L2_TEST_LOG}\"\n"
+                "if [ \"${1:-}\" = \"v4l2loopback\" ]; then\n"
+                "  : >\"${TRANSLATOR_V4L2_LOADED_FLAG}\"\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            (fake_bin / "v4l2-ctl").write_text(
+                "#!/usr/bin/env bash\n"
+                "if [ -f \"${TRANSLATOR_V4L2_LOADED_FLAG}\" ]; then\n"
+                "  printf 'Translator_Camera (platform:v4l2loopback-000):\\n\\t/dev/video42\\n'\n"
+                "fi\n"
+            )
+            for helper in fake_bin.iterdir():
+                helper.chmod(0o700)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{fake_bin}:{env['PATH']}",
+                    "TRANSLATOR_V4L2_ETC_ROOT": str(etc_root),
+                    "TRANSLATOR_V4L2_SYSFS_MODULE": str(loaded_flag),
+                    "TRANSLATOR_V4L2_TEST_LOG": str(calls_log),
+                    "TRANSLATOR_V4L2_LOADED_FLAG": str(loaded_flag),
+                }
+            )
+
+            missing = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+
+            apply_res = subprocess.run(
+                [str(script_path), "video-setup"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(apply_res.returncode, 0, apply_res.stderr)
+            self.assertEqual(
+                (etc_root / "modules-load.d/translator-v4l2loopback.conf").read_text().strip(),
+                "v4l2loopback",
+            )
+            self.assertEqual(
+                (etc_root / "modprobe.d/translator-v4l2loopback.conf").read_text().strip(),
+                "options v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1",
+            )
+            self.assertIn(
+                "modprobe v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1",
+                calls_log.read_text(),
+            )
+
+            present = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(present.returncode, 0, present.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

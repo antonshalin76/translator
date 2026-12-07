@@ -4,6 +4,7 @@ import {
   BusyTracker,
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
+  DEFAULT_VIDEO_STATE,
   DEFAULT_VOICE_CLONE_TTS_MODEL,
   SUPPORTED_TARGET_LANGUAGES,
   SUPPORTED_VOICE_CLONE_TTS_MODELS,
@@ -16,11 +17,19 @@ import {
   directionToggleIntent,
   directionVoiceCloneIntent,
   directionVoiceCloneModelIntent,
+  formatIncomingMonitorHint,
   formatMs,
+  formatOutgoingVideoHint,
   formatProviderHealth,
   labelLanguage,
   lifecycleEventClearsDebugText,
   roundTripControlState,
+  videoCameraDeviceIntent,
+  videoCameraToggleIntent,
+  videoLipsyncToggleIntent,
+  videoMonitorSourceIntent,
+  videoMonitorToggleIntent,
+  videoPickRegionIntent,
   type AudioDirection,
   type AudioMixField,
   type AudioMixVolumes,
@@ -33,6 +42,7 @@ import {
   type RuntimeSnapshot,
   type SnapshotToken,
   type TargetLanguageCode,
+  type VideoSourcesSnapshot,
   type VoiceCloneTtsModel,
 } from "./uiModel";
 
@@ -41,6 +51,7 @@ type UiSection = "status" | "routes" | "diagnostics";
 interface AppState {
   snapshot: RuntimeSnapshot;
   debugTextEvents: DebugTextEvent[];
+  videoSources: VideoSourcesSnapshot;
   connected: boolean;
   busy: string | null;
   error: string | null;
@@ -66,6 +77,17 @@ interface MountedDirectionPanel {
   voiceCloneInput: HTMLInputElement | null;
   voiceCloneModelSelect: HTMLSelectElement | null;
   voiceCloneHint: HTMLElement | null;
+  videoCameraInput: HTMLInputElement | null;
+  videoLipsyncInput: HTMLInputElement | null;
+  videoCameraSelect: HTMLSelectElement | null;
+  videoCameraSelectKey: string;
+  videoCameraHint: HTMLElement | null;
+  videoMonitorInput: HTMLInputElement | null;
+  videoMonitorSelect: HTMLSelectElement | null;
+  videoMonitorSelectKey: string;
+  videoPickRegionButton: HTMLButtonElement | null;
+  videoRefreshSourcesButton: HTMLButtonElement | null;
+  videoMonitorHint: HTMLElement | null;
 }
 
 interface MountedAudioMixBand {
@@ -107,6 +129,10 @@ let pageHideHandler: (() => void) | null = null;
 const state: AppState = {
   snapshot: defaultSnapshot(),
   debugTextEvents: [],
+  videoSources: {
+    cameras: [{ device: "/dev/video0", label: "/dev/video0" }],
+    monitor_sources: [],
+  },
   connected: false,
   busy: null,
   error: null,
@@ -130,6 +156,10 @@ export async function startApp(root: HTMLElement): Promise<() => void> {
   wasDisconnected = true;
   state.snapshot = defaultSnapshot();
   state.debugTextEvents = [];
+  state.videoSources = {
+    cameras: [{ device: "/dev/video0", label: "/dev/video0" }],
+    monitor_sources: [],
+  };
   state.connected = false;
   state.busy = null;
   state.error = null;
@@ -179,6 +209,7 @@ function renderStateKey(): string {
     activeSection: state.activeSection,
     snapshot: state.snapshot,
     debugTextEvents: state.debugTextEvents,
+    videoSources: state.videoSources,
   });
 }
 
@@ -723,6 +754,15 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
   let voiceCloneInput: HTMLInputElement | null = null;
   let voiceCloneModelSelect: HTMLSelectElement | null = null;
   let voiceCloneHint: HTMLElement | null = null;
+  let videoCameraInput: HTMLInputElement | null = null;
+  let videoLipsyncInput: HTMLInputElement | null = null;
+  let videoCameraSelect: HTMLSelectElement | null = null;
+  let videoCameraHint: HTMLElement | null = null;
+  let videoMonitorInput: HTMLInputElement | null = null;
+  let videoMonitorSelect: HTMLSelectElement | null = null;
+  let videoPickRegionButton: HTMLButtonElement | null = null;
+  let videoRefreshSourcesButton: HTMLButtonElement | null = null;
+  let videoMonitorHint: HTMLElement | null = null;
 
   panel.append(heading, quickTargets, controls);
 
@@ -746,7 +786,77 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
       labeledControl("Модель TTS", voiceCloneModelSelect),
       voiceCloneHint,
     );
-    panel.append(voiceCloneRow);
+
+    const videoCameraCheck = videoCheckbox("video-camera-toggle", "Видеоканал", (checked) => {
+      const intent = videoCameraToggleIntent(checked);
+      void invokeAction(intent.command, intent.args, "video-camera");
+    });
+    const videoLipsyncCheck = videoCheckbox("video-lipsync-toggle", "Липсинк", (checked) => {
+      const intent = videoLipsyncToggleIntent(checked);
+      void invokeAction(intent.command, intent.args, "video-lipsync");
+    });
+    videoCameraInput = videoCameraCheck.input;
+    videoLipsyncInput = videoLipsyncCheck.input;
+    videoCameraSelect = selectControl<string>(
+      state.snapshot.video?.camera_device ?? "/dev/video0",
+      [["/dev/video0", "/dev/video0"]],
+      (cameraDevice) => {
+        const intent = videoCameraDeviceIntent(cameraDevice);
+        void invokeAction(intent.command, intent.args, "video-camera-device");
+      },
+    );
+    videoCameraSelect.setAttribute("data-control", "video-camera-device");
+    videoCameraHint = element("span", "video-hint", "");
+
+    const videoRow = element("div", "video-controls");
+    videoRow.append(
+      videoCameraCheck.label,
+      videoLipsyncCheck.label,
+      labeledControl("Камера", videoCameraSelect),
+      videoCameraHint,
+    );
+    panel.append(voiceCloneRow, videoRow);
+  } else {
+    const monitorCheck = videoCheckbox("video-monitor-toggle", "Синхронный монитор", (checked) => {
+      const intent = videoMonitorToggleIntent(checked);
+      void invokeAction(intent.command, intent.args, "video-monitor");
+    });
+    videoMonitorInput = monitorCheck.input;
+    videoMonitorSelect = selectControl<string>(
+      state.snapshot.video?.monitor_source ?? "",
+      [["", "Авто (окно звонка)"]],
+      (monitorSource) => {
+        const intent = videoMonitorSourceIntent(monitorSource);
+        void invokeAction(intent.command, intent.args, "video-monitor-source");
+      },
+    );
+    videoMonitorSelect.setAttribute("data-control", "video-monitor-source");
+
+    videoPickRegionButton = element("button", "control-button", "Область мышью") as HTMLButtonElement;
+    videoPickRegionButton.type = "button";
+    videoPickRegionButton.setAttribute("data-control", "video-pick-region");
+    videoPickRegionButton.addEventListener("click", () => {
+      const intent = videoPickRegionIntent();
+      void invokeAction(intent.command, intent.args, "video-pick-region");
+    });
+
+    videoRefreshSourcesButton = element("button", "control-button", "Обновить") as HTMLButtonElement;
+    videoRefreshSourcesButton.type = "button";
+    videoRefreshSourcesButton.setAttribute("data-control", "video-sources-refresh");
+    videoRefreshSourcesButton.addEventListener("click", () => {
+      void refreshVideoSources();
+    });
+
+    videoMonitorHint = element("span", "video-hint", "");
+    const monitorRow = element("div", "video-controls");
+    monitorRow.append(
+      monitorCheck.label,
+      labeledControl("Источник видео", videoMonitorSelect),
+      videoPickRegionButton,
+      videoRefreshSourcesButton,
+      videoMonitorHint,
+    );
+    panel.append(monitorRow);
   }
 
   const mounted: MountedDirectionPanel = {
@@ -762,6 +872,17 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     voiceCloneInput,
     voiceCloneModelSelect,
     voiceCloneHint,
+    videoCameraInput,
+    videoLipsyncInput,
+    videoCameraSelect,
+    videoCameraSelectKey: "",
+    videoCameraHint,
+    videoMonitorInput,
+    videoMonitorSelect,
+    videoMonitorSelectKey: "",
+    videoPickRegionButton,
+    videoRefreshSourcesButton,
+    videoMonitorHint,
   };
   updateDirectionPanel(mounted, directionId);
   return mounted;
@@ -857,6 +978,90 @@ function updateDirectionPanel(
         : "";
     setTextIfChanged(panel.voiceCloneHint, hintText);
   }
+
+  const videoState = state.snapshot.video ?? DEFAULT_VIDEO_STATE;
+  const videoDisabled = state.busy !== null || !state.connected;
+
+  if (
+    panel.videoCameraInput &&
+    panel.videoLipsyncInput &&
+    panel.videoCameraSelect &&
+    panel.videoCameraHint
+  ) {
+    if (panel.videoCameraInput.checked !== videoState.camera_enabled) {
+      panel.videoCameraInput.checked = videoState.camera_enabled;
+    }
+    if (panel.videoCameraInput.disabled !== videoDisabled) {
+      panel.videoCameraInput.disabled = videoDisabled;
+    }
+    if (panel.videoLipsyncInput.checked !== videoState.lipsync_enabled) {
+      panel.videoLipsyncInput.checked = videoState.lipsync_enabled;
+    }
+    if (panel.videoLipsyncInput.disabled !== videoDisabled) {
+      panel.videoLipsyncInput.disabled = videoDisabled;
+    }
+
+    const camOptions: Array<[string, string]> = state.videoSources.cameras.map((cam) => [
+      cam.device,
+      cam.label,
+    ]);
+    if (!camOptions.some(([dev]) => dev === videoState.camera_device)) {
+      camOptions.push([videoState.camera_device, videoState.camera_device]);
+    }
+    panel.videoCameraSelectKey = syncSelectOptions(
+      panel.videoCameraSelect,
+      panel.videoCameraSelectKey,
+      camOptions,
+      videoState.camera_device,
+    );
+    if (panel.videoCameraSelect.disabled !== videoDisabled) {
+      panel.videoCameraSelect.disabled = videoDisabled;
+    }
+    setTextIfChanged(panel.videoCameraHint, formatOutgoingVideoHint(videoState));
+  }
+
+  if (
+    panel.videoMonitorInput &&
+    panel.videoMonitorSelect &&
+    panel.videoPickRegionButton &&
+    panel.videoRefreshSourcesButton &&
+    panel.videoMonitorHint
+  ) {
+    if (panel.videoMonitorInput.checked !== videoState.monitor_enabled) {
+      panel.videoMonitorInput.checked = videoState.monitor_enabled;
+    }
+    if (panel.videoMonitorInput.disabled !== videoDisabled) {
+      panel.videoMonitorInput.disabled = videoDisabled;
+    }
+    const monitorOptions: Array<[string, string]> = [["", "Авто (окно звонка)"]];
+    for (const src of state.videoSources.monitor_sources) {
+      const dims = src.width && src.height ? ` · ${src.width}x${src.height}` : "";
+      monitorOptions.push([src.id, `${src.label}${dims}`]);
+    }
+    const selectedSrc = videoState.monitor_source ?? "";
+    if (selectedSrc && !monitorOptions.some(([id]) => id === selectedSrc)) {
+      monitorOptions.push([
+        selectedSrc,
+        selectedSrc.startsWith("region:") ? `Область (${selectedSrc.slice(7)})` : selectedSrc,
+      ]);
+    }
+    panel.videoMonitorSelectKey = syncSelectOptions(
+      panel.videoMonitorSelect,
+      panel.videoMonitorSelectKey,
+      monitorOptions,
+      selectedSrc,
+    );
+    if (panel.videoMonitorSelect.disabled !== videoDisabled) {
+      panel.videoMonitorSelect.disabled = videoDisabled;
+    }
+    if (panel.videoPickRegionButton.disabled !== videoDisabled) {
+      panel.videoPickRegionButton.disabled = videoDisabled;
+    }
+    if (panel.videoRefreshSourcesButton.disabled !== videoDisabled) {
+      panel.videoRefreshSourcesButton.disabled = videoDisabled;
+    }
+    setTextIfChanged(panel.videoMonitorHint, formatIncomingMonitorHint(videoState));
+  }
 }
 
 function directionToggle(
@@ -898,6 +1103,42 @@ function voiceCloneToggle(): { label: HTMLElement; input: HTMLInputElement } {
   });
   label.append(input, element("span", "", "Клон голоса"));
   return { label, input };
+}
+
+function videoCheckbox(
+  dataControl: string,
+  text: string,
+  onChange: (checked: boolean) => void,
+): { label: HTMLElement; input: HTMLInputElement } {
+  const label = element("label", "inline-check");
+  const input = element("input") as HTMLInputElement;
+  input.type = "checkbox";
+  input.setAttribute("data-control", dataControl);
+  input.addEventListener("change", () => onChange(input.checked));
+  label.append(input, element("span", "", text));
+  return { label, input };
+}
+
+function syncSelectOptions(
+  select: HTMLSelectElement,
+  previousKey: string,
+  options: Array<[string, string]>,
+  selectedValue: string,
+): string {
+  const nextKey = JSON.stringify(options);
+  if (nextKey !== previousKey) {
+    const nodes = options.map(([optVal, optLabel]) => {
+      const option = element("option") as HTMLOptionElement;
+      option.value = optVal;
+      option.textContent = optLabel;
+      return option;
+    });
+    select.replaceChildren(...nodes);
+  }
+  if (select.value !== selectedValue) {
+    select.value = selectedValue;
+  }
+  return nextKey;
 }
 
 function quickTargetButton(
@@ -1226,13 +1467,17 @@ async function refreshStatus(): Promise<void> {
     if (!snapshotGuard.acceptPoll(token)) {
       return;
     }
-    if (wasDisconnected) {
+    const reconnected = wasDisconnected;
+    if (reconnected) {
       clearDebugText("daemon_restart");
     }
     wasDisconnected = false;
     state.connected = true;
     state.error = null;
     applySnapshot(snapshot);
+    if (reconnected) {
+      void refreshVideoSources();
+    }
     if (snapshot.debug_text_enabled) {
       void refreshDebugText(token);
     }
@@ -1273,6 +1518,21 @@ async function refreshDebugText(expectedToken?: SnapshotToken): Promise<void> {
       clearDebugText();
       render();
     }
+  }
+}
+
+async function refreshVideoSources(): Promise<void> {
+  if (!state.connected) {
+    return;
+  }
+  try {
+    const sources = await invokeDaemon<VideoSourcesSnapshot>("translator_video_sources");
+    if (sources && Array.isArray(sources.cameras) && Array.isArray(sources.monitor_sources)) {
+      state.videoSources = sources;
+      render();
+    }
+  } catch {
+    // Video source discovery is best-effort and must not block status polling.
   }
 }
 

@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread,
@@ -1889,11 +1889,60 @@ fn advance_playout_horizon(
     playout_until.max(now) + frame_dur
 }
 
+struct PlaybackVideoTap {
+    store: RuntimeStore,
+    armed_onset_ns: Arc<AtomicU64>,
+}
+
+fn record_playback_video_tap(
+    tap: Option<&PlaybackVideoTap>,
+    direction_id: AudioDirection,
+    frame: &PcmFrame,
+    playout_until: tokio::time::Instant,
+) {
+    let Some(tap) = tap else {
+        return;
+    };
+    if is_silent_pcm_frame(frame) {
+        return;
+    }
+    let now_ns = monotonic_ns();
+    let onset_ns = tap.armed_onset_ns.swap(0, Ordering::Relaxed);
+    if onset_ns > 0 {
+        tap.store
+            .record_direction_delay_ms(direction_id, duration_ms(onset_ns, now_ns));
+    }
+    if direction_id == AudioDirection::Microphone {
+        let horizon_ns = u64::try_from(
+            playout_until
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_nanos(),
+        )
+        .unwrap_or(0);
+        tap.store.publish_outgoing_pcm(
+            now_ns.saturating_add(horizon_ns),
+            frame.format().sample_rate_hz(),
+            frame.pcm(),
+        );
+    }
+}
+
+#[cfg(test)]
 async fn drive_playback_smoothing<W: PlaybackSink>(
     direction_id: AudioDirection,
     buffer: &PlaybackBuffer,
     sink: &mut W,
     observer: &dyn DuplexRuntimeObserver,
+) -> Result<(), &'static str> {
+    drive_playback_smoothing_with_tap(direction_id, buffer, sink, observer, None).await
+}
+
+async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
+    direction_id: AudioDirection,
+    buffer: &PlaybackBuffer,
+    sink: &mut W,
+    observer: &dyn DuplexRuntimeObserver,
+    video_tap: Option<PlaybackVideoTap>,
 ) -> Result<(), &'static str> {
     let mut streaming = false;
     let mut silent_frames: usize = 0;
@@ -1915,6 +1964,7 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
             last_sample = last_pcm_sample(smoothed.pcm());
             sink.write_frame(&smoothed).await?;
             playout_until = advance_playout_horizon(playout_until, last_format);
+            record_playback_video_tap(video_tap.as_ref(), direction_id, &smoothed, playout_until);
             let _ = observe_playback_write::<()>(
                 Ok(()),
                 direction_id,
@@ -1948,6 +1998,7 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
                 last_sample = last_pcm_sample(frame.pcm());
                 sink.write_frame(&frame).await?;
                 playout_until = advance_playout_horizon(playout_until, last_format);
+                record_playback_video_tap(video_tap.as_ref(), direction_id, &frame, playout_until);
                 let _ = observe_playback_write::<()>(
                     Ok(()),
                     direction_id,
@@ -1971,6 +2022,12 @@ async fn drive_playback_smoothing<W: PlaybackSink>(
                             last_sample = last_pcm_sample(smoothed.pcm());
                             sink.write_frame(&smoothed).await?;
                             playout_until = advance_playout_horizon(playout_until, last_format);
+                            record_playback_video_tap(
+                                video_tap.as_ref(),
+                                direction_id,
+                                &smoothed,
+                                playout_until,
+                            );
                             let _ = observe_playback_write::<()>(
                                 Ok(()),
                                 direction_id,
@@ -2003,6 +2060,7 @@ fn spawn_playback_worker(
     playback: Option<PulsePcmPlayback>,
     buffer: PlaybackBuffer,
     observer: Arc<dyn DuplexRuntimeObserver>,
+    video_tap: Option<PlaybackVideoTap>,
 ) -> (
     tokio::task::JoinHandle<()>,
     oneshot::Receiver<DuplexRuntimeError>,
@@ -2014,8 +2072,14 @@ fn spawn_playback_worker(
             stream_name: playback_stream_name,
             playback,
         };
-        if let Err(stage) =
-            drive_playback_smoothing(direction_id, &buffer, &mut sink, observer.as_ref()).await
+        if let Err(stage) = drive_playback_smoothing_with_tap(
+            direction_id,
+            &buffer,
+            &mut sink,
+            observer.as_ref(),
+            video_tap,
+        )
+        .await
         {
             let _ = error_tx.send(direction_runtime_error(direction_id, stage));
         }
@@ -2088,6 +2152,11 @@ async fn run_direction(
     let mut debug_text_rx = store.as_ref().map(RuntimeStore::subscribe_debug_text);
     let playback_buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
     let initial_playback = direction.playback.take();
+    let armed_onset_ns = Arc::new(AtomicU64::new(0));
+    let video_tap = store.as_ref().map(|store| PlaybackVideoTap {
+        store: store.clone(),
+        armed_onset_ns: Arc::clone(&armed_onset_ns),
+    });
     let (playback_task, mut playback_error_rx) = spawn_playback_worker(
         direction.launch.runtime.direction,
         direction.launch.playback_device.clone(),
@@ -2095,6 +2164,7 @@ async fn run_direction(
         initial_playback,
         playback_buffer.clone(),
         Arc::clone(&observer),
+        video_tap,
     );
     let mut playback_task = Some(playback_task);
 
@@ -2331,6 +2401,7 @@ async fn run_direction(
                     };
                     capture_sequence = capture_sequence.saturating_add(1);
                     if onset_detector.observe_pcm(frame.pcm()) {
+                        armed_onset_ns.store(frame.capture_monotonic_ns(), Ordering::Relaxed);
                         observer.observe(DuplexRuntimeEvent::SpeechStarted {
                             direction: direction.launch.runtime.direction,
                             utterance_id: direction.session.utterance_id(),
