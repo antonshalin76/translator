@@ -227,12 +227,12 @@ def run_worker(socket_path: str, token_file: str) -> int:
     reset_ref_event = threading.Event()
 
     try:
-        import pyvirtualcam
-
         # Wait briefly for initial CTRL_JSON before opening devices
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not ipc.state().camera_enabled and not stop_event.is_set():
             time.sleep(0.02)
+
+        import pyvirtualcam
 
         initial_camera_dev = ipc.state().camera_device
 
