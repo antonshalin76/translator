@@ -2171,22 +2171,46 @@ async fn patch_video_enforces_auth_validation_coupling_and_invokes_controller() 
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // Invalid video device path rejected
-    let bad_dev = router
+    // Invalid video device path or virtual camera loopback self-reference rejected
+    for bad_dev_body in [
+        r#"{"camera_device":"/etc/passwd"}"#,
+        r#"{"camera_device":"/dev/video42"}"#,
+    ] {
+        let bad_dev = router
+            .clone()
+            .oneshot(request(
+                Method::PATCH,
+                "/v1/video",
+                Some(TOKEN),
+                Body::from(bad_dev_body),
+            ))
+            .await
+            .unwrap();
+        assert_problem(
+            bad_dev,
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            "invalid_video_device",
+        )
+        .await;
+    }
+
+    // Invalid monitor source rejected
+    let bad_mon = router
         .clone()
         .oneshot(request(
             Method::PATCH,
             "/v1/video",
             Some(TOKEN),
-            Body::from(r#"{"camera_device":"/etc/passwd"}"#),
+            Body::from(r#"{"monitor_source":"not-a-source"}"#),
         ))
         .await
         .unwrap();
     assert_problem(
-        bad_dev,
+        bad_mon,
         StatusCode::BAD_REQUEST,
         "Bad Request",
-        "invalid_video_device",
+        "invalid_monitor_source",
     )
     .await;
 

@@ -47,6 +47,11 @@ class AdaptiveProfileController:
     def budget_ms(self) -> float:
         return 1000.0 / float(self.profiles[self._idx][2])
 
+    def reset(self) -> None:
+        self._idx = 0
+        self._over_streak = 0
+        self._under_streak = 0
+
     def observe_p95_ms(self, p95_ms: float) -> tuple[int, int, int]:
         budget = self.budget_ms()
         if p95_ms > budget * 1.05:
@@ -68,22 +73,34 @@ class AdaptiveProfileController:
 
 
 class CameraPipeline:
-    """Coordinates slewed pose delay, face tracking, and lazy MuseTalk GPU synthesis."""
+    """Coordinates slewed pose delay, lazy face tracking, and lazy MuseTalk GPU synthesis."""
 
     def __init__(
         self,
         frame_buffer: FrameRingBuffer,
         pcm_buffer: PcmTimelineBuffer,
         delay_clock: SlewedDelayClock,
-        face_tracker: LandmarkFaceTracker,
-        engine_factory: Callable[[], MuseTalkEngine],
+        face_tracker: LandmarkFaceTracker | None = None,
+        engine_factory: Callable[[], MuseTalkEngine] | None = None,
+        tracker_factory: Callable[[], LandmarkFaceTracker] | None = None,
     ) -> None:
         self.frame_buffer = frame_buffer
         self.pcm_buffer = pcm_buffer
         self.delay_clock = delay_clock
         self.face_tracker = face_tracker
-        self._engine_factory = engine_factory
+        self._tracker_factory = tracker_factory or (
+            lambda: LandmarkFaceTracker(model_path=DEFAULT_LANDMARKER_PATH, detect_every=3)
+        )
+        self._engine_factory = engine_factory or (
+            lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30)
+        )
         self._engine: MuseTalkEngine | None = None
+
+    def reset_reference(self) -> None:
+        if self._engine is not None and hasattr(self._engine, "reset_reference"):
+            self._engine.reset_reference()
+        if self.face_tracker is not None and hasattr(self.face_tracker, "reset"):
+            self.face_tracker.reset()
 
     def render_frame(
         self,
@@ -91,6 +108,8 @@ class CameraPipeline:
         dt_s: float,
         lipsync_enabled: bool,
         target_delay_ms: float,
+        render_size: tuple[int, int] | None = None,
+        active_fps: int = 30,
     ) -> np.ndarray | None:
         if not lipsync_enabled:
             self.delay_clock.reset(0.0)
@@ -106,10 +125,19 @@ class CameraPipeline:
         if sampled is None:
             return None
 
+        if self.face_tracker is None:
+            self.face_tracker = self._tracker_factory()
         if self._engine is None:
             self._engine = self._engine_factory()
+        if hasattr(self._engine, "set_fps"):
+            self._engine.set_fps(active_fps)
 
         pose_frame = sampled[1]
+        if render_size is not None and (
+            pose_frame.shape[1] != render_size[0] or pose_frame.shape[0] != render_size[1]
+        ):
+            pose_frame = cv2.resize(pose_frame, render_size, interpolation=cv2.INTER_AREA)
+
         tracked = self.face_tracker.track(pose_frame)
         if not tracked.active or tracked.box is None or tracked.mask is None:
             return pose_frame
@@ -149,48 +177,71 @@ def run_worker(socket_path: str, token_file: str) -> int:
     ipc = VideoIpcClient(socket_path=socket_path, token_path=token_file, pcm_buffer=pcm_buffer)
     ipc.start()
 
-    # Wait briefly for initial CTRL_JSON before opening devices
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and not ipc.state().camera_enabled and not stop_event.is_set():
-        time.sleep(0.02)
-
-    state = ipc.state()
-    cap = _open_v4l2_capture(state.camera_device)
-    if not cap.isOpened():
-        ipc.send_telemetry(worker="camera", state="error", active_fps=0, error_code="camera_open_failed")
-        ipc.stop()
-        return 1
-
-    active_camera_dev = state.camera_device
-
-    def capture_loop() -> None:
-        nonlocal cap, active_camera_dev
-        while not stop_event.is_set():
-            desired_dev = ipc.state().camera_device
-            if desired_dev != active_camera_dev:
-                cap.release()
-                cap = _open_v4l2_capture(desired_dev)
-                active_camera_dev = desired_dev
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                frame_buffer.push(time.monotonic_ns(), frame)
-            else:
-                time.sleep(0.01)
-
-    cap_thread = threading.Thread(target=capture_loop, name="camera-capture", daemon=True)
-    cap_thread.start()
-
-    pipeline = CameraPipeline(
-        frame_buffer=frame_buffer,
-        pcm_buffer=pcm_buffer,
-        delay_clock=SlewedDelayClock(max_slew_ms_per_sec=250.0, max_delay_ms=6000.0),
-        face_tracker=LandmarkFaceTracker(model_path=DEFAULT_LANDMARKER_PATH, detect_every=3),
-        engine_factory=lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30),
-    )
-    profile_ctrl = AdaptiveProfileController()
-    latencies_ms: deque[float] = deque(maxlen=30)
+    cap: cv2.VideoCapture | None = None
+    cap_thread: threading.Thread | None = None
+    errored = False
+    capture_error = threading.Event()
+    reset_ref_event = threading.Event()
 
     try:
+        # Wait briefly for initial CTRL_JSON before opening devices
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not ipc.state().camera_enabled and not stop_event.is_set():
+            time.sleep(0.02)
+
+        state = ipc.state()
+        cap = _open_v4l2_capture(state.camera_device)
+        if not cap.isOpened():
+            errored = True
+            ipc.send_telemetry(worker="camera", state="error", active_fps=0, error_code="camera_open_failed")
+            return 1
+
+        active_camera_dev = state.camera_device
+
+        def capture_loop() -> None:
+            nonlocal cap, active_camera_dev
+            while not stop_event.is_set():
+                desired_dev = ipc.state().camera_device
+                if desired_dev != active_camera_dev:
+                    cap.release()
+                    frame_buffer.clear()
+                    reset_ref_event.set()
+                    cap = _open_v4l2_capture(desired_dev)
+                    active_camera_dev = desired_dev
+                    if cap.isOpened():
+                        capture_error.clear()
+                    else:
+                        capture_error.set()
+                        ipc.send_telemetry(
+                            worker="camera",
+                            state="error",
+                            active_fps=0,
+                            error_code="camera_open_failed",
+                        )
+                if not cap.isOpened():
+                    time.sleep(0.05)
+                    continue
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    frame_buffer.push(time.monotonic_ns(), frame)
+                else:
+                    time.sleep(0.01)
+
+        cap_thread = threading.Thread(target=capture_loop, name="camera-capture", daemon=True)
+        cap_thread.start()
+
+        pipeline = CameraPipeline(
+            frame_buffer=frame_buffer,
+            pcm_buffer=pcm_buffer,
+            delay_clock=SlewedDelayClock(max_slew_ms_per_sec=250.0, max_delay_ms=6000.0),
+            tracker_factory=lambda: LandmarkFaceTracker(
+                model_path=DEFAULT_LANDMARKER_PATH, detect_every=3
+            ),
+            engine_factory=lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30),
+        )
+        profile_ctrl = AdaptiveProfileController()
+        latencies_ms: deque[float] = deque(maxlen=30)
+
         vcam_dev = state.virtual_camera_device
         with pyvirtualcam.Camera(
             width=1280,
@@ -201,39 +252,65 @@ def run_worker(socket_path: str, token_file: str) -> int:
         ) as cam:
             last_tel_at = 0.0
             last_tick_ns = time.monotonic_ns()
+            last_synth_ns = 0
+            last_synth_frame: np.ndarray | None = None
             while not stop_event.is_set():
                 cur_state = ipc.state()
-                width, height, fps = profile_ctrl.current()
+                if reset_ref_event.is_set():
+                    reset_ref_event.clear()
+                    pipeline.reset_reference()
+                    last_synth_frame = None
+
                 now_ns = time.monotonic_ns()
                 dt_s = max(1e-3, (now_ns - last_tick_ns) / 1e9)
                 last_tick_ns = now_ns
 
-                t0 = time.perf_counter()
-                target_delay = (
-                    float(cur_state.microphone_delay_ms or 1800) if cur_state.lipsync_enabled else 0.0
-                )
-                out_frame = pipeline.render_frame(
-                    now_ns=now_ns,
-                    dt_s=dt_s,
-                    lipsync_enabled=cur_state.lipsync_enabled,
-                    target_delay_ms=target_delay,
-                )
+                if not cur_state.lipsync_enabled:
+                    profile_ctrl.reset()
+                    latencies_ms.clear()
+                    last_synth_frame = None
+                    last_synth_ns = 0
+                    width, height, fps = (1280, 720, 30)
+                    out_frame = pipeline.render_frame(
+                        now_ns=now_ns,
+                        dt_s=dt_s,
+                        lipsync_enabled=False,
+                        target_delay_ms=0.0,
+                    )
+                else:
+                    width, height, fps = profile_ctrl.current()
+                    synth_interval_ns = int(1_000_000_000 / max(1, fps))
+                    if last_synth_frame is None or (now_ns - last_synth_ns) >= synth_interval_ns:
+                        t0 = time.perf_counter()
+                        target_delay = float(cur_state.microphone_delay_ms or 1800)
+                        synth_dt = dt_s if last_synth_ns == 0 else max(1e-3, (now_ns - last_synth_ns) / 1e9)
+                        rendered = pipeline.render_frame(
+                            now_ns=now_ns,
+                            dt_s=synth_dt,
+                            lipsync_enabled=True,
+                            target_delay_ms=target_delay,
+                            render_size=(width, height),
+                            active_fps=fps,
+                        )
+                        if rendered is not None:
+                            last_synth_ns = now_ns
+                            last_synth_frame = rendered
+                            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                            if len(latencies_ms) == 30:
+                                p95 = float(np.percentile(list(latencies_ms), 95))
+                                profile_ctrl.observe_p95_ms(p95)
+                                latencies_ms.clear()
+                    out_frame = last_synth_frame
+
                 if out_frame is not None:
-                    if out_frame.shape[1] != width or out_frame.shape[0] != height:
-                        send_frame = cv2.resize(out_frame, (width, height), interpolation=cv2.INTER_AREA)
+                    if out_frame.shape[1] != 1280 or out_frame.shape[0] != 720:
+                        send_frame = cv2.resize(out_frame, (1280, 720), interpolation=cv2.INTER_LINEAR)
                     else:
                         send_frame = out_frame
-                    if send_frame.shape[1] != 1280 or send_frame.shape[0] != 720:
-                        send_frame = cv2.resize(send_frame, (1280, 720), interpolation=cv2.INTER_LINEAR)
                     cam.send(send_frame)
-                    latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-                    if cur_state.lipsync_enabled and len(latencies_ms) == 30:
-                        p95 = float(np.percentile(list(latencies_ms), 95))
-                        profile_ctrl.observe_p95_ms(p95)
-                        latencies_ms.clear()
 
                 now_mono = time.monotonic()
-                if (now_mono - last_tel_at) >= 1.0:
+                if not capture_error.is_set() and (now_mono - last_tel_at) >= 1.0:
                     last_tel_at = now_mono
                     ipc.send_telemetry(
                         worker="camera",
@@ -243,13 +320,17 @@ def run_worker(socket_path: str, token_file: str) -> int:
                     )
                 cam.sleep_until_next_frame()
     except Exception:
+        errored = True
         ipc.send_telemetry(worker="camera", state="error", active_fps=0, error_code="virtual_camera_failed")
         return 1
     finally:
         stop_event.set()
-        cap_thread.join(timeout=1.5)
-        cap.release()
-        ipc.send_telemetry(worker="camera", state="stopped", active_fps=0)
+        if cap_thread is not None:
+            cap_thread.join(timeout=1.5)
+        if cap is not None:
+            cap.release()
+        if not errored and not capture_error.is_set():
+            ipc.send_telemetry(worker="camera", state="stopped", active_fps=0)
         ipc.stop()
     return 0
 

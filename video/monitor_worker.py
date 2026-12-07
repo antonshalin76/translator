@@ -88,6 +88,35 @@ def query_x11_window_geometry(window_id: str) -> tuple[int, int, int, int] | Non
     return parse_xwininfo_geometry(res.stdout)
 
 
+def is_valid_auto_window_meta(meta_stdout: str) -> bool:
+    if WINDOW_TITLE in meta_stdout:
+        return False
+    if "_NET_WM_WINDOW_TYPE_DESKTOP" in meta_stdout or "_NET_WM_WINDOW_TYPE_DOCK" in meta_stdout:
+        return False
+    return True
+
+
+def clip_capture_region(
+    region: tuple[int, int, int, int],
+    bounds: dict[str, int],
+) -> dict[str, int] | None:
+    x, y, w, h = region
+    b_left = int(bounds.get("left", 0))
+    b_top = int(bounds.get("top", 0))
+    b_right = b_left + int(bounds.get("width", 0))
+    b_bottom = b_top + int(bounds.get("height", 0))
+
+    left = max(b_left, int(x))
+    top = max(b_top, int(y))
+    right = min(b_right, int(x) + int(w))
+    bottom = min(b_bottom, int(y) + int(h))
+    clipped_w = right - left
+    clipped_h = bottom - top
+    if clipped_w < 32 or clipped_h < 32:
+        return None
+    return {"left": left, "top": top, "width": clipped_w, "height": clipped_h}
+
+
 def _auto_detect_default_source() -> str:
     display = os.environ.get("DISPLAY")
     if display:
@@ -105,13 +134,13 @@ def _auto_detect_default_source() -> str:
                     geom = query_x11_window_geometry(wid)
                     if geom and geom[2] >= 240 and geom[3] >= 180:
                         meta = subprocess.run(
-                            ["xprop", "-id", wid, "_NET_WM_NAME"],
+                            ["xprop", "-id", wid, "_NET_WM_NAME", "_NET_WM_WINDOW_TYPE"],
                             text=True,
                             capture_output=True,
                             timeout=1.0,
                             check=False,
                         )
-                        if WINDOW_TITLE not in meta.stdout:
+                        if meta.returncode == 0 and is_valid_auto_window_meta(meta.stdout):
                             return f"x11:{wid}"
         except OSError:
             pass
@@ -175,13 +204,25 @@ def run_worker(socket_path: str, token_file: str) -> int:
         sct = mss.mss()
         v4l2_cap: cv2.VideoCapture | None = None
         active_raw: str | None = None
+        cached_auto_source: str | None = None
+        last_auto_probe = 0.0
         spec: MonitorSourceSpec | None = None
         cached_geom: tuple[int, int, int, int] | None = None
         last_geom_check = 0.0
 
         try:
             while not stop_event.is_set():
-                raw = ipc.state().monitor_source or _auto_detect_default_source()
+                loop_t0 = time.monotonic()
+                explicit = ipc.state().monitor_source
+                if explicit:
+                    raw = explicit
+                    cached_auto_source = None
+                else:
+                    if cached_auto_source is None or (loop_t0 - last_auto_probe) >= 1.0 and spec is not None and spec.kind == "x11" and cached_geom is None:
+                        cached_auto_source = _auto_detect_default_source()
+                        last_auto_probe = loop_t0
+                    raw = cached_auto_source
+
                 if raw != active_raw:
                     active_raw = raw
                     frame_buffer.clear()
@@ -212,25 +253,30 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         now_m = time.monotonic()
                         if cached_geom is None or (now_m - last_geom_check) >= 0.5:
                             geom = query_x11_window_geometry(spec.window_id)
-                            if geom is not None:
-                                cached_geom = geom
+                            cached_geom = geom
                             last_geom_check = now_m
+                            if geom is None and not explicit:
+                                cached_auto_source = None
                         region = cached_geom
                     else:
                         region = spec.region
 
                     if region is not None:
-                        x, y, w, h = region
-                        mon = {"left": max(0, x), "top": max(0, y), "width": max(32, w), "height": max(32, h)}
-                        try:
-                            raw_bgra = np.asarray(sct.grab(mon), dtype=np.uint8)
-                            frame_bgr = raw_bgra[:, :, :3].copy()
-                        except Exception:
-                            frame_bgr = None
+                        bounds = sct.monitors[0]
+                        mon = clip_capture_region(region, bounds)
+                        if mon is not None:
+                            try:
+                                raw_bgra = np.asarray(sct.grab(mon), dtype=np.uint8)
+                                frame_bgr = raw_bgra[:, :, :3].copy()
+                            except Exception:
+                                frame_bgr = None
 
                 if frame_bgr is not None:
                     frame_buffer.push(time.monotonic_ns(), frame_bgr)
-                time.sleep(1.0 / 30.0)
+                elapsed = time.monotonic() - loop_t0
+                sleep_s = (1.0 / 30.0) - elapsed
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
         finally:
             if v4l2_cap is not None:
                 v4l2_cap.release()
@@ -239,6 +285,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
     cap_thread = threading.Thread(target=capture_loop, name="monitor-capture", daemon=True)
     cap_thread.start()
 
+    errored = False
     try:
         cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW_TITLE, 960, 540)
@@ -267,6 +314,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 last_tel_at = now_m
                 ipc.send_telemetry(worker="monitor", state="running")
     except Exception:
+        errored = True
         ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_window_failed")
         return 1
     finally:
@@ -276,7 +324,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
             cv2.destroyAllWindows()
         except Exception:
             pass
-        ipc.send_telemetry(worker="monitor", state="stopped")
+        if not errored:
+            ipc.send_telemetry(worker="monitor", state="stopped")
         ipc.stop()
     return 0
 

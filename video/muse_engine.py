@@ -90,7 +90,6 @@ class MuseTalkEngine:
         models_dir: Path | str = DEFAULT_MODELS_DIR,
         device: str = "cuda",
         fps: int = 30,
-        compile_mode: str = "unet_vae",
         ref_refresh_interval_s: float = 2.0,
         fade_in_s: float = 0.08,
         fade_out_s: float = 0.16,
@@ -99,7 +98,7 @@ class MuseTalkEngine:
         self.models_dir = Path(models_dir).expanduser()
         self.device = device
         self.fps = max(1, int(fps))
-        self.compile_mode = compile_mode
+        self.prompt_start = max(0, 20 - 2 * math.ceil(50 / self.fps))
         self.ref_refresh_interval_s = max(0.1, float(ref_refresh_interval_s))
         self.fade_in_s = max(1e-3, float(fade_in_s))
         self.fade_out_s = max(1e-3, float(fade_out_s))
@@ -110,8 +109,6 @@ class MuseTalkEngine:
 
         if self._custom_synthesizer is not None:
             return
-        if self.compile_mode not in ("eager", "unet_vae"):
-            raise ValueError(f"unsupported compile_mode: {self.compile_mode}")
 
         configure_video_cache_env()
         from accelerate import init_empty_weights
@@ -126,7 +123,6 @@ class MuseTalkEngine:
         torch.backends.cudnn.benchmark = True
 
         self.dtype = torch.float16 if self.device == "cuda" else torch.float32
-        self.prompt_start = max(0, 20 - 2 * math.ceil(50 / self.fps))
 
         unet_dir = self.models_dir / "musetalkV15"
         taesd_dir = self.models_dir / "taesd"
@@ -171,15 +167,16 @@ class MuseTalkEngine:
             device=self.device, dtype=self.dtype
         )
 
-        self._run_masked_encode = self._encode_taesd
-        self._run_unet_decode = self._forward_unet_decode
-        if self.compile_mode == "unet_vae":
-            self._run_masked_encode = torch.compile(
-                self._encode_taesd, mode="reduce-overhead", fullgraph=False
-            )
-            self._run_unet_decode = torch.compile(
-                self._forward_unet_decode, mode="reduce-overhead", fullgraph=False
-            )
+        self._run_masked_encode = torch.compile(
+            self._encode_taesd, mode="reduce-overhead", fullgraph=False
+        )
+        self._run_unet_decode = torch.compile(
+            self._forward_unet_decode, mode="reduce-overhead", fullgraph=False
+        )
+
+    def set_fps(self, fps: int) -> None:
+        self.fps = max(1, int(fps))
+        self.prompt_start = max(0, 20 - 2 * math.ceil(50 / self.fps))
 
     def reset_reference(self) -> None:
         self._ref_face_latent = None
@@ -202,8 +199,7 @@ class MuseTalkEngine:
 
         orig_h, orig_w = roi_bgr.shape[:2]
         with torch.inference_mode():
-            if self.compile_mode != "eager":
-                torch.compiler.cudagraph_mark_step_begin()
+            torch.compiler.cudagraph_mark_step_begin()
 
             wav_t = torch.as_tensor(audio_16k, device=self.device, dtype=torch.float32)
             mel = extract_whisper_mel_torch(wav_t).unsqueeze(0).to(dtype=self.dtype)
@@ -228,12 +224,8 @@ class MuseTalkEngine:
 
             masked = face.clone()
             masked[:, :, 128:, :] = -1.0
-            masked_latent = self._run_masked_encode(masked)
-            if self.compile_mode != "eager":
-                masked_latent = masked_latent.clone()
-            decoded = self._run_unet_decode(masked_latent, self._ref_face_latent, cond)
-            if self.compile_mode != "eager":
-                decoded = decoded.clone()
+            masked_latent = self._run_masked_encode(masked).clone()
+            decoded = self._run_unet_decode(masked_latent, self._ref_face_latent, cond).clone()
 
             out_rgb = F.interpolate(
                 decoded.float(),

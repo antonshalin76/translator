@@ -12,7 +12,7 @@ def select_region_json() -> dict[str, object]:
     import mss
 
     with mss.mss() as sct:
-        desktop = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        desktop = sct.monitors[0]
         raw = np.asarray(sct.grab(desktop), dtype=np.uint8)[:, :, :3].copy()
 
     orig_h, orig_w = raw.shape[:2]

@@ -453,6 +453,43 @@ class Task9DesktopRunModeTests(unittest.TestCase):
             )
             self.assertEqual(present.returncode, 0, present.stderr)
 
+    def test_video_setup_fails_when_busy_v4l2loopback_lacks_translator_camera(self) -> None:
+        script_path = ROOT / "scripts/translator-desktop"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            etc_root = tmp_path / "etc"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            loaded_flag = tmp_path / "v4l2_loaded"
+            loaded_flag.write_text("loaded\n")
+
+            (fake_bin / "id").write_text("#!/usr/bin/env bash\nprintf '0\\n'\n")
+            (fake_bin / "modprobe").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "v4l2-ctl").write_text(
+                "#!/usr/bin/env bash\nprintf 'OBS Virtual Camera (platform:v4l2loopback-000):\\n\\t/dev/video10\\n'\n"
+            )
+            for helper in fake_bin.iterdir():
+                helper.chmod(0o700)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{fake_bin}:{env['PATH']}",
+                    "TRANSLATOR_V4L2_ETC_ROOT": str(etc_root),
+                    "TRANSLATOR_V4L2_SYSFS_MODULE": str(loaded_flag),
+                }
+            )
+            busy = subprocess.run(
+                [str(script_path), "video-setup"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn("Translator_Camera", busy.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

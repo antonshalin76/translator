@@ -77,7 +77,6 @@ pub struct VideoPatch {
     pub camera_enabled: Option<bool>,
     pub lipsync_enabled: Option<bool>,
     pub camera_device: Option<String>,
-    pub virtual_camera_device: Option<String>,
     pub monitor_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub monitor_source: Option<Option<String>>,
@@ -346,6 +345,7 @@ pub struct RuntimeStore {
     debug_capture_deadline: watch::Sender<Option<u64>>,
     video_pcm_tx: broadcast::Sender<OutgoingPcmChunk>,
     video_watch: watch::Sender<VideoState>,
+    video_worker_errors: Arc<Mutex<(Option<String>, Option<String>)>>,
     monotonic_origin: Instant,
 }
 
@@ -381,6 +381,7 @@ impl RuntimeStore {
             debug_capture_deadline,
             video_pcm_tx,
             video_watch,
+            video_worker_errors: Arc::new(Mutex::new((None, None))),
             monotonic_origin: Instant::now(),
         }
     }
@@ -412,18 +413,20 @@ impl RuntimeStore {
     }
 
     pub fn patch_video(&self, patch: VideoPatch) -> Result<RuntimeSnapshot, RuntimeMutationError> {
+        let virtual_camera = self
+            .snapshot
+            .read()
+            .expect("runtime state lock poisoned")
+            .video
+            .virtual_camera_device
+            .clone();
         if let Some(device) = patch.camera_device.as_deref()
-            && !is_valid_video_device(device)
-        {
-            return Err(RuntimeMutationError::InvalidVideoDevice);
-        }
-        if let Some(device) = patch.virtual_camera_device.as_deref()
-            && !is_valid_video_device(device)
+            && (!is_valid_video_device(device) || device == virtual_camera)
         {
             return Err(RuntimeMutationError::InvalidVideoDevice);
         }
         if let Some(Some(source)) = patch.monitor_source.as_ref()
-            && !is_valid_monitor_source(source)
+            && !is_valid_monitor_source(source, &virtual_camera)
         {
             return Err(RuntimeMutationError::InvalidMonitorSource);
         }
@@ -431,13 +434,14 @@ impl RuntimeStore {
             return Err(RuntimeMutationError::InvalidVideoCoupling);
         }
 
+        let mut errors = self
+            .video_worker_errors
+            .lock()
+            .expect("video worker error mutex poisoned");
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         let previous = snapshot.video.clone();
         if let Some(camera_device) = patch.camera_device {
             snapshot.video.camera_device = camera_device;
-        }
-        if let Some(virtual_camera_device) = patch.virtual_camera_device {
-            snapshot.video.virtual_camera_device = virtual_camera_device;
         }
         if let Some(monitor_enabled) = patch.monitor_enabled {
             snapshot.video.monitor_enabled = monitor_enabled;
@@ -470,10 +474,13 @@ impl RuntimeStore {
             snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
             snapshot.video.active_fps = 0;
             snapshot.video.active_resolution = None;
+            errors.0 = None;
         }
         if !snapshot.video.monitor_enabled {
             snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
+            errors.1 = None;
         }
+        snapshot.video.last_error_code = errors.0.clone().or_else(|| errors.1.clone());
         let changed = snapshot.video != previous;
         let next_video = snapshot.video.clone();
         let out = snapshot.clone();
@@ -518,6 +525,10 @@ impl RuntimeStore {
         active_resolution: Option<String>,
         error_code: Option<String>,
     ) {
+        let mut errors = self
+            .video_worker_errors
+            .lock()
+            .expect("video worker error mutex poisoned");
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         let previous = snapshot.video.clone();
         match worker {
@@ -529,19 +540,23 @@ impl RuntimeStore {
                 if active_resolution.is_some() || status == VideoWorkerStatus::Stopped {
                     snapshot.video.active_resolution = active_resolution;
                 }
-                snapshot.video.last_error_code = error_code;
+                errors.0 = error_code.clone();
+                snapshot.video.last_error_code = error_code.or_else(|| errors.1.clone());
             }
             "monitor" => {
                 snapshot.video.monitor_worker_state = status;
-                if error_code.is_some() || status == VideoWorkerStatus::Stopped {
-                    snapshot.video.last_error_code = error_code;
+                if status == VideoWorkerStatus::Stopped && error_code.is_none() {
+                    snapshot.video.monitor_enabled = false;
                 }
+                errors.1 = error_code.clone();
+                snapshot.video.last_error_code = error_code.or_else(|| errors.0.clone());
             }
             _ => return,
         }
         let changed = snapshot.video != previous;
         let next_video = snapshot.video.clone();
         drop(snapshot);
+        drop(errors);
         if changed {
             self.video_watch.send_replace(next_video);
             self.publish_snapshot_changed();
@@ -1046,8 +1061,35 @@ fn is_valid_video_device(device: &str) -> bool {
         })
 }
 
-fn is_valid_monitor_source(source: &str) -> bool {
-    !source.is_empty() && source.len() <= 256 && !source.chars().any(char::is_control)
+fn is_valid_monitor_source(source: &str, virtual_camera_device: &str) -> bool {
+    if source.is_empty() || source.len() > 256 || source.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some(wid) = source.strip_prefix("x11:") {
+        return wid.strip_prefix("0x").is_some_and(|hex| {
+            !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    }
+    if let Some(coords) = source.strip_prefix("region:") {
+        let mut parts = coords.split(',');
+        let (Some(x), Some(y), Some(w), Some(h), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        return x.trim().parse::<i32>().is_ok()
+            && y.trim().parse::<i32>().is_ok()
+            && w.trim().parse::<u32>().is_ok_and(|val| val > 0)
+            && h.trim().parse::<u32>().is_ok_and(|val| val > 0);
+    }
+    if let Some(dev) = source.strip_prefix("v4l2:") {
+        return is_valid_video_device(dev) && dev != virtual_camera_device;
+    }
+    false
 }
 
 fn direction_mut(
@@ -1284,6 +1326,92 @@ mod tests {
             .expect("disabling camera should force lipsync off");
         assert!(!snap.video.camera_enabled);
         assert!(!snap.video.lipsync_enabled);
+
+        assert_eq!(
+            store
+                .patch_video(super::VideoPatch {
+                    camera_device: Some("/dev/video42".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+            RuntimeMutationError::InvalidVideoDevice
+        );
+        for bad_source in [
+            "",
+            "invalid:foo",
+            "x11:not-hex",
+            "region:1,2,0,4",
+            "v4l2:/dev/video42",
+        ] {
+            assert_eq!(
+                store
+                    .patch_video(super::VideoPatch {
+                        monitor_source: Some(Some(bad_source.to_owned())),
+                        ..Default::default()
+                    })
+                    .unwrap_err(),
+                RuntimeMutationError::InvalidMonitorSource,
+                "expected invalid monitor source for {bad_source}"
+            );
+        }
+        assert!(
+            store
+                .patch_video(super::VideoPatch {
+                    monitor_source: Some(Some("region:-1920,0,1280,720".to_owned())),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn video_worker_telemetry_preserves_sibling_errors_and_syncs_monitor_stop() {
+        let store = RuntimeStore::default();
+        store
+            .patch_video(super::VideoPatch {
+                camera_enabled: Some(true),
+                monitor_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Monitor error must survive camera healthy heartbeat.
+        store.update_video_worker_telemetry(
+            "monitor",
+            super::VideoWorkerStatus::Error,
+            None,
+            None,
+            Some("monitor_window_failed".to_owned()),
+        );
+        store.update_video_worker_telemetry(
+            "camera",
+            super::VideoWorkerStatus::Running,
+            Some(30),
+            Some("1280x720".to_owned()),
+            None,
+        );
+        assert_eq!(
+            store.snapshot().video.last_error_code.as_deref(),
+            Some("monitor_window_failed")
+        );
+
+        // Monitor clean Running clears its own error, and clean Stopped turns monitor_enabled off.
+        store.update_video_worker_telemetry(
+            "monitor",
+            super::VideoWorkerStatus::Running,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(store.snapshot().video.last_error_code, None);
+        store.update_video_worker_telemetry(
+            "monitor",
+            super::VideoWorkerStatus::Stopped,
+            None,
+            None,
+            None,
+        );
+        assert!(!store.snapshot().video.monitor_enabled);
     }
 
     #[test]

@@ -75,6 +75,20 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
         self.assertAlmostEqual(delay_ms, 1000.0, places=2)
         self.assertEqual(int(frame[0, 0, 0]), 25)
 
+    def test_auto_window_meta_filters_and_region_clipping(self) -> None:
+        from monitor_worker import clip_capture_region, is_valid_auto_window_meta
+
+        self.assertFalse(is_valid_auto_window_meta('_NET_WM_NAME = "Translator Monitor"\n'))
+        self.assertFalse(is_valid_auto_window_meta('_NET_WM_WINDOW_TYPE = _NET_WM_WINDOW_TYPE_DOCK\n'))
+        self.assertTrue(is_valid_auto_window_meta('_NET_WM_NAME = "Zoom"\n_NET_WM_WINDOW_TYPE = _NET_WM_WINDOW_TYPE_NORMAL\n'))
+
+        bounds = {"left": -1920, "top": 0, "width": 3840, "height": 1080}
+        self.assertEqual(
+            clip_capture_region((-1950, -10, 640, 480), bounds),
+            {"left": -1920, "top": 0, "width": 610, "height": 470},
+        )
+        self.assertIsNone(clip_capture_region((5000, 0, 640, 480), bounds))
+
 
 if __name__ == "__main__":
     unittest.main()

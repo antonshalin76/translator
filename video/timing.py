@@ -120,10 +120,12 @@ class PcmTimelineBuffer:
         g = math.gcd(self.sample_rate_out, self.sample_rate_in)
         self._up = self.sample_rate_out // g
         self._down = self.sample_rate_in // g
+        self._lock = threading.Lock()
         self._chunks: Deque[tuple[int, int, np.ndarray]] = deque()
 
     def clear(self) -> None:
-        self._chunks.clear()
+        with self._lock:
+            self._chunks.clear()
 
     def push_chunk(self, pcm_24k: np.ndarray, playout_end_ns: int) -> None:
         arr = np.asarray(pcm_24k)
@@ -145,11 +147,11 @@ class PcmTimelineBuffer:
         end_ns = int(playout_end_ns)
         dur_ns = round(resampled.size * 1_000_000_000 / self.sample_rate_out)
         start_ns = end_ns - dur_ns
-        self._chunks.append((start_ns, end_ns, resampled))
-
         cutoff_ns = end_ns - self.max_duration_ns
-        while self._chunks and self._chunks[0][1] < cutoff_ns:
-            self._chunks.popleft()
+        with self._lock:
+            self._chunks.append((start_ns, end_ns, resampled))
+            while self._chunks and self._chunks[0][1] < cutoff_ns:
+                self._chunks.popleft()
 
     def window_at(
         self,
@@ -159,14 +161,16 @@ class PcmTimelineBuffer:
     ) -> tuple[np.ndarray, bool, float]:
         total_samples = round((float(left_ms) + float(right_ms)) * self.sample_rate_out / 1000.0)
         out = np.zeros(max(1, total_samples), dtype=np.float32)
-        if not self._chunks:
+        with self._lock:
+            chunks = tuple(self._chunks)
+        if not chunks:
             return out, False, 0.0
 
         win_start_ns = int(pts_ns) - round(float(left_ms) * 1_000_000.0)
         win_end_ns = win_start_ns + round(out.size * 1_000_000_000 / self.sample_rate_out)
         ns_per_sample = 1_000_000_000.0 / self.sample_rate_out
 
-        for c_start_ns, c_end_ns, samples in self._chunks:
+        for c_start_ns, c_end_ns, samples in chunks:
             if c_end_ns <= win_start_ns or c_start_ns >= win_end_ns:
                 continue
             ov_start = max(win_start_ns, c_start_ns)

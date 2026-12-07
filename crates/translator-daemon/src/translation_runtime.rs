@@ -1892,6 +1892,7 @@ fn advance_playout_horizon(
 struct PlaybackVideoTap {
     store: RuntimeStore,
     armed_onset_ns: Arc<AtomicU64>,
+    playback_active: Arc<AtomicBool>,
 }
 
 fn record_playback_video_tap(
@@ -1899,6 +1900,7 @@ fn record_playback_video_tap(
     direction_id: AudioDirection,
     frame: &PcmFrame,
     playout_until: tokio::time::Instant,
+    onset_pending: &mut bool,
 ) {
     let Some(tap) = tap else {
         return;
@@ -1907,10 +1909,13 @@ fn record_playback_video_tap(
         return;
     }
     let now_ns = monotonic_ns();
-    let onset_ns = tap.armed_onset_ns.swap(0, Ordering::Relaxed);
-    if onset_ns > 0 {
-        tap.store
-            .record_direction_delay_ms(direction_id, duration_ms(onset_ns, now_ns));
+    if *onset_pending {
+        *onset_pending = false;
+        let onset_ns = tap.armed_onset_ns.swap(0, Ordering::Relaxed);
+        if onset_ns > 0 {
+            tap.store
+                .record_direction_delay_ms(direction_id, duration_ms(onset_ns, now_ns));
+        }
     }
     if direction_id == AudioDirection::Microphone {
         let horizon_ns = u64::try_from(
@@ -1945,6 +1950,7 @@ async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
     video_tap: Option<PlaybackVideoTap>,
 ) -> Result<(), &'static str> {
     let mut streaming = false;
+    let mut onset_pending = false;
     let mut silent_frames: usize = 0;
     let mut last_sample = 0_i16;
     let mut last_format = StreamPcmFormat::provider_output_default();
@@ -1964,7 +1970,17 @@ async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
             last_sample = last_pcm_sample(smoothed.pcm());
             sink.write_frame(&smoothed).await?;
             playout_until = advance_playout_horizon(playout_until, last_format);
-            record_playback_video_tap(video_tap.as_ref(), direction_id, &smoothed, playout_until);
+            if let Some(tap) = video_tap.as_ref() {
+                tap.playback_active.store(true, Ordering::Relaxed);
+            }
+            onset_pending = true;
+            record_playback_video_tap(
+                video_tap.as_ref(),
+                direction_id,
+                &smoothed,
+                playout_until,
+                &mut onset_pending,
+            );
             let _ = observe_playback_write::<()>(
                 Ok(()),
                 direction_id,
@@ -1998,7 +2014,13 @@ async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
                 last_sample = last_pcm_sample(frame.pcm());
                 sink.write_frame(&frame).await?;
                 playout_until = advance_playout_horizon(playout_until, last_format);
-                record_playback_video_tap(video_tap.as_ref(), direction_id, &frame, playout_until);
+                record_playback_video_tap(
+                    video_tap.as_ref(),
+                    direction_id,
+                    &frame,
+                    playout_until,
+                    &mut onset_pending,
+                );
                 let _ = observe_playback_write::<()>(
                     Ok(()),
                     direction_id,
@@ -2027,6 +2049,7 @@ async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
                                 direction_id,
                                 &smoothed,
                                 playout_until,
+                                &mut onset_pending,
                             );
                             let _ = observe_playback_write::<()>(
                                 Ok(()),
@@ -2046,7 +2069,11 @@ async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
                 }
                 if !resumed {
                     streaming = false;
+                    onset_pending = false;
                     silent_frames = 0;
+                    if let Some(tap) = video_tap.as_ref() {
+                        tap.playback_active.store(false, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -2153,9 +2180,11 @@ async fn run_direction(
     let playback_buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
     let initial_playback = direction.playback.take();
     let armed_onset_ns = Arc::new(AtomicU64::new(0));
+    let playback_active = Arc::new(AtomicBool::new(false));
     let video_tap = store.as_ref().map(|store| PlaybackVideoTap {
         store: store.clone(),
         armed_onset_ns: Arc::clone(&armed_onset_ns),
+        playback_active: Arc::clone(&playback_active),
     });
     let (playback_task, mut playback_error_rx) = spawn_playback_worker(
         direction.launch.runtime.direction,
@@ -2401,7 +2430,9 @@ async fn run_direction(
                     };
                     capture_sequence = capture_sequence.saturating_add(1);
                     if onset_detector.observe_pcm(frame.pcm()) {
-                        armed_onset_ns.store(frame.capture_monotonic_ns(), Ordering::Relaxed);
+                        if !playback_active.load(Ordering::Relaxed) {
+                            armed_onset_ns.store(frame.capture_monotonic_ns(), Ordering::Relaxed);
+                        }
                         observer.observe(DuplexRuntimeEvent::SpeechStarted {
                             direction: direction.launch.runtime.direction,
                             utterance_id: direction.session.utterance_id(),
@@ -3504,6 +3535,84 @@ mod tests {
             assert_eq!(decode_samples(frames[13].pcm())[0], 6_000);
         }
         assert_eq!(observer.events.lock().unwrap().len(), 13);
+
+        buffer.close();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_video_tap_ignores_overlapping_speech_onset_during_active_playout() {
+        struct RecordingSink {
+            frames: Arc<Mutex<Vec<PcmFrame>>>,
+        }
+        impl PlaybackSink for RecordingSink {
+            async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), &'static str> {
+                self.frames.lock().unwrap().push(frame.clone());
+                Ok(())
+            }
+        }
+        let store = RuntimeStore::default();
+        let buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
+        let observer = Arc::new(RecordingObserver::default());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            frames: Arc::clone(&written),
+        };
+        let armed_onset_ns = Arc::new(AtomicU64::new(0));
+        let playback_active = Arc::new(AtomicBool::new(false));
+        let tap = PlaybackVideoTap {
+            store: store.clone(),
+            armed_onset_ns: Arc::clone(&armed_onset_ns),
+            playback_active: Arc::clone(&playback_active),
+        };
+
+        let worker_buffer = buffer.clone();
+        let worker_observer = Arc::clone(&observer);
+        let task = tokio::spawn(async move {
+            drive_playback_smoothing_with_tap(
+                AudioDirection::Microphone,
+                &worker_buffer,
+                &mut sink,
+                worker_observer.as_ref(),
+                Some(tap),
+            )
+            .await
+        });
+
+        let uid = uuid::Uuid::new_v4();
+        // Arm initial onset 2 seconds in the past so the first idle->streaming transition records ~2000ms.
+        let now_ns = monotonic_ns();
+        armed_onset_ns.store(now_ns.saturating_sub(2_000_000_000), Ordering::Relaxed);
+        for seq in 0..4_u64 {
+            buffer.push_frame(
+                pcm_frame_with_sample(seq, 7_000),
+                QueuedPlaybackMetadata {
+                    utterance_id: uid,
+                    sequence: seq,
+                    provider_monotonic_ns: seq * 20_000_000,
+                    enqueued_monotonic_ns: seq * 20_000_000,
+                },
+            );
+        }
+        tokio::task::yield_now().await;
+        assert!(playback_active.load(Ordering::Relaxed));
+        let recorded_initial = store.snapshot().video.microphone_delay_ms;
+        assert!(recorded_initial >= 1800, "got {recorded_initial}");
+
+        // Simulate overlapping onset arriving mid-burst while streaming == true: must NOT overwrite delay.
+        armed_onset_ns.store(monotonic_ns(), Ordering::Relaxed);
+        buffer.push_frame(
+            pcm_frame_with_sample(4, 7_000),
+            QueuedPlaybackMetadata {
+                utterance_id: uid,
+                sequence: 4,
+                provider_monotonic_ns: 80_000_000,
+                enqueued_monotonic_ns: 80_000_000,
+            },
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(store.snapshot().video.microphone_delay_ms, recorded_initial);
+        assert_ne!(armed_onset_ns.load(Ordering::Relaxed), 0);
 
         buffer.close();
         task.await.unwrap().unwrap();

@@ -129,6 +129,9 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
             ctrl.observe_p95_ms(12.0)
         self.assertEqual(ctrl.current(), (1280, 720, 20))
 
+        ctrl.reset()
+        self.assertEqual(ctrl.current(), (1280, 720, 30))
+
     def test_camera_pipeline_passthrough_skips_delay_and_gpu_while_lipsync_uses_delayed_pose(self) -> None:
         from camera_worker import CameraPipeline
         from face_tracker import FaceObservation, LandmarkFaceTracker
@@ -136,15 +139,26 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         from timing import FrameRingBuffer, PcmTimelineBuffer, SlewedDelayClock
 
         synth_calls = 0
+        tracker_built = 0
 
         def fake_synth(roi: np.ndarray, _audio: np.ndarray) -> np.ndarray:
             nonlocal synth_calls
             synth_calls += 1
             return np.full_like(roi, 240)
 
-        tracker = LandmarkFaceTracker(
-            detector=lambda _f: [FaceObservation(box=(10.0, 10.0, 50.0, 50.0), yaw_deg=0.0, confidence=0.99)]
-        )
+        def build_tracker() -> LandmarkFaceTracker:
+            nonlocal tracker_built
+            tracker_built += 1
+            return LandmarkFaceTracker(
+                detector=lambda f: [
+                    FaceObservation(
+                        box=(f.shape[1] * 0.2, f.shape[0] * 0.2, f.shape[1] * 0.8, f.shape[0] * 0.8),
+                        yaw_deg=0.0,
+                        confidence=0.99,
+                    )
+                ]
+            )
+
         engine = MuseTalkEngine(synthesizer=fake_synth, fade_in_s=0.02, fade_out_s=0.1)
         frames = FrameRingBuffer(max_frames=32)
         pcm = PcmTimelineBuffer()
@@ -154,7 +168,7 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
             frame_buffer=frames,
             pcm_buffer=pcm,
             delay_clock=delay_clock,
-            face_tracker=tracker,
+            tracker_factory=build_tracker,
             engine_factory=lambda: engine,
         )
 
@@ -164,26 +178,34 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         frames.push(1_000_000_000, f_old)
         frames.push(2_000_000_000, f_new)
 
-        # Lip-sync OFF -> raw latest frame (90), 0 ms delay, zero GPU calls
+        # Lip-sync OFF -> raw latest frame (90), 0 ms delay, zero tracker/GPU construction
         out_off = pipeline.render_frame(
             now_ns=2_000_000_000, dt_s=0.04, lipsync_enabled=False, target_delay_ms=1000.0
         )
         self.assertIsNotNone(out_off)
         self.assertEqual(int(out_off[0, 0, 0]), 90)
         self.assertEqual(synth_calls, 0)
+        self.assertEqual(tracker_built, 0)
 
         # Push translated speech PCM around delayed playout timestamp (~1.0s -> 2.0s)
         tone = 0.3 * np.sin(2.0 * np.pi * 220.0 * (np.arange(24000, dtype=np.float32) / 24000.0))
         pcm.push_chunk(tone.astype(np.float32), playout_end_ns=2_500_000_000)
 
-        # Lip-sync ON with 1000 ms pose delay -> samples f_old (value=30 outside mouth, 240 inside jaw ROI)
+        # Lip-sync ON with 1000 ms pose delay & scaled render_size -> scales before inference
         out_on = pipeline.render_frame(
-            now_ns=2_000_000_000, dt_s=0.2, lipsync_enabled=True, target_delay_ms=1000.0
+            now_ns=2_000_000_000,
+            dt_s=0.2,
+            lipsync_enabled=True,
+            target_delay_ms=1000.0,
+            render_size=(48, 48),
+            active_fps=20,
         )
         self.assertIsNotNone(out_on)
+        self.assertEqual(out_on.shape[:2], (48, 48))
         self.assertEqual(synth_calls, 1)
+        self.assertEqual(tracker_built, 1)
         self.assertEqual(int(out_on[0, 0, 0]), 30)
-        self.assertGreater(int(out_on[36, 30, 0]), 200)
+        self.assertGreater(int(out_on[27, 24, 0]), 200)
 
 
 if __name__ == "__main__":

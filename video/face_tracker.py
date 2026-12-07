@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import math
 from pathlib import Path
 from typing import Callable, Sequence
@@ -33,8 +34,9 @@ class TrackedFace:
     active: bool
 
 
+@functools.lru_cache(maxsize=32)
 def build_feathered_jaw_mask(height: int, width: int) -> np.ndarray:
-    """Builds a smooth [0, 1] float32 lower-face/jaw elliptical alpha mask without square seams."""
+    """Builds a cached, bounded read-only [0, 1] float32 lower-face/jaw elliptical alpha mask."""
     h = max(1, int(height))
     w = max(1, int(width))
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -44,7 +46,9 @@ def build_feathered_jaw_mask(height: int, width: int) -> np.ndarray:
     rx = max(1.0, 0.34 * w)
     dist = np.sqrt(np.square((ys - cy) / ry) + np.square((xs - cx) / rx))
     t = np.clip((dist - 0.55) / 0.45, 0.0, 1.0)
-    return (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+    mask = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+    mask.setflags(write=False)
+    return mask
 
 
 class MediaPipeFaceDetector:
@@ -127,15 +131,11 @@ class LandmarkFaceTracker:
         self._ema_box: tuple[float, float, float, float] | None = None
         self._last_obs: Sequence[FaceObservation] = ()
         self._frame_count = 0
-        self._mask_cache: dict[tuple[int, int], np.ndarray] = {}
 
-    def _get_mask(self, height: int, width: int) -> np.ndarray:
-        key = (height, width)
-        cached = self._mask_cache.get(key)
-        if cached is None:
-            cached = build_feathered_jaw_mask(height, width)
-            self._mask_cache[key] = cached
-        return cached
+    def reset(self) -> None:
+        self._ema_box = None
+        self._last_obs = ()
+        self._frame_count = 0
 
     def track(self, frame_bgr: np.ndarray) -> TrackedFace:
         if self._frame_count % self.detect_every == 0 or not self._last_obs:
@@ -169,7 +169,7 @@ class LandmarkFaceTracker:
         y1 = max(0, min(h - 2, round(smoothed[1])))
         x2 = max(x1 + 2, min(w, round(smoothed[2])))
         y2 = max(y1 + 2, min(h, round(smoothed[3])))
-        mask = self._get_mask(y2 - y1, x2 - x1)
+        mask = build_feathered_jaw_mask(y2 - y1, x2 - x1)
         return TrackedFace(
             box=(x1, y1, x2, y2),
             mask=mask,

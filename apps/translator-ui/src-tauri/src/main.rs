@@ -218,7 +218,6 @@ fn translator_set_video(
     camera_enabled: Option<bool>,
     lipsync_enabled: Option<bool>,
     camera_device: Option<String>,
-    virtual_camera_device: Option<String>,
     monitor_enabled: Option<bool>,
     monitor_source: Option<String>,
     clear_monitor_source: Option<bool>,
@@ -232,9 +231,6 @@ fn translator_set_video(
     }
     if let Some(val) = camera_device {
         payload.insert("camera_device".to_owned(), Value::String(val));
-    }
-    if let Some(val) = virtual_camera_device {
-        payload.insert("virtual_camera_device".to_owned(), Value::String(val));
     }
     if let Some(val) = monitor_enabled {
         payload.insert("monitor_enabled".to_owned(), Value::Bool(val));

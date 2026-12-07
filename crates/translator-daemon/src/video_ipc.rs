@@ -171,46 +171,55 @@ async fn handle_video_client(
         return;
     }
 
-    let mut pcm_rx = store.subscribe_outgoing_pcm();
-    let mut read_inner = reader.into_inner();
-    loop {
-        tokio::select! {
-            ctrl_changed = ctrl_rx.changed() => {
-                if ctrl_changed.is_err() {
-                    break;
+    let write_loop = async {
+        let mut pcm_rx = store.subscribe_outgoing_pcm();
+        loop {
+            tokio::select! {
+                ctrl_changed = ctrl_rx.changed() => {
+                    if ctrl_changed.is_err() {
+                        break;
+                    }
+                    let next_state = ctrl_rx.borrow_and_update().clone();
+                    if send_ctrl_frame(&mut write_half, &next_state).await.is_err() {
+                        break;
+                    }
                 }
-                let next_state = ctrl_rx.borrow_and_update().clone();
-                if send_ctrl_frame(&mut write_half, &next_state).await.is_err() {
-                    break;
-                }
-            }
-            pcm_res = pcm_rx.recv() => {
-                match pcm_res {
-                    Ok(chunk) => {
-                        if send_pcm_frame(&mut write_half, &chunk).await.is_err() {
-                            break;
+                pcm_res = pcm_rx.recv() => {
+                    match pcm_res {
+                        Ok(chunk) => {
+                            if send_pcm_frame(&mut write_half, &chunk).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            telemetry_res = read_telemetry_frame(&mut read_inner) => {
-                match telemetry_res {
-                    Ok(Some(telemetry)) => {
-                        store.update_video_worker_telemetry(
-                            &telemetry.worker,
-                            telemetry.state,
-                            telemetry.active_fps,
-                            telemetry.active_resolution,
-                            telemetry.error_code,
-                        );
-                    }
-                    Ok(None) => continue,
-                    Err(_) => break,
                 }
             }
         }
+    };
+    let read_loop = async {
+        loop {
+            match read_telemetry_frame(&mut reader).await {
+                Ok(Some(telemetry)) => {
+                    store.update_video_worker_telemetry(
+                        &telemetry.worker,
+                        telemetry.state,
+                        telemetry.active_fps,
+                        telemetry.active_resolution,
+                        telemetry.error_code,
+                    );
+                }
+                Ok(None) => continue,
+                Err(_) => break,
+            }
+        }
+    };
+    tokio::pin!(write_loop);
+    tokio::pin!(read_loop);
+    tokio::select! {
+        _ = &mut write_loop => {}
+        _ = &mut read_loop => {}
     }
 }
 
@@ -249,8 +258,8 @@ async fn send_pcm_frame(
     write_frame(writer, MSG_PCM_OUT, &payload).await
 }
 
-async fn read_telemetry_frame(
-    reader: &mut tokio::net::unix::OwnedReadHalf,
+async fn read_telemetry_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
 ) -> std::io::Result<Option<WorkerTelemetry>> {
     let mut len_buf = [0_u8; 4];
     reader.read_exact(&mut len_buf).await?;
@@ -523,11 +532,14 @@ impl VideoProcessSupervisor {
                 code: "video_worker_unavailable",
             });
         }
-        let state_home = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let cache_root = state_home.join("translator").join("video-cache");
+        let cache_root = resolve_video_cache_root(
+            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")),
+            self.config
+                .token_path
+                .parent()
+                .unwrap_or_else(|| self.config.video_root.as_path()),
+        );
         let _ = std::fs::create_dir_all(&cache_root);
 
         let mut command = Command::new(&self.config.python);
@@ -622,21 +634,33 @@ fn stop_managed_child(slot: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
+fn resolve_video_cache_root(
+    xdg_state_home: Option<PathBuf>,
+    home_state: Option<PathBuf>,
+    runtime_parent: &Path,
+) -> PathBuf {
+    let base = xdg_state_home
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| home_state.filter(|path| !path.as_os_str().is_empty()))
+        .unwrap_or_else(|| runtime_parent.to_path_buf());
+    base.join("translator").join("video-cache")
+}
+
 impl VideoController for VideoProcessSupervisor {
     fn reconcile(&self, state: VideoState) -> Result<(), ControlFailure> {
-        self.reconcile_slot(
+        let cam_res = self.reconcile_slot(
             &self.camera_child,
             "camera",
             "camera_worker.py",
             state.camera_enabled,
-        )?;
-        self.reconcile_slot(
+        );
+        let mon_res = self.reconcile_slot(
             &self.monitor_child,
             "monitor",
             "monitor_worker.py",
             state.monitor_enabled,
-        )?;
-        Ok(())
+        );
+        cam_res.and(mon_res)
     }
 
     fn list_sources(&self) -> Result<VideoSourcesSnapshot, ControlFailure> {
@@ -708,7 +732,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
-    use crate::{ControlToken, RuntimeStore, VideoPatch, VideoWorkerStatus};
+    use crate::{ControlToken, RuntimeStore, VideoController, VideoPatch, VideoWorkerStatus};
 
     use super::{
         MSG_CTRL_JSON, MSG_PCM_OUT, MSG_TELEMETRY_JSON, VideoFeedServer, parse_v4l2_devices,
@@ -845,5 +869,80 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
             "  Absolute upper-left X:  120\n  Absolute upper-left Y:  80\n  Width: 1280\n  Height: 720\n",
         );
         assert_eq!(geom, Some((120, 80, 1280, 720)));
+    }
+
+    #[tokio::test]
+    async fn video_uds_pipelined_auth_and_split_telemetry_survive_concurrent_pcm_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let sock_path = temp.path().join("video.sock");
+        let raw_token = "b".repeat(64);
+        let token = ControlToken::parse(&raw_token).unwrap();
+        let store = RuntimeStore::default();
+        let server = VideoFeedServer::bind(sock_path.clone(), token, store.clone()).unwrap();
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r_half, mut w_half) = stream.into_split();
+
+        let tel = br#"{"worker":"camera","state":"running","active_fps":25,"active_resolution":"1280x720"}"#;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&u32::try_from(1 + tel.len()).unwrap().to_le_bytes());
+        frame.push(MSG_TELEMETRY_JSON);
+        frame.extend_from_slice(tel);
+
+        // Pipeline AUTH line and the first 3 bytes of a telemetry frame in the same write.
+        let mut first_write = format!("AUTH {raw_token}\n").into_bytes();
+        first_write.extend_from_slice(&frame[..3]);
+        w_half.write_all(&first_write).await.unwrap();
+
+        let mut reader = BufReader::new(r_half);
+        let mut ok_line = String::new();
+        reader.read_line(&mut ok_line).await.unwrap();
+        assert_eq!(ok_line, "OK\n");
+
+        // Trigger continuous outgoing PCM frames while sending the remaining telemetry bytes in chunks.
+        for seq in 0..8_u64 {
+            store.publish_outgoing_pcm(1000 + seq, 24000, &[seq as u8; 64]);
+            if seq == 2 {
+                w_half.write_all(&frame[3..12]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        w_half.write_all(&frame[12..]).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = store.snapshot();
+        assert_eq!(snap.video.camera_worker_state, VideoWorkerStatus::Running);
+        assert_eq!(snap.video.active_fps, 25);
+        assert_eq!(snap.video.active_resolution.as_deref(), Some("1280x720"));
+
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn supervisor_reconciles_monitor_even_when_camera_spawn_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::default();
+        let supervisor = super::VideoProcessSupervisor::new(
+            super::VideoSupervisorConfig {
+                socket_path: temp.path().join("video.sock"),
+                token_path: temp.path().join("control.token"),
+                video_root: temp.path().to_path_buf(),
+                python: temp.path().join("missing-python"),
+            },
+            store.clone(),
+        );
+        let mut state = store.snapshot().video;
+        state.camera_enabled = true;
+        state.monitor_enabled = true;
+        let err = supervisor.reconcile(state).unwrap_err();
+        assert_eq!(err.code, "video_worker_unavailable");
+        assert_eq!(
+            store.snapshot().video.monitor_worker_state,
+            VideoWorkerStatus::Error
+        );
+        assert_eq!(
+            super::resolve_video_cache_root(None, None, temp.path()),
+            temp.path().join("translator").join("video-cache")
+        );
     }
 }

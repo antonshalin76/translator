@@ -294,6 +294,20 @@ video_setup() {
   if command -v udevadm >/dev/null 2>&1; then
     udevadm settle --timeout=3 2>/dev/null || true
   fi
+  if [ ! -e "${sysfs_module}" ]; then
+    printf 'v4l2loopback failed to load into %s\n' "${sysfs_module}" >&2
+    return 1
+  fi
+  if command -v v4l2-ctl >/dev/null 2>&1; then
+    v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null || true)"
+    case "${v4l2_devices}" in
+      *Translator_Camera*) ;;
+      *)
+        printf 'v4l2loopback is loaded without Translator_Camera (/dev/video42); close apps using existing virtual cameras and retry\n' >&2
+        return 1
+        ;;
+    esac
+  fi
   printf 'v4l2loopback configured and loaded (Translator_Camera /dev/video42)\n'
 }
 

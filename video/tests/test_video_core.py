@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -81,6 +82,35 @@ class PcmTimelineBufferTests(unittest.TestCase):
         self.assertFalse(is_speech_silent)
         self.assertLess(rms_silent, 1e-4)
 
+    def test_concurrent_push_and_window_at_are_thread_safe(self) -> None:
+        from timing import PcmTimelineBuffer
+
+        buf = PcmTimelineBuffer(sample_rate_in=24000, sample_rate_out=16000, max_duration_s=1.0)
+        errors: list[BaseException] = []
+        chunk = np.full(480, 1200, dtype=np.int16)
+
+        def writer() -> None:
+            try:
+                for i in range(120):
+                    buf.push_chunk(chunk, playout_end_ns=1_000_000_000 + i * 20_000_000)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                for i in range(120):
+                    buf.window_at(1_000_000_000 + i * 20_000_000)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        tw = threading.Thread(target=writer)
+        tr = threading.Thread(target=reader)
+        tw.start()
+        tr.start()
+        tw.join(timeout=5.0)
+        tr.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
 
 class FaceTrackerTests(unittest.TestCase):
     def test_ema_box_smoothing_feathered_jaw_mask_and_multiface_guard(self) -> None:
@@ -132,6 +162,12 @@ class FaceTrackerTests(unittest.TestCase):
         r4 = tracker.track(dummy_frame)
         self.assertFalse(r4.active)
 
+        # Jaw mask LRU cache is bounded (<= 32)
+        build_feathered_jaw_mask.cache_clear()
+        for size in range(40, 80):
+            _ = build_feathered_jaw_mask(size, size)
+        self.assertLessEqual(build_feathered_jaw_mask.cache_info().currsize, 32)
+
 
 class MuseEngineCoreTests(unittest.TestCase):
     def test_cache_dir_uses_xdg_state_home_for_systemd_hardening(self) -> None:
@@ -158,6 +194,7 @@ class MuseEngineCoreTests(unittest.TestCase):
             return np.full_like(roi_bgr, 200)
 
         engine = MuseTalkEngine(synthesizer=fake_synthesize, fade_in_s=0.1, fade_out_s=0.2)
+        self.assertTrue(hasattr(engine, "set_fps"))
         roi = np.full((64, 64, 3), 50, dtype=np.uint8)
         mask = np.ones((64, 64), dtype=np.float32)
         audio = np.zeros(9600, dtype=np.float32)
