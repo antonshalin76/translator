@@ -4191,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "translator-audio"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fs4",
  "rustix",
@@ -4207,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "translator-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4217,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "translator-daemon"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "bytes",
@@ -4248,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "translator-ipc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "hyper-util",
  "prost",
@@ -4265,7 +4265,7 @@ dependencies = [
 
 [[package]]
 name = "translator-ui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "reqwest",
  "serde",
