@@ -348,30 +348,6 @@ class Task9DesktopRunModeTests(unittest.TestCase):
         self.assertIn("~/.local/bin/translator", combined)
         self.assertIn("audio graph cleanup", combined.lower())
 
-    def test_video_setup_dry_run_prints_persistent_configs_and_does_not_write(self) -> None:
-        script_path = ROOT / "scripts/translator-desktop"
-        with tempfile.TemporaryDirectory() as tmp:
-            etc_root = Path(tmp) / "etc"
-            env = os.environ.copy()
-            env["TRANSLATOR_V4L2_ETC_ROOT"] = str(etc_root)
-
-            result = subprocess.run(
-                [str(script_path), "video-setup", "--dry-run"],
-                cwd="/tmp",
-                env=env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("/modules-load.d/translator-v4l2loopback.conf", result.stdout)
-            self.assertIn("/modprobe.d/translator-v4l2loopback.conf", result.stdout)
-            self.assertIn("video_nr=42", result.stdout)
-            self.assertIn("card_label=Translator_Camera", result.stdout)
-            self.assertIn("exclusive_caps=1", result.stdout)
-            self.assertFalse(etc_root.exists())
-
     def test_video_setup_check_fails_when_missing_and_installs_under_root_override(self) -> None:
         script_path = ROOT / "scripts/translator-desktop"
         with tempfile.TemporaryDirectory() as tmp:

@@ -57,16 +57,19 @@ def parse_monitor_source(raw: str | None) -> MonitorSourceSpec:
 
 def parse_xwininfo_geometry(output: str) -> tuple[int, int, int, int] | None:
     x = y = width = height = None
-    for line in output.splitlines():
-        trimmed = line.strip()
-        if trimmed.startswith("Absolute upper-left X:"):
-            x = int(trimmed.split(":", 1)[1].strip())
-        elif trimmed.startswith("Absolute upper-left Y:"):
-            y = int(trimmed.split(":", 1)[1].strip())
-        elif trimmed.startswith("Width:"):
-            width = int(trimmed.split(":", 1)[1].strip())
-        elif trimmed.startswith("Height:"):
-            height = int(trimmed.split(":", 1)[1].strip())
+    try:
+        for line in output.splitlines():
+            trimmed = line.strip()
+            if trimmed.startswith("Absolute upper-left X:"):
+                x = int(trimmed.split(":", 1)[1].strip())
+            elif trimmed.startswith("Absolute upper-left Y:"):
+                y = int(trimmed.split(":", 1)[1].strip())
+            elif trimmed.startswith("Width:"):
+                width = int(trimmed.split(":", 1)[1].strip())
+            elif trimmed.startswith("Height:"):
+                height = int(trimmed.split(":", 1)[1].strip())
+    except ValueError:
+        return None
     if None in (x, y, width, height) or width <= 0 or height <= 0:
         return None
     return int(x), int(y), int(width), int(height)
@@ -81,7 +84,7 @@ def query_x11_window_geometry(window_id: str) -> tuple[int, int, int, int] | Non
             timeout=1.5,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return None
     if res.returncode != 0:
         return None
@@ -142,7 +145,7 @@ def _auto_detect_default_source() -> str:
                         )
                         if meta.returncode == 0 and is_valid_auto_window_meta(meta.stdout):
                             return f"x11:{wid}"
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
     return "region:0,0,1280,720"
 
@@ -200,6 +203,9 @@ def run_worker(socket_path: str, token_file: str) -> int:
         delay_clock=SlewedDelayClock(max_slew_ms_per_sec=250.0, max_delay_ms=6000.0, initial_ms=1200.0),
     )
 
+    v4l2_error = threading.Event()
+    capture_failed = threading.Event()
+
     def capture_loop() -> None:
         sct = mss.mss()
         v4l2_cap: cv2.VideoCapture | None = None
@@ -239,12 +245,26 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         v4l2_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
                         v4l2_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                         v4l2_cap.set(cv2.CAP_PROP_FPS, 30)
+                        if v4l2_cap.isOpened():
+                            v4l2_error.clear()
+                        else:
+                            v4l2_error.set()
+                            ipc.send_telemetry(
+                                worker="monitor",
+                                state="error",
+                                error_code="monitor_v4l2_open_failed",
+                            )
+                    else:
+                        v4l2_error.clear()
                     cached_geom = None
                     last_geom_check = 0.0
 
                 assert spec is not None
                 frame_bgr: np.ndarray | None = None
                 if spec.kind == "v4l2" and v4l2_cap is not None:
+                    if not v4l2_cap.isOpened():
+                        time.sleep(0.05)
+                        continue
                     ok, cap_frame = v4l2_cap.read()
                     if ok and cap_frame is not None:
                         frame_bgr = cap_frame
@@ -277,6 +297,9 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 sleep_s = (1.0 / 30.0) - elapsed
                 if sleep_s > 0:
                     time.sleep(sleep_s)
+        except Exception:
+            capture_failed.set()
+            ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_capture_failed")
         finally:
             if v4l2_cap is not None:
                 v4l2_cap.release()
@@ -293,6 +316,11 @@ def run_worker(socket_path: str, token_file: str) -> int:
         last_tel_at = 0.0
 
         while not stop_event.is_set():
+            if capture_failed.is_set() or not cap_thread.is_alive():
+                errored = True
+                if not capture_failed.is_set():
+                    ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_capture_failed")
+                return 1
             cur_state = ipc.state()
             now_ns = time.monotonic_ns()
             dt_s = max(1e-3, (now_ns - last_tick_ns) / 1e9)
@@ -310,7 +338,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 break
 
             now_m = time.monotonic()
-            if (now_m - last_tel_at) >= 1.0:
+            if not v4l2_error.is_set() and (now_m - last_tel_at) >= 1.0:
                 last_tel_at = now_m
                 ipc.send_telemetry(worker="monitor", state="running")
     except Exception:
@@ -324,7 +352,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
             cv2.destroyAllWindows()
         except Exception:
             pass
-        if not errored:
+        if not errored and not v4l2_error.is_set() and not capture_failed.is_set():
             ipc.send_telemetry(worker="monitor", state="stopped")
         ipc.stop()
     return 0

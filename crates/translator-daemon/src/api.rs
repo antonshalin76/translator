@@ -67,6 +67,7 @@ struct ApiState {
     round_trip: Option<Arc<dyn RoundTripController>>,
     video: Option<Arc<dyn VideoController>>,
     video_op: Arc<tokio::sync::Mutex<()>>,
+    video_picker_op: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +211,7 @@ pub fn build_router_with_controllers(
         round_trip: controllers.round_trip,
         video: controllers.video,
         video_op: Arc::new(tokio::sync::Mutex::new(())),
+        video_picker_op: Arc::new(tokio::sync::Mutex::new(())),
     };
     let middleware = ServiceBuilder::new()
         .layer(middleware::from_fn_with_state(token, authenticate))
@@ -640,7 +642,9 @@ async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::R
         )
         .into_response();
     };
-    let _guard = state.video_op.lock().await;
+    let Ok(_picker_guard) = state.video_picker_op.try_lock() else {
+        return ProblemDetails::new(StatusCode::CONFLICT, "video_picker_busy").into_response();
+    };
     let pick_ctrl = Arc::clone(&controller);
     let selected = match tokio::task::spawn_blocking(move || pick_ctrl.pick_monitor_region()).await
     {
@@ -652,6 +656,7 @@ async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::R
         }
     };
     if let Some(source) = selected {
+        let _guard = state.video_op.lock().await;
         let snapshot = match state.store.patch_video(VideoPatch {
             monitor_source: Some(Some(source)),
             ..Default::default()

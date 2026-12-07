@@ -131,13 +131,19 @@ class LandmarkFaceTracker:
         self._ema_box: tuple[float, float, float, float] | None = None
         self._last_obs: Sequence[FaceObservation] = ()
         self._frame_count = 0
+        self._last_shape: tuple[int, int] | None = None
 
     def reset(self) -> None:
         self._ema_box = None
         self._last_obs = ()
         self._frame_count = 0
+        self._last_shape = None
 
     def track(self, frame_bgr: np.ndarray) -> TrackedFace:
+        shape = (int(frame_bgr.shape[0]), int(frame_bgr.shape[1]))
+        if self._last_shape is not None and shape != self._last_shape:
+            self.reset()
+        self._last_shape = shape
         if self._frame_count % self.detect_every == 0 or not self._last_obs:
             self._last_obs = self._detector(frame_bgr)
         self._frame_count += 1

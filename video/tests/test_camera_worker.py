@@ -207,6 +207,24 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         self.assertEqual(int(out_on[0, 0, 0]), 30)
         self.assertGreater(int(out_on[27, 24, 0]), 200)
 
+        # Turning lip-sync OFF resets reference latent and alpha on transition.
+        out_back = pipeline.render_frame(
+            now_ns=2_100_000_000, dt_s=0.04, lipsync_enabled=False, target_delay_ms=1000.0
+        )
+        self.assertEqual(int(out_back[0, 0, 0]), 90)
+        self.assertEqual(engine._speech_alpha, 0.0)
+
+    def test_synth_pacer_preserves_target_fps_on_30hz_loop(self) -> None:
+        from camera_worker import SynthPacer
+
+        pacer = SynthPacer(native_fps=30)
+        ticks_ns = [round(i * (1_000_000_000 / 30.0)) for i in range(30)]
+        self.assertEqual(sum(1 for t in ticks_ns if pacer.should_synthesize(t, 30)), 30)
+        pacer.reset()
+        self.assertEqual(sum(1 for t in ticks_ns if pacer.should_synthesize(t, 25)), 25)
+        pacer.reset()
+        self.assertEqual(sum(1 for t in ticks_ns if pacer.should_synthesize(t, 20)), 20)
+
 
 if __name__ == "__main__":
     unittest.main()

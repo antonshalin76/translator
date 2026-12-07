@@ -181,6 +181,7 @@ class MuseTalkEngine:
     def reset_reference(self) -> None:
         self._ref_face_latent = None
         self._ref_updated_at = 0.0
+        self._speech_alpha = 0.0
 
     def _encode_taesd(self, x_nchw: torch.Tensor) -> torch.Tensor:
         return self.vae.encoder(x_nchw)

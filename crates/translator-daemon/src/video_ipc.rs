@@ -584,6 +584,18 @@ impl VideoProcessSupervisor {
             }
         }
         if enabled && !alive {
+            let slot_status = {
+                let video = self.store.snapshot().video;
+                match worker_name {
+                    "camera" => video.camera_worker_state,
+                    "monitor" => video.monitor_worker_state,
+                    _ => VideoWorkerStatus::Stopped,
+                }
+            };
+            if slot_status == VideoWorkerStatus::Error {
+                self.store.disable_errored_video_slot(worker_name);
+                return Ok(());
+            }
             self.store.update_video_worker_telemetry(
                 worker_name,
                 VideoWorkerStatus::Starting,
@@ -592,13 +604,8 @@ impl VideoProcessSupervisor {
                 None,
             );
             if let Err(err) = self.spawn_worker(slot, script_name) {
-                self.store.update_video_worker_telemetry(
-                    worker_name,
-                    VideoWorkerStatus::Error,
-                    Some(0),
-                    None,
-                    Some(err.code.to_owned()),
-                );
+                self.store
+                    .record_video_worker_failure(worker_name, err.code);
                 return Err(err);
             }
         } else if !enabled && alive {
@@ -878,6 +885,12 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
         let raw_token = "b".repeat(64);
         let token = ControlToken::parse(&raw_token).unwrap();
         let store = RuntimeStore::default();
+        store
+            .patch_video(VideoPatch {
+                camera_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
         let server = VideoFeedServer::bind(sock_path.clone(), token, store.clone()).unwrap();
 
         let stream = UnixStream::connect(&sock_path).await.unwrap();
@@ -936,9 +949,13 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
         state.monitor_enabled = true;
         let err = supervisor.reconcile(state).unwrap_err();
         assert_eq!(err.code, "video_worker_unavailable");
+        let after = store.snapshot().video;
+        assert_eq!(after.monitor_worker_state, VideoWorkerStatus::Error);
+        assert!(!after.camera_enabled);
+        assert!(!after.monitor_enabled);
         assert_eq!(
-            store.snapshot().video.monitor_worker_state,
-            VideoWorkerStatus::Error
+            after.last_error_code.as_deref(),
+            Some("video_worker_unavailable")
         );
         assert_eq!(
             super::resolve_video_cache_root(None, None, temp.path()),

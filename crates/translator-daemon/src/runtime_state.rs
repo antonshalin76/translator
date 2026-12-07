@@ -443,6 +443,18 @@ impl RuntimeStore {
         if let Some(camera_device) = patch.camera_device {
             snapshot.video.camera_device = camera_device;
         }
+        if patch.camera_enabled == Some(true) || patch.lipsync_enabled == Some(true) {
+            errors.0 = None;
+            if snapshot.video.camera_worker_state == VideoWorkerStatus::Error {
+                snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
+            }
+        }
+        if patch.monitor_enabled == Some(true) {
+            errors.1 = None;
+            if snapshot.video.monitor_worker_state == VideoWorkerStatus::Error {
+                snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
+            }
+        }
         if let Some(monitor_enabled) = patch.monitor_enabled {
             snapshot.video.monitor_enabled = monitor_enabled;
         }
@@ -517,6 +529,63 @@ impl RuntimeStore {
         }
     }
 
+    pub fn record_video_worker_failure(&self, worker: &str, error_code: &str) {
+        let mut errors = self
+            .video_worker_errors
+            .lock()
+            .expect("video worker error mutex poisoned");
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        let previous = snapshot.video.clone();
+        match worker {
+            "camera" => {
+                snapshot.video.camera_enabled = false;
+                snapshot.video.lipsync_enabled = false;
+                snapshot.video.camera_worker_state = VideoWorkerStatus::Error;
+                snapshot.video.active_fps = 0;
+                snapshot.video.active_resolution = None;
+                errors.0 = Some(error_code.to_owned());
+                snapshot.video.last_error_code = Some(error_code.to_owned());
+            }
+            "monitor" => {
+                snapshot.video.monitor_enabled = false;
+                snapshot.video.monitor_worker_state = VideoWorkerStatus::Error;
+                errors.1 = Some(error_code.to_owned());
+                snapshot.video.last_error_code = Some(error_code.to_owned());
+            }
+            _ => return,
+        }
+        let changed = snapshot.video != previous;
+        let next_video = snapshot.video.clone();
+        drop(snapshot);
+        drop(errors);
+        if changed {
+            self.video_watch.send_replace(next_video);
+            self.publish_snapshot_changed();
+        }
+    }
+
+    pub fn disable_errored_video_slot(&self, worker: &str) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        let previous = snapshot.video.clone();
+        match worker {
+            "camera" => {
+                snapshot.video.camera_enabled = false;
+                snapshot.video.lipsync_enabled = false;
+            }
+            "monitor" => {
+                snapshot.video.monitor_enabled = false;
+            }
+            _ => return,
+        }
+        let changed = snapshot.video != previous;
+        let next_video = snapshot.video.clone();
+        drop(snapshot);
+        if changed {
+            self.video_watch.send_replace(next_video);
+            self.publish_snapshot_changed();
+        }
+    }
+
     pub fn update_video_worker_telemetry(
         &self,
         worker: &str,
@@ -533,6 +602,9 @@ impl RuntimeStore {
         let previous = snapshot.video.clone();
         match worker {
             "camera" => {
+                if !snapshot.video.camera_enabled && status != VideoWorkerStatus::Stopped {
+                    return;
+                }
                 snapshot.video.camera_worker_state = status;
                 if let Some(fps) = active_fps {
                     snapshot.video.active_fps = fps;
@@ -544,6 +616,9 @@ impl RuntimeStore {
                 snapshot.video.last_error_code = error_code.or_else(|| errors.1.clone());
             }
             "monitor" => {
+                if !snapshot.video.monitor_enabled && status != VideoWorkerStatus::Stopped {
+                    return;
+                }
                 snapshot.video.monitor_worker_state = status;
                 if status == VideoWorkerStatus::Stopped && error_code.is_none() {
                     snapshot.video.monitor_enabled = false;
@@ -1412,6 +1487,52 @@ mod tests {
             None,
         );
         assert!(!store.snapshot().video.monitor_enabled);
+
+        // Stale non-Stopped telemetry after worker was disabled is ignored; explicit failure reverts enabled.
+        store
+            .patch_video(super::VideoPatch {
+                camera_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        store.update_video_worker_telemetry(
+            "camera",
+            super::VideoWorkerStatus::Running,
+            Some(30),
+            Some("1280x720".to_owned()),
+            None,
+        );
+        assert_eq!(
+            store.snapshot().video.camera_worker_state,
+            super::VideoWorkerStatus::Stopped
+        );
+        store.update_video_worker_telemetry(
+            "camera",
+            super::VideoWorkerStatus::Error,
+            Some(0),
+            None,
+            Some("stale_err".to_owned()),
+        );
+        assert_eq!(store.snapshot().video.last_error_code, None);
+
+        store
+            .patch_video(super::VideoPatch {
+                lipsync_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        store.record_video_worker_failure("camera", "video_worker_unavailable");
+        let after_fail = store.snapshot().video;
+        assert!(!after_fail.camera_enabled);
+        assert!(!after_fail.lipsync_enabled);
+        assert_eq!(
+            after_fail.camera_worker_state,
+            super::VideoWorkerStatus::Error
+        );
+        assert_eq!(
+            after_fail.last_error_code.as_deref(),
+            Some("video_worker_unavailable")
+        );
     }
 
     #[test]

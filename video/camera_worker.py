@@ -72,6 +72,38 @@ class AdaptiveProfileController:
         return self.profiles[self._idx]
 
 
+class SynthPacer:
+    """Phase-preserving deadline accumulator for adaptive FPS synthesis inside a 30 Hz loop."""
+
+    def __init__(self, native_fps: int = 30, lead_tolerance_ns: int = 2_000_000) -> None:
+        self.native_fps = max(1, int(native_fps))
+        self.lead_tolerance_ns = max(0, int(lead_tolerance_ns))
+        self._active_fps: int | None = None
+        self._next_due_ns: int = 0
+
+    def reset(self) -> None:
+        self._active_fps = None
+        self._next_due_ns = 0
+
+    def should_synthesize(self, now_ns: int, target_fps: int) -> bool:
+        fps = max(1, int(target_fps))
+        if fps >= self.native_fps:
+            self._active_fps = fps
+            self._next_due_ns = 0
+            return True
+        interval_ns = round(1_000_000_000 / fps)
+        if self._active_fps != fps or self._next_due_ns == 0:
+            self._active_fps = fps
+            self._next_due_ns = now_ns + interval_ns
+            return True
+        if now_ns + self.lead_tolerance_ns < self._next_due_ns:
+            return False
+        self._next_due_ns += interval_ns
+        if self._next_due_ns + interval_ns < now_ns:
+            self._next_due_ns = now_ns + interval_ns
+        return True
+
+
 class CameraPipeline:
     """Coordinates slewed pose delay, lazy face tracking, and lazy MuseTalk GPU synthesis."""
 
@@ -95,6 +127,7 @@ class CameraPipeline:
             lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30)
         )
         self._engine: MuseTalkEngine | None = None
+        self._was_lipsync = False
 
     def reset_reference(self) -> None:
         if self._engine is not None and hasattr(self._engine, "reset_reference"):
@@ -112,10 +145,15 @@ class CameraPipeline:
         active_fps: int = 30,
     ) -> np.ndarray | None:
         if not lipsync_enabled:
+            if self._was_lipsync:
+                self.reset_reference()
+                self._was_lipsync = False
             self.delay_clock.reset(0.0)
             sampled = self.frame_buffer.sample_at(now_ns)
             self.frame_buffer.prune_older_than(now_ns - 6_000_000_000)
             return None if sampled is None else sampled[1]
+
+        self._was_lipsync = True
 
         self.delay_clock.set_target_ms(target_delay_ms)
         delay_ms = self.delay_clock.step(dt_s)
@@ -240,6 +278,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
             engine_factory=lambda: MuseTalkEngine(models_dir=DEFAULT_MODELS_DIR, device="cuda", fps=30),
         )
         profile_ctrl = AdaptiveProfileController()
+        pacer = SynthPacer(native_fps=30)
         latencies_ms: deque[float] = deque(maxlen=30)
 
         vcam_dev = state.virtual_camera_device
@@ -259,7 +298,9 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 if reset_ref_event.is_set():
                     reset_ref_event.clear()
                     pipeline.reset_reference()
+                    pacer.reset()
                     last_synth_frame = None
+                    last_synth_ns = 0
 
                 now_ns = time.monotonic_ns()
                 dt_s = max(1e-3, (now_ns - last_tick_ns) / 1e9)
@@ -267,6 +308,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
 
                 if not cur_state.lipsync_enabled:
                     profile_ctrl.reset()
+                    pacer.reset()
                     latencies_ms.clear()
                     last_synth_frame = None
                     last_synth_ns = 0
@@ -279,8 +321,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
                     )
                 else:
                     width, height, fps = profile_ctrl.current()
-                    synth_interval_ns = int(1_000_000_000 / max(1, fps))
-                    if last_synth_frame is None or (now_ns - last_synth_ns) >= synth_interval_ns:
+                    if last_synth_frame is None or pacer.should_synthesize(now_ns, fps):
                         t0 = time.perf_counter()
                         target_delay = float(cur_state.microphone_delay_ms or 1800)
                         synth_dt = dt_s if last_synth_ns == 0 else max(1e-3, (now_ns - last_synth_ns) / 1e9)

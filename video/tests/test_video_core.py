@@ -168,6 +168,24 @@ class FaceTrackerTests(unittest.TestCase):
             _ = build_feathered_jaw_mask(size, size)
         self.assertLessEqual(build_feathered_jaw_mask.cache_info().currsize, 32)
 
+        # Resolution change resets cached detections and EMA immediately even with detect_every=3
+        detect_calls = 0
+
+        def scaled_detector(frame: np.ndarray) -> list[FaceObservation]:
+            nonlocal detect_calls
+            detect_calls += 1
+            h, w = frame.shape[:2]
+            return [FaceObservation(box=(0.1 * w, 0.1 * h, 0.5 * w, 0.5 * h), yaw_deg=0.0, confidence=0.95)]
+
+        res_tracker = LandmarkFaceTracker(detector=scaled_detector, ema_alpha=0.5, detect_every=3)
+        hd = np.zeros((720, 1280, 3), dtype=np.uint8)
+        sd = np.zeros((540, 960, 3), dtype=np.uint8)
+        r_hd = res_tracker.track(hd)
+        self.assertEqual(r_hd.box, (128, 72, 640, 360))
+        r_sd = res_tracker.track(sd)
+        self.assertEqual(detect_calls, 2)
+        self.assertEqual(r_sd.box, (96, 54, 480, 270))
+
 
 class MuseEngineCoreTests(unittest.TestCase):
     def test_cache_dir_uses_xdg_state_home_for_systemd_hardening(self) -> None:
@@ -218,6 +236,11 @@ class MuseEngineCoreTests(unittest.TestCase):
         out_off = engine.process_roi(roi, mask=mask, audio_16k=audio, is_speech=False, dt_s=0.2)
         self.assertEqual(synth_calls, 2)
         self.assertTrue(np.array_equal(out_off, roi))
+
+        _ = engine.process_roi(roi, mask=mask, audio_16k=audio, is_speech=True, dt_s=0.1)
+        self.assertGreater(engine._speech_alpha, 0.0)
+        engine.reset_reference()
+        self.assertEqual(engine._speech_alpha, 0.0)
 
     def test_gpu_log_mel_30s_matches_whisper_feature_extractor(self) -> None:
         import torch

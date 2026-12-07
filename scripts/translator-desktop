@@ -242,19 +242,11 @@ video_setup() {
   case "${1:-}" in
     "") ;;
     --check) mode="check" ;;
-    --dry-run) mode="dry-run" ;;
     *)
-      printf 'usage: %s video-setup [--check|--dry-run]\n' "${0##*/}" >&2
+      printf 'usage: %s video-setup [--check]\n' "${0##*/}" >&2
       exit 64
       ;;
   esac
-
-  if [ "${mode}" = "dry-run" ]; then
-    printf '# %s\n%s\n' "${modules_file}" 'v4l2loopback'
-    printf '# %s\n%s\n' "${modprobe_file}" "${modprobe_opts}"
-    printf 'modprobe v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1\n'
-    return 0
-  fi
 
   if [ "${mode}" = "check" ]; then
     ok=0

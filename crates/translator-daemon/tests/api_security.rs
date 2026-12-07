@@ -2340,3 +2340,100 @@ async fn video_sources_and_region_picker_endpoints_require_auth_and_update_snaps
         Some("region:100,120,640,360")
     );
 }
+
+#[tokio::test]
+async fn patch_video_does_not_block_while_monitor_region_picker_is_open() {
+    struct BlockingPickerController {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<std::sync::Condvar>,
+        gate: Arc<std::sync::Mutex<bool>>,
+    }
+
+    impl VideoController for BlockingPickerController {
+        fn reconcile(&self, _state: VideoState) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+
+        fn pick_monitor_region(&self) -> Result<Option<String>, ControlFailure> {
+            self.started.notify_one();
+            let mut open = self.gate.lock().unwrap();
+            while *open {
+                open = self.release.wait(open).unwrap();
+            }
+            Ok(Some("region:10,20,320,240".to_owned()))
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(std::sync::Mutex::new(true));
+    let release = Arc::new(std::sync::Condvar::new());
+    let controller = Arc::new(BlockingPickerController {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        gate: Arc::clone(&gate),
+    });
+    let store = RuntimeStore::default();
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            video: Some(controller),
+            ..ApiControllers::default()
+        },
+    );
+
+    let picker_task = tokio::spawn({
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(request(
+                    Method::POST,
+                    "/v1/video/pick-region",
+                    Some(TOKEN),
+                    Body::from("{}"),
+                ))
+                .await
+                .unwrap()
+        }
+    });
+    started.notified().await;
+
+    // Concurrent second picker request fails fast with 409 CONFLICT while picker is open.
+    let busy_resp = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/video/pick-region",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), StatusCode::CONFLICT);
+
+    // Concurrent PATCH /v1/video completes promptly without waiting for picker close.
+    let patch_resp = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        router.oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            Some(TOKEN),
+            Body::from(r#"{"camera_enabled":true}"#),
+        )),
+    )
+    .await
+    .expect("PATCH /v1/video must not block on pick-region")
+    .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    assert!(store.snapshot().video.camera_enabled);
+
+    *gate.lock().unwrap() = false;
+    release.notify_all();
+    let picker_resp = picker_task.await.unwrap();
+    assert_eq!(picker_resp.status(), StatusCode::OK);
+    assert_eq!(
+        store.snapshot().video.monitor_source.as_deref(),
+        Some("region:10,20,320,240")
+    );
+}

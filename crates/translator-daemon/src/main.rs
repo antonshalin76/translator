@@ -762,17 +762,19 @@ async fn main() -> ExitCode {
         ))
     });
     let mut video_server = None;
-    let video_supervisor = VideoSupervisorConfig::from_runtime(lease.token_path()).map(|cfg| {
-        match VideoFeedServer::bind(cfg.socket_path.clone(), token.clone(), store.clone()) {
-            Ok(server) => {
-                video_server = Some(server);
+    let video_supervisor =
+        VideoSupervisorConfig::from_runtime(lease.token_path()).and_then(|cfg| {
+            match VideoFeedServer::bind(cfg.socket_path.clone(), token.clone(), store.clone()) {
+                Ok(server) => {
+                    video_server = Some(server);
+                    Some(Arc::new(VideoProcessSupervisor::new(cfg, store.clone())))
+                }
+                Err(error) => {
+                    tracing::warn!(event = "video_ipc_bind_failed", error = %error);
+                    None
+                }
             }
-            Err(error) => {
-                tracing::warn!(event = "video_ipc_bind_failed", error = %error);
-            }
-        }
-        Arc::new(VideoProcessSupervisor::new(cfg, store.clone()))
-    });
+        });
     let router = build_router_with_controllers(
         store.clone(),
         token,

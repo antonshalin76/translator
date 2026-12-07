@@ -4,6 +4,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -88,6 +89,13 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
             {"left": -1920, "top": 0, "width": 610, "height": 470},
         )
         self.assertIsNone(clip_capture_region((5000, 0, 640, 480), bounds))
+
+    def test_geometry_parser_and_timeout_fail_safely(self) -> None:
+        from monitor_worker import parse_xwininfo_geometry, query_x11_window_geometry
+
+        self.assertIsNone(parse_xwininfo_geometry("  Absolute upper-left X: bad\n  Width: 100\n  Height: 100\n"))
+        with mock.patch("monitor_worker.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="xwininfo", timeout=1.5)):
+            self.assertIsNone(query_x11_window_geometry("0x2c00004"))
 
 
 if __name__ == "__main__":
