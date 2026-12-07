@@ -215,10 +215,12 @@ def run_worker(socket_path: str, token_file: str) -> int:
     ipc = VideoIpcClient(socket_path=socket_path, token_path=token_file, pcm_buffer=pcm_buffer)
     ipc.start()
 
-    cap: cv2.VideoCapture | None = None
     cap_thread: threading.Thread | None = None
     errored = False
+    cap_ready = threading.Event()
+    cap_init_failed = threading.Event()
     capture_error = threading.Event()
+    capture_failed = threading.Event()
     reset_ref_event = threading.Event()
 
     try:
@@ -227,46 +229,81 @@ def run_worker(socket_path: str, token_file: str) -> int:
         while time.monotonic() < deadline and not ipc.state().camera_enabled and not stop_event.is_set():
             time.sleep(0.02)
 
-        state = ipc.state()
-        cap = _open_v4l2_capture(state.camera_device)
-        if not cap.isOpened():
-            errored = True
-            ipc.send_telemetry(worker="camera", state="error", active_fps=0, error_code="camera_open_failed")
-            return 1
-
-        active_camera_dev = state.camera_device
+        initial_camera_dev = ipc.state().camera_device
 
         def capture_loop() -> None:
-            nonlocal cap, active_camera_dev
-            while not stop_event.is_set():
-                desired_dev = ipc.state().camera_device
-                if desired_dev != active_camera_dev:
-                    cap.release()
-                    frame_buffer.clear()
-                    reset_ref_event.set()
-                    cap = _open_v4l2_capture(desired_dev)
-                    active_camera_dev = desired_dev
-                    if cap.isOpened():
-                        capture_error.clear()
-                    else:
-                        capture_error.set()
-                        ipc.send_telemetry(
-                            worker="camera",
-                            state="error",
-                            active_fps=0,
-                            error_code="camera_open_failed",
-                        )
+            cap: cv2.VideoCapture | None = None
+            active_camera_dev = initial_camera_dev
+            try:
+                cap = _open_v4l2_capture(active_camera_dev)
                 if not cap.isOpened():
-                    time.sleep(0.05)
-                    continue
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    frame_buffer.push(time.monotonic_ns(), frame)
-                else:
-                    time.sleep(0.01)
+                    cap_init_failed.set()
+                    capture_error.set()
+                    ipc.send_telemetry(
+                        worker="camera",
+                        state="error",
+                        active_fps=0,
+                        error_code="camera_open_failed",
+                    )
+                    return
+                cap_ready.set()
+
+                while not stop_event.is_set():
+                    desired_dev = ipc.state().camera_device
+                    if desired_dev != active_camera_dev:
+                        cap.release()
+                        frame_buffer.clear()
+                        reset_ref_event.set()
+                        cap = _open_v4l2_capture(desired_dev)
+                        active_camera_dev = desired_dev
+                        if cap.isOpened():
+                            capture_error.clear()
+                        else:
+                            capture_error.set()
+                            ipc.send_telemetry(
+                                worker="camera",
+                                state="error",
+                                active_fps=0,
+                                error_code="camera_open_failed",
+                            )
+                    if not cap.isOpened():
+                        time.sleep(0.05)
+                        continue
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        frame_buffer.push(time.monotonic_ns(), frame)
+                    else:
+                        time.sleep(0.01)
+            except Exception:
+                capture_failed.set()
+                ipc.send_telemetry(
+                    worker="camera",
+                    state="error",
+                    active_fps=0,
+                    error_code="camera_capture_failed",
+                )
+            finally:
+                cap_ready.set()
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
 
         cap_thread = threading.Thread(target=capture_loop, name="camera-capture", daemon=True)
         cap_thread.start()
+        if not cap_ready.wait(timeout=4.0):
+            errored = True
+            ipc.send_telemetry(
+                worker="camera",
+                state="error",
+                active_fps=0,
+                error_code="camera_open_failed",
+            )
+            return 1
+        if cap_init_failed.is_set() or capture_failed.is_set():
+            errored = True
+            return 1
 
         pipeline = CameraPipeline(
             frame_buffer=frame_buffer,
@@ -281,7 +318,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
         pacer = SynthPacer(native_fps=30)
         latencies_ms: deque[float] = deque(maxlen=30)
 
-        vcam_dev = state.virtual_camera_device
+        vcam_dev = ipc.state().virtual_camera_device
         with pyvirtualcam.Camera(
             width=1280,
             height=720,
@@ -294,6 +331,16 @@ def run_worker(socket_path: str, token_file: str) -> int:
             last_synth_ns = 0
             last_synth_frame: np.ndarray | None = None
             while not stop_event.is_set():
+                if capture_failed.is_set() or not cap_thread.is_alive():
+                    errored = True
+                    if not capture_failed.is_set():
+                        ipc.send_telemetry(
+                            worker="camera",
+                            state="error",
+                            active_fps=0,
+                            error_code="camera_capture_failed",
+                        )
+                    return 1
                 cur_state = ipc.state()
                 if reset_ref_event.is_set():
                     reset_ref_event.clear()
@@ -368,10 +415,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
         stop_event.set()
         if cap_thread is not None:
             cap_thread.join(timeout=1.5)
-        if cap is not None:
-            cap.release()
-        if not errored and not capture_error.is_set():
-            ipc.send_telemetry(worker="camera", state="stopped", active_fps=0)
         ipc.stop()
     return 0
 

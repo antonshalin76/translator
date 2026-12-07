@@ -218,8 +218,10 @@ async fn handle_video_client(
     tokio::pin!(write_loop);
     tokio::pin!(read_loop);
     tokio::select! {
-        _ = &mut write_loop => {}
         _ = &mut read_loop => {}
+        _ = &mut write_loop => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut read_loop).await;
+        }
     }
 }
 
@@ -927,6 +929,59 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
         assert_eq!(snap.video.camera_worker_state, VideoWorkerStatus::Running);
         assert_eq!(snap.video.active_fps, 25);
         assert_eq!(snap.video.active_resolution.as_deref(), Some("1280x720"));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn video_uds_drains_final_error_telemetry_even_when_write_loop_hits_epipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let sock_path = temp.path().join("video.sock");
+        let raw_token = "c".repeat(64);
+        let token = ControlToken::parse(&raw_token).unwrap();
+        let store = RuntimeStore::default();
+        store
+            .patch_video(VideoPatch {
+                camera_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let server = VideoFeedServer::bind(sock_path.clone(), token, store.clone()).unwrap();
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r_half, mut w_half) = stream.into_split();
+        w_half
+            .write_all(format!("AUTH {raw_token}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(r_half);
+        let mut ok_line = String::new();
+        reader.read_line(&mut ok_line).await.unwrap();
+        assert_eq!(ok_line, "OK\n");
+        let mut hdr = [0_u8; 5];
+        reader.read_exact(&mut hdr).await.unwrap();
+        let clen = u32::from_le_bytes(hdr[..4].try_into().unwrap()) as usize - 1;
+        let mut skip = vec![0_u8; clen];
+        reader.read_exact(&mut skip).await.unwrap();
+
+        // Queue outgoing PCM bursts and final error telemetry, then close client socket so write_loop hits EPIPE.
+        let tel = br#"{"worker":"camera","state":"error","active_fps":0,"error_code":"camera_open_failed"}"#;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&u32::try_from(1 + tel.len()).unwrap().to_le_bytes());
+        frame.push(MSG_TELEMETRY_JSON);
+        frame.extend_from_slice(tel);
+        w_half.write_all(&frame).await.unwrap();
+        drop(w_half);
+        drop(reader);
+        store.publish_outgoing_pcm(999, 24000, &[1, 2, 3, 4]);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = store.snapshot();
+        assert_eq!(snap.video.camera_worker_state, VideoWorkerStatus::Error);
+        assert_eq!(
+            snap.video.last_error_code.as_deref(),
+            Some("camera_open_failed")
+        );
 
         server.shutdown().await;
     }

@@ -594,6 +594,17 @@ async fn patch_video(
     State(state): State<ApiState>,
     Json(patch): Json<VideoPatch>,
 ) -> axum::response::Response {
+    if state.video.is_none()
+        && (patch.camera_enabled == Some(true)
+            || patch.lipsync_enabled == Some(true)
+            || patch.monitor_enabled == Some(true))
+    {
+        return ProblemDetails::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "video_controller_unavailable",
+        )
+        .into_response();
+    }
     let _guard = state.video_op.lock().await;
     let snapshot = match state.store.patch_video(patch) {
         Ok(snapshot) => snapshot,

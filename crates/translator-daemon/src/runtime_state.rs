@@ -440,20 +440,20 @@ impl RuntimeStore {
             .expect("video worker error mutex poisoned");
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         let previous = snapshot.video.clone();
+        let explicit_cam_disable = patch.camera_enabled == Some(false);
+        let explicit_mon_disable = patch.monitor_enabled == Some(false);
+        let recov_cam = patch.camera_enabled == Some(true)
+            || patch.lipsync_enabled == Some(true)
+            || (!explicit_cam_disable
+                && snapshot.video.camera_enabled
+                && (patch.camera_device.is_some() || patch.lipsync_enabled == Some(false)));
+        let recov_mon = patch.monitor_enabled == Some(true)
+            || (!explicit_mon_disable
+                && snapshot.video.monitor_enabled
+                && patch.monitor_source.is_some());
+
         if let Some(camera_device) = patch.camera_device {
             snapshot.video.camera_device = camera_device;
-        }
-        if patch.camera_enabled == Some(true) || patch.lipsync_enabled == Some(true) {
-            errors.0 = None;
-            if snapshot.video.camera_worker_state == VideoWorkerStatus::Error {
-                snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
-            }
-        }
-        if patch.monitor_enabled == Some(true) {
-            errors.1 = None;
-            if snapshot.video.monitor_worker_state == VideoWorkerStatus::Error {
-                snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
-            }
         }
         if let Some(monitor_enabled) = patch.monitor_enabled {
             snapshot.video.monitor_enabled = monitor_enabled;
@@ -482,15 +482,33 @@ impl RuntimeStore {
             }
             (None, None) => {}
         }
+        if explicit_cam_disable || recov_cam {
+            errors.0 = None;
+            if snapshot.video.camera_worker_state == VideoWorkerStatus::Error
+                || explicit_cam_disable
+            {
+                snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
+            }
+        }
         if !snapshot.video.camera_enabled {
-            snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
+            if snapshot.video.camera_worker_state != VideoWorkerStatus::Error {
+                snapshot.video.camera_worker_state = VideoWorkerStatus::Stopped;
+            }
             snapshot.video.active_fps = 0;
             snapshot.video.active_resolution = None;
-            errors.0 = None;
         }
-        if !snapshot.video.monitor_enabled {
-            snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
+        if explicit_mon_disable || recov_mon {
             errors.1 = None;
+            if snapshot.video.monitor_worker_state == VideoWorkerStatus::Error
+                || explicit_mon_disable
+            {
+                snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
+            }
+        }
+        if !snapshot.video.monitor_enabled
+            && snapshot.video.monitor_worker_state != VideoWorkerStatus::Error
+        {
+            snapshot.video.monitor_worker_state = VideoWorkerStatus::Stopped;
         }
         snapshot.video.last_error_code = errors.0.clone().or_else(|| errors.1.clone());
         let changed = snapshot.video != previous;
@@ -602,21 +620,28 @@ impl RuntimeStore {
         let previous = snapshot.video.clone();
         match worker {
             "camera" => {
-                if !snapshot.video.camera_enabled && status != VideoWorkerStatus::Stopped {
+                if !snapshot.video.camera_enabled {
                     return;
                 }
                 snapshot.video.camera_worker_state = status;
                 if let Some(fps) = active_fps {
                     snapshot.video.active_fps = fps;
+                } else if status == VideoWorkerStatus::Error {
+                    snapshot.video.active_fps = 0;
                 }
-                if active_resolution.is_some() || status == VideoWorkerStatus::Stopped {
+                if active_resolution.is_some()
+                    || matches!(
+                        status,
+                        VideoWorkerStatus::Stopped | VideoWorkerStatus::Error
+                    )
+                {
                     snapshot.video.active_resolution = active_resolution;
                 }
                 errors.0 = error_code.clone();
                 snapshot.video.last_error_code = error_code.or_else(|| errors.1.clone());
             }
             "monitor" => {
-                if !snapshot.video.monitor_enabled && status != VideoWorkerStatus::Stopped {
+                if !snapshot.video.monitor_enabled {
                     return;
                 }
                 snapshot.video.monitor_worker_state = status;
@@ -1533,6 +1558,76 @@ mod tests {
             after_fail.last_error_code.as_deref(),
             Some("video_worker_unavailable")
         );
+
+        // Late Stopped telemetry for disabled slot must not wipe Error.
+        store.update_video_worker_telemetry(
+            "camera",
+            super::VideoWorkerStatus::Stopped,
+            Some(0),
+            None,
+            None,
+        );
+        assert_eq!(
+            store.snapshot().video.camera_worker_state,
+            super::VideoWorkerStatus::Error
+        );
+        assert_eq!(
+            store.snapshot().video.last_error_code.as_deref(),
+            Some("video_worker_unavailable")
+        );
+
+        // Patching sibling monitor slot must preserve spawn-failed camera Error.
+        store
+            .patch_video(super::VideoPatch {
+                monitor_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.snapshot().video.camera_worker_state,
+            super::VideoWorkerStatus::Error
+        );
+        assert_eq!(
+            store.snapshot().video.last_error_code.as_deref(),
+            Some("video_worker_unavailable")
+        );
+
+        // Runtime Error clears stale active_resolution; patching camera_device on enabled slot resets Error -> Stopped.
+        store
+            .patch_video(super::VideoPatch {
+                monitor_enabled: Some(false),
+                camera_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        store.update_video_worker_telemetry(
+            "camera",
+            super::VideoWorkerStatus::Running,
+            Some(30),
+            Some("1280x720".to_owned()),
+            None,
+        );
+        store.update_video_worker_telemetry(
+            "camera",
+            super::VideoWorkerStatus::Error,
+            None,
+            None,
+            Some("camera_open_failed".to_owned()),
+        );
+        let runtime_err = store.snapshot().video;
+        assert_eq!(runtime_err.active_fps, 0);
+        assert_eq!(runtime_err.active_resolution, None);
+        store
+            .patch_video(super::VideoPatch {
+                camera_device: Some("/dev/video2".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.snapshot().video.camera_worker_state,
+            super::VideoWorkerStatus::Stopped
+        );
+        assert_eq!(store.snapshot().video.last_error_code, None);
     }
 
     #[test]

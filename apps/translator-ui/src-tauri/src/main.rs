@@ -912,6 +912,13 @@ fn problem_code(body: &str) -> Option<&'static str> {
         "invalid_monitor_source" => Some("invalid_monitor_source"),
         "video_worker_unavailable" => Some("video_worker_unavailable"),
         "video_worker_spawn_failed" => Some("video_worker_spawn_failed"),
+        "video_controller_unavailable" => Some("video_controller_unavailable"),
+        "video_controller_failed" => Some("video_controller_failed"),
+        "video_sources_failed" => Some("video_sources_failed"),
+        "video_picker_busy" => Some("video_picker_busy"),
+        "video_picker_failed" => Some("video_picker_failed"),
+        "video_picker_spawn_failed" => Some("video_picker_spawn_failed"),
+        "video_picker_invalid_output" => Some("video_picker_invalid_output"),
         "video_picker_timeout" => Some("video_picker_timeout"),
         "video_picker_unavailable" => Some("video_picker_unavailable"),
         "self_test_unavailable" => Some("self_test_unavailable"),
@@ -1143,5 +1150,32 @@ mod tests {
             "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
         ));
         assert!(!is_valid_control_token("short"));
+    }
+
+    #[test]
+    fn problem_code_maps_all_video_error_codes() {
+        for code in [
+            "invalid_video_device",
+            "invalid_video_coupling",
+            "invalid_monitor_source",
+            "video_worker_unavailable",
+            "video_worker_spawn_failed",
+            "video_controller_unavailable",
+            "video_controller_failed",
+            "video_sources_failed",
+            "video_picker_busy",
+            "video_picker_failed",
+            "video_picker_spawn_failed",
+            "video_picker_invalid_output",
+            "video_picker_timeout",
+            "video_picker_unavailable",
+        ] {
+            let body = serde_json::json!({ "code": code }).to_string();
+            assert_eq!(
+                problem_code(&body),
+                Some(code),
+                "missing mapping for {code}"
+            );
+        }
     }
 }

@@ -309,6 +309,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
     cap_thread.start()
 
     errored = False
+    user_closed = False
     try:
         cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW_TITLE, 960, 540)
@@ -334,7 +335,10 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 shown = _draw_sync_pill(frame, active_delay_ms, cur_state.monitor_source or "auto")
                 cv2.imshow(WINDOW_TITLE, shown)
             key = cv2.waitKey(16) & 0xFF
-            if key == 27 or cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) < 1:
+            if not stop_event.is_set() and (
+                key == 27 or cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) < 1
+            ):
+                user_closed = True
                 break
 
             now_m = time.monotonic()
@@ -352,7 +356,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
             cv2.destroyAllWindows()
         except Exception:
             pass
-        if not errored and not v4l2_error.is_set() and not capture_failed.is_set():
+        if user_closed and not errored and not v4l2_error.is_set() and not capture_failed.is_set():
             ipc.send_telemetry(worker="monitor", state="stopped")
         ipc.stop()
     return 0

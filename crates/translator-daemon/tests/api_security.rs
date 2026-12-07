@@ -2437,3 +2437,31 @@ async fn patch_video_does_not_block_while_monitor_region_picker_is_open() {
         Some("region:10,20,320,240")
     );
 }
+
+#[tokio::test]
+async fn patch_video_enabling_workers_without_controller_returns_503() {
+    let store = RuntimeStore::default();
+    let router = build_router(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+    );
+
+    let resp = router
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/video",
+            Some(TOKEN),
+            Body::from(r#"{"camera_enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        resp,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+        "video_controller_unavailable",
+    )
+    .await;
+    assert!(!store.snapshot().video.camera_enabled);
+}
