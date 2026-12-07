@@ -12,7 +12,7 @@ Translator translates both directions concurrently via Google Gemini Live Transl
 - **Controls:** BCP-47 `target_language` per direction (20 supported languages, defaults `microphone -> en`, `speaker -> ru`), `echo_target_language` (default `false`), and optional `microphone` voice clone + TTS model selector.
 - **Synchronized video channel (v0.2.0):**
   - Outgoing virtual camera (`Translator_Camera` on `/dev/video42` via `v4l2loopback`) with zero-latency passthrough when lip-sync is off, adaptive FPS/resolution scaling, and optional `MuseTalk 1.5` (`TAESD` + compiled UNet/VAE, cached reference latent, 30 s GPU Whisper, `MediaPipe` LiteRT jaw blending) driven by 24 kHz translated PCM streamed over authenticated `0600` UDS `video.sock`.
-  - Incoming delayed call monitor (`Translator Monitor`, zero-CUDA) synchronized to speaker translation latency across selectable X11 windows, mouse-selected screen regions (`cv2.selectROI`), or V4L2/OBS devices.
+  - Incoming delayed call monitor (`Translator Monitor`, zero-CUDA) synchronized to speaker translation latency across selectable X11 windows, mouse-selected screen regions, or V4L2/OBS devices. The monitor captures the chosen window's own pixels (works even when covered), mouse selections bind to the window under them so the crop follows the window, and an absolute screen region is used only when the selection is not inside a window.
 - **Cloud egress:** audio always leaves the machine for Gemini Live API inference (`audio_leaves_machine: true`). Video frames stay local on the host.
 
 ## Architecture
@@ -33,7 +33,7 @@ The daemon owns audio routing and device selection. The Python sidecar owns Gemi
 - Ubuntu 24.04 (or comparable Linux desktop) with PipeWire and PulseAudio compatibility (`pactl`, `pw-link`, `wpctl`).
 - Rust 1.88+, Python 3.12 with `uv`, Bun, and `protobuf-compiler`.
 - Google AI Studio / Gemini API key configured in `.env` (`GEMINI_API_KEY=...`).
-- Optional video channel: `v4l2loopback-dkms`, `v4l-utils`, `x11-utils`, and an NVIDIA CUDA GPU for MuseTalk 1.5 lip-sync.
+- Optional video channel: `v4l2loopback-dkms`, `v4l-utils`, `x11-utils`, `ffmpeg`, and an NVIDIA CUDA GPU for MuseTalk 1.5 lip-sync.
 
 ## Development & Validation
 

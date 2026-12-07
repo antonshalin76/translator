@@ -1,4 +1,4 @@
-"""Zero-CUDA incoming synchronized monitor worker displaying delayed X11 window, region, or V4L2 feed."""
+"""Zero-CUDA incoming synchronized monitor worker displaying delayed X11 window, crop, region, or V4L2 feed."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import os
 import re
 import signal
-import subprocess
 import threading
 import time
 
@@ -16,8 +15,19 @@ import numpy as np
 
 from ipc_client import VideoIpcClient
 from timing import FrameRingBuffer, SlewedDelayClock
+from x11grab import (
+    X11GrabStream,
+    auto_detect_source,
+    build_x11grab_command,
+    clip_capture_region,
+    clip_crop_to_window,
+    fit_output_size,
+    query_root_size,
+    query_window,
+)
 
 WINDOW_TITLE = "Translator Monitor"
+_PLACEHOLDER_NO_SOURCE = "No video source - select a window in Translator"
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +36,7 @@ class MonitorSourceSpec:
 
     kind: str  # "x11", "region", or "v4l2"
     window_id: str | None = None
+    crop: tuple[int, int, int, int] | None = None
     region: tuple[int, int, int, int] | None = None
     device: str | None = None
 
@@ -35,10 +46,23 @@ def parse_monitor_source(raw: str | None) -> MonitorSourceSpec:
         raise ValueError("empty monitor source")
     text = raw.strip()
     if text.startswith("x11:"):
-        wid = text[4:].strip()
+        spec_body = text[4:].strip()
+        if "@" in spec_body:
+            wid, crop_text = spec_body.split("@", 1)
+            wid = wid.strip()
+            parts = crop_text.split(",")
+            if len(parts) != 4:
+                raise ValueError(f"invalid X11 crop spec: {text}")
+            cx, cy, cw, ch = (int(p.strip()) for p in parts)
+            if cx < 0 or cy < 0 or cw <= 0 or ch <= 0:
+                raise ValueError(f"invalid X11 crop bounds: {text}")
+            crop: tuple[int, int, int, int] | None = (cx, cy, cw, ch)
+        else:
+            wid = spec_body
+            crop = None
         if not re.fullmatch(r"0x[0-9a-fA-F]+", wid):
             raise ValueError(f"invalid X11 window id: {text}")
-        return MonitorSourceSpec(kind="x11", window_id=wid)
+        return MonitorSourceSpec(kind="x11", window_id=wid, crop=crop)
     if text.startswith("region:"):
         parts = text[7:].split(",")
         if len(parts) != 4:
@@ -53,101 +77,6 @@ def parse_monitor_source(raw: str | None) -> MonitorSourceSpec:
             raise ValueError(f"invalid V4L2 device path: {text}")
         return MonitorSourceSpec(kind="v4l2", device=dev)
     raise ValueError(f"unsupported monitor source: {text}")
-
-
-def parse_xwininfo_geometry(output: str) -> tuple[int, int, int, int] | None:
-    x = y = width = height = None
-    try:
-        for line in output.splitlines():
-            trimmed = line.strip()
-            if trimmed.startswith("Absolute upper-left X:"):
-                x = int(trimmed.split(":", 1)[1].strip())
-            elif trimmed.startswith("Absolute upper-left Y:"):
-                y = int(trimmed.split(":", 1)[1].strip())
-            elif trimmed.startswith("Width:"):
-                width = int(trimmed.split(":", 1)[1].strip())
-            elif trimmed.startswith("Height:"):
-                height = int(trimmed.split(":", 1)[1].strip())
-    except ValueError:
-        return None
-    if None in (x, y, width, height) or width <= 0 or height <= 0:
-        return None
-    return int(x), int(y), int(width), int(height)
-
-
-def query_x11_window_geometry(window_id: str) -> tuple[int, int, int, int] | None:
-    try:
-        res = subprocess.run(
-            ["xwininfo", "-id", window_id],
-            text=True,
-            capture_output=True,
-            timeout=1.5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if res.returncode != 0:
-        return None
-    return parse_xwininfo_geometry(res.stdout)
-
-
-def is_valid_auto_window_meta(meta_stdout: str) -> bool:
-    if WINDOW_TITLE in meta_stdout:
-        return False
-    if "_NET_WM_WINDOW_TYPE_DESKTOP" in meta_stdout or "_NET_WM_WINDOW_TYPE_DOCK" in meta_stdout:
-        return False
-    return True
-
-
-def clip_capture_region(
-    region: tuple[int, int, int, int],
-    bounds: dict[str, int],
-) -> dict[str, int] | None:
-    x, y, w, h = region
-    b_left = int(bounds.get("left", 0))
-    b_top = int(bounds.get("top", 0))
-    b_right = b_left + int(bounds.get("width", 0))
-    b_bottom = b_top + int(bounds.get("height", 0))
-
-    left = max(b_left, int(x))
-    top = max(b_top, int(y))
-    right = min(b_right, int(x) + int(w))
-    bottom = min(b_bottom, int(y) + int(h))
-    clipped_w = right - left
-    clipped_h = bottom - top
-    if clipped_w < 32 or clipped_h < 32:
-        return None
-    return {"left": left, "top": top, "width": clipped_w, "height": clipped_h}
-
-
-def _auto_detect_default_source() -> str:
-    display = os.environ.get("DISPLAY")
-    if display:
-        try:
-            root_res = subprocess.run(
-                ["xprop", "-root", "_NET_CLIENT_LIST"],
-                text=True,
-                capture_output=True,
-                timeout=1.5,
-                check=False,
-            )
-            if root_res.returncode == 0 and "#" in root_res.stdout:
-                wids = [w.strip() for w in root_res.stdout.split("#", 1)[1].split(",") if w.strip().startswith("0x")]
-                for wid in reversed(wids):
-                    geom = query_x11_window_geometry(wid)
-                    if geom and geom[2] >= 240 and geom[3] >= 180:
-                        meta = subprocess.run(
-                            ["xprop", "-id", wid, "_NET_WM_NAME", "_NET_WM_WINDOW_TYPE"],
-                            text=True,
-                            capture_output=True,
-                            timeout=1.0,
-                            check=False,
-                        )
-                        if meta.returncode == 0 and is_valid_auto_window_meta(meta.stdout):
-                            return f"x11:{wid}"
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return "region:0,0,1280,720"
 
 
 class MonitorPipeline:
@@ -183,6 +112,22 @@ def _draw_sync_pill(frame: np.ndarray, delay_ms: float, label: str) -> np.ndarra
     return canvas
 
 
+def _build_placeholder_frame(message: str, delay_ms: float, label: str) -> np.ndarray:
+    canvas = np.full((540, 960, 3), (18, 22, 28), dtype=np.uint8)
+    safe_msg = message.encode("ascii", errors="replace").decode("ascii")[:80]
+    cv2.putText(
+        canvas,
+        safe_msg,
+        (48, 280),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (215, 225, 238),
+        2,
+        cv2.LINE_AA,
+    )
+    return _draw_sync_pill(canvas, delay_ms, label)
+
+
 def _open_monitor_v4l2(device: str) -> cv2.VideoCapture:
     cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -207,6 +152,18 @@ def run_worker(socket_path: str, token_file: str) -> int:
     user_closed = False
     window_created = False
 
+    status_lock = threading.Lock()
+    placeholder_state: dict[str, object] = {
+        "message": _PLACEHOLDER_NO_SOURCE,
+        "last_frame_at": time.monotonic(),
+    }
+
+    def set_status(message: str | None = None, got_frame: bool = False) -> None:
+        with status_lock:
+            if got_frame:
+                placeholder_state["last_frame_at"] = time.monotonic()
+            placeholder_state["message"] = message
+
     try:
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not ipc.state().monitor_enabled and not stop_event.is_set():
@@ -223,110 +180,209 @@ def run_worker(socket_path: str, token_file: str) -> int:
         )
 
         def capture_loop() -> None:
-            sct = None
+            stream = X11GrabStream()
             v4l2_cap: cv2.VideoCapture | None = None
             active_raw: str | None = None
             cached_auto_source: str | None = None
-            last_v4l2_retry = 0.0
+            last_auto_probe = 0.0
             spec: MonitorSourceSpec | None = None
-            cached_geom: tuple[int, int, int, int] | None = None
-            last_geom_check = 0.0
+            cached_win = None
+            last_win_check = 0.0
+            root_size: tuple[int, int] | None = None
+            active_stream_key: tuple[object, ...] | None = None
+            last_stream_retry = 0.0
+            last_v4l2_retry = 0.0
+
+            def reset_streams() -> None:
+                nonlocal active_stream_key, last_stream_retry
+                stream.stop()
+                active_stream_key = None
+                last_stream_retry = 0.0
+                if v4l2_cap is not None:
+                    v4l2_cap.release()
 
             try:
-                import mss
-
-                sct = mss.mss()
                 while not stop_event.is_set():
                     loop_t0 = time.monotonic()
                     explicit = ipc.state().monitor_source
                     if explicit:
-                        raw = explicit
+                        raw: str | None = explicit
                         cached_auto_source = None
+                        last_auto_probe = 0.0
                     else:
-                        if cached_auto_source is None:
-                            cached_auto_source = _auto_detect_default_source()
+                        if cached_auto_source is None and (last_auto_probe == 0.0 or (loop_t0 - last_auto_probe) >= 2.0):
+                            cached_auto_source = auto_detect_source()
+                            last_auto_probe = loop_t0
                         raw = cached_auto_source
 
                     if raw != active_raw:
                         active_raw = raw
                         frame_buffer.clear()
-                        if v4l2_cap is not None:
-                            v4l2_cap.release()
-                            v4l2_cap = None
-                        try:
-                            spec = parse_monitor_source(raw)
-                        except ValueError:
-                            spec = parse_monitor_source("region:0,0,1280,720")
-                        if spec.kind == "v4l2" and spec.device is not None:
-                            v4l2_cap = _open_monitor_v4l2(spec.device)
-                            last_v4l2_retry = loop_t0
-                            if v4l2_cap.isOpened():
-                                v4l2_error.clear()
-                            else:
-                                v4l2_error.set()
-                                ipc.send_telemetry(
-                                    worker="monitor",
-                                    state="error",
-                                    error_code="monitor_v4l2_open_failed",
-                                )
+                        reset_streams()
+                        v4l2_cap = None
+                        v4l2_error.clear()
+                        cached_win = None
+                        last_win_check = 0.0
+                        if raw is None:
+                            spec = None
                         else:
-                            v4l2_error.clear()
-                        cached_geom = None
-                        last_geom_check = 0.0
+                            try:
+                                spec = parse_monitor_source(raw)
+                            except ValueError:
+                                spec = None
+                            if spec is not None and spec.kind == "v4l2" and spec.device is not None:
+                                v4l2_cap = _open_monitor_v4l2(spec.device)
+                                last_v4l2_retry = loop_t0
+                                if not v4l2_cap.isOpened():
+                                    v4l2_error.set()
+                                    ipc.send_telemetry(
+                                        worker="monitor",
+                                        state="error",
+                                        error_code="monitor_v4l2_open_failed",
+                                    )
 
-                    assert spec is not None
-                    frame_bgr: np.ndarray | None = None
+                    if raw is None:
+                        set_status(_PLACEHOLDER_NO_SOURCE)
+                        time.sleep(0.05)
+                        continue
+                    if spec is None:
+                        set_status(f"Source unavailable: {raw}")
+                        time.sleep(0.05)
+                        continue
+
                     if spec.kind == "v4l2" and v4l2_cap is not None:
                         if not v4l2_cap.isOpened():
-                            now_m = time.monotonic()
-                            if spec.device is not None and (now_m - last_v4l2_retry) >= 1.0:
-                                last_v4l2_retry = now_m
+                            if spec.device is not None and (loop_t0 - last_v4l2_retry) >= 1.0:
+                                last_v4l2_retry = loop_t0
                                 v4l2_cap.release()
                                 v4l2_cap = _open_monitor_v4l2(spec.device)
                                 if v4l2_cap.isOpened():
                                     v4l2_error.clear()
+                            set_status(f"Source unavailable: {raw}")
                             time.sleep(0.05)
                             continue
                         ok, cap_frame = v4l2_cap.read()
                         if ok and cap_frame is not None:
-                            frame_bgr = cap_frame
-                    else:
-                        if spec.kind == "x11" and spec.window_id is not None:
-                            now_m = time.monotonic()
-                            if last_geom_check == 0.0 or (now_m - last_geom_check) >= 0.5:
-                                geom = query_x11_window_geometry(spec.window_id)
-                                cached_geom = geom
-                                last_geom_check = now_m
-                                if geom is None and not explicit:
-                                    cached_auto_source = None
-                            region = cached_geom
+                            frame_buffer.push(time.monotonic_ns(), cap_frame)
+                            set_status(None, got_frame=True)
+                        elapsed = time.monotonic() - loop_t0
+                        sleep_s = (1.0 / 30.0) - elapsed
+                        if sleep_s > 0:
+                            time.sleep(sleep_s)
+                        continue
+
+                    display = os.environ.get("DISPLAY")
+                    if not display:
+                        stream.stop()
+                        active_stream_key = None
+                        set_status(f"Source unavailable: {raw}")
+                        time.sleep(0.05)
+                        continue
+
+                    window_id: str | None = None
+                    if spec.kind == "x11" and spec.window_id is not None:
+                        if last_win_check == 0.0 or (loop_t0 - last_win_check) >= 0.5:
+                            cached_win = query_window(spec.window_id)
+                            last_win_check = loop_t0
+                        if cached_win is None or not cached_win.viewable:
+                            stream.stop()
+                            active_stream_key = None
+                            if not explicit:
+                                cached_auto_source = None
+                            set_status(f"Source unavailable: {raw}")
+                            time.sleep(0.05)
+                            continue
+                        if spec.crop is not None:
+                            grab_rect = clip_crop_to_window(spec.crop, cached_win.width, cached_win.height)
+                            if grab_rect is None:
+                                stream.stop()
+                                active_stream_key = None
+                                set_status(f"Source unavailable: {raw}")
+                                time.sleep(0.05)
+                                continue
                         else:
-                            region = spec.region
+                            grab_rect = (0, 0, cached_win.width, cached_win.height)
+                        window_id = spec.window_id
+                    elif spec.kind == "region" and spec.region is not None:
+                        if root_size is None:
+                            root_size = query_root_size()
+                        if root_size is None:
+                            stream.stop()
+                            active_stream_key = None
+                            set_status(f"Source unavailable: {raw}")
+                            time.sleep(0.05)
+                            continue
+                        clipped = clip_capture_region(
+                            spec.region,
+                            {"left": 0, "top": 0, "width": root_size[0], "height": root_size[1]},
+                        )
+                        if clipped is None:
+                            stream.stop()
+                            active_stream_key = None
+                            set_status(f"Source unavailable: {raw}")
+                            time.sleep(0.05)
+                            continue
+                        grab_rect = (clipped["left"], clipped["top"], clipped["width"], clipped["height"])
+                    else:
+                        set_status(f"Source unavailable: {raw}")
+                        time.sleep(0.05)
+                        continue
 
-                        if region is not None:
-                            bounds = sct.monitors[0]
-                            mon = clip_capture_region(region, bounds)
-                            if mon is not None:
-                                try:
-                                    raw_bgra = np.asarray(sct.grab(mon), dtype=np.uint8)
-                                    frame_bgr = raw_bgra[:, :, :3].copy()
-                                except Exception:
-                                    frame_bgr = None
+                    gx, gy, gw, gh = grab_rect
+                    out_w, out_h = fit_output_size(gw, gh, max_w=1280, max_h=720)
+                    stream_key = (window_id, gx, gy, gw, gh, out_w, out_h)
 
-                    if frame_bgr is not None:
-                        frame_buffer.push(time.monotonic_ns(), frame_bgr)
-                    elapsed = time.monotonic() - loop_t0
-                    sleep_s = (1.0 / 30.0) - elapsed
-                    if sleep_s > 0:
-                        time.sleep(sleep_s)
+                    if stream_key != active_stream_key or (
+                        not stream.is_running() and (loop_t0 - last_stream_retry) >= 1.0
+                    ):
+                        cmd = build_x11grab_command(
+                            display,
+                            window_id=window_id,
+                            x=gx,
+                            y=gy,
+                            w=gw,
+                            h=gh,
+                            out_w=out_w,
+                            out_h=out_h,
+                            fps=30,
+                        )
+                        try:
+                            stream.start(cmd, out_w, out_h)
+                        except FileNotFoundError:
+                            capture_failed.set()
+                            ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_capture_failed")
+                            return
+                        except OSError:
+                            active_stream_key = stream_key
+                            last_stream_retry = loop_t0
+                            set_status(f"Source unavailable: {raw}")
+                            time.sleep(0.05)
+                            continue
+                        active_stream_key = stream_key
+                        last_stream_retry = loop_t0
+
+                    if not stream.is_running():
+                        set_status(f"Source unavailable: {raw}")
+                        time.sleep(0.05)
+                        continue
+
+                    frame_bgr = stream.read_frame()
+                    if frame_bgr is None:
+                        stream.stop()
+                        last_stream_retry = time.monotonic()
+                        set_status(f"Source unavailable: {raw}")
+                        time.sleep(0.05)
+                        continue
+
+                    frame_buffer.push(time.monotonic_ns(), frame_bgr)
+                    set_status(None, got_frame=True)
             except Exception:
                 capture_failed.set()
                 ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_capture_failed")
             finally:
+                stream.stop()
                 if v4l2_cap is not None:
                     v4l2_cap.release()
-                if sct is not None:
-                    sct.close()
 
         cap_thread = threading.Thread(target=capture_loop, name="monitor-capture", daemon=True)
         cap_thread.start()
@@ -352,9 +408,18 @@ def run_worker(socket_path: str, token_file: str) -> int:
             frame, active_delay_ms = pipeline.sample_delayed(
                 now_ns=now_ns, dt_s=dt_s, target_delay_ms=target_ms
             )
+            label = cur_state.monitor_source or "auto"
             if frame is not None:
-                shown = _draw_sync_pill(frame, active_delay_ms, cur_state.monitor_source or "auto")
+                shown = _draw_sync_pill(frame, active_delay_ms, label)
                 cv2.imshow(WINDOW_TITLE, shown)
+            else:
+                with status_lock:
+                    msg = placeholder_state["message"]
+                    last_frame_at = float(placeholder_state["last_frame_at"])
+                if isinstance(msg, str) and (time.monotonic() - last_frame_at) > 1.0:
+                    shown = _build_placeholder_frame(msg, active_delay_ms, label)
+                    cv2.imshow(WINDOW_TITLE, shown)
+
             key = cv2.waitKey(16) & 0xFF
             if not stop_event.is_set() and (
                 key == 27 or cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) < 1

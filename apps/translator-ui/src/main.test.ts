@@ -845,6 +845,16 @@ describe("DOM control stability across status polls", () => {
     await flushAsync();
     expect(monitorSelect.value).toBe("region:50,60,800,450");
 
+    currentSnapshot.video!.monitor_source = "x11:0x2000003@10,20,640,360";
+    intervalCallback!();
+    await flushAsync();
+    expect(monitorSelect.value).toBe("x11:0x2000003@10,20,640,360");
+    const cropOption = monitorSelect.children.find(
+      (opt): opt is FakeElement =>
+        opt instanceof FakeElement && opt.value === "x11:0x2000003@10,20,640,360",
+    );
+    expect(cropOption?.textContent).toBe("Zoom Meeting · 1280x720 · область 640x360");
+
     monitorToggle.checked = true;
     monitorToggle.dispatchEvent("change");
     await flushAsync();

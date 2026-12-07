@@ -105,46 +105,67 @@ fn main() {
         .expect("failed to run translator UI");
 }
 
-#[tauri::command]
-fn translator_status() -> Result<Value, UiError> {
-    daemon_request(DaemonCommand::Status, None)
+async fn run_daemon_blocking<F>(f: F) -> Result<Value, UiError>
+where
+    F: FnOnce() -> Result<Value, UiError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|_| UiError::new("ui_task_failed", "UI background task failed"))?
 }
 
 #[tauri::command]
-fn translator_debug_text() -> Result<Value, UiError> {
-    daemon_request(DaemonCommand::DebugText, None)
+async fn translator_status() -> Result<Value, UiError> {
+    run_daemon_blocking(|| daemon_request(DaemonCommand::Status, None)).await
 }
 
 #[tauri::command]
-fn translator_start(app: AppHandle) -> Result<Value, UiError> {
-    daemon_request_from_webview(&app, DaemonCommand::StartTranslation, None)
+async fn translator_debug_text() -> Result<Value, UiError> {
+    run_daemon_blocking(|| daemon_request(DaemonCommand::DebugText, None)).await
 }
 
 #[tauri::command]
-fn translator_stop(app: AppHandle) -> Result<Value, UiError> {
-    daemon_request_from_webview(&app, DaemonCommand::StopTranslation, None)
+async fn translator_start(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(&app, DaemonCommand::StartTranslation, None)
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_set_debug_text(app: AppHandle, enabled: bool) -> Result<Value, UiError> {
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchDebugText,
-        Some(json!({ "enabled": enabled })),
-    )
+async fn translator_stop(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(&app, DaemonCommand::StopTranslation, None)
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_set_debug_capture(app: AppHandle, enabled: bool) -> Result<Value, UiError> {
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchDebugCapture,
-        Some(json!({ "enabled": enabled })),
-    )
+async fn translator_set_debug_text(app: AppHandle, enabled: bool) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::PatchDebugText,
+            Some(json!({ "enabled": enabled })),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_set_direction(
+async fn translator_set_debug_capture(app: AppHandle, enabled: bool) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::PatchDebugCapture,
+            Some(json!({ "enabled": enabled })),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn translator_set_direction(
     app: AppHandle,
     direction_id: String,
     target_language: Option<String>,
@@ -153,22 +174,25 @@ fn translator_set_direction(
     voice_clone_enabled: Option<bool>,
     voice_clone_tts_model: Option<String>,
 ) -> Result<Value, UiError> {
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchDirection,
-        Some(json!({
-            "direction_id": direction_id,
-            "target_language": target_language,
-            "echo_target_language": echo_target_language,
-            "enabled": enabled,
-            "voice_clone_enabled": voice_clone_enabled,
-            "voice_clone_tts_model": voice_clone_tts_model,
-        })),
-    )
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::PatchDirection,
+            Some(json!({
+                "direction_id": direction_id,
+                "target_language": target_language,
+                "echo_target_language": echo_target_language,
+                "enabled": enabled,
+                "voice_clone_enabled": voice_clone_enabled,
+                "voice_clone_tts_model": voice_clone_tts_model,
+            })),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_set_audio_mix(
+async fn translator_set_audio_mix(
     app: AppHandle,
     microphone_original_percent: Option<u8>,
     microphone_translation_percent: Option<u8>,
@@ -191,29 +215,35 @@ fn translator_set_audio_mix(
             ));
         }
     }
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchAudioMix,
-        Some(json!({
-            "microphone_original_percent": microphone_original_percent,
-            "microphone_translation_percent": microphone_translation_percent,
-            "speaker_original_percent": speaker_original_percent,
-            "speaker_translation_percent": speaker_translation_percent,
-        })),
-    )
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::PatchAudioMix,
+            Some(json!({
+                "microphone_original_percent": microphone_original_percent,
+                "microphone_translation_percent": microphone_translation_percent,
+                "speaker_original_percent": speaker_original_percent,
+                "speaker_translation_percent": speaker_translation_percent,
+            })),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_select_route(app: AppHandle, stream_id: u32) -> Result<Value, UiError> {
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::ManualRouteOverride,
-        Some(json!({ "stream_id": stream_id })),
-    )
+async fn translator_select_route(app: AppHandle, stream_id: u32) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::ManualRouteOverride,
+            Some(json!({ "stream_id": stream_id })),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_set_video(
+async fn translator_set_video(
     app: AppHandle,
     camera_enabled: Option<bool>,
     lipsync_enabled: Option<bool>,
@@ -240,38 +270,50 @@ fn translator_set_video(
     } else if let Some(val) = monitor_source {
         payload.insert("monitor_source".to_owned(), Value::String(val));
     }
-    daemon_request_from_webview(
-        &app,
-        DaemonCommand::PatchVideo,
-        Some(Value::Object(payload)),
-    )
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::PatchVideo,
+            Some(Value::Object(payload)),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_video_sources() -> Result<Value, UiError> {
-    daemon_request(DaemonCommand::VideoSources, None)
+async fn translator_video_sources() -> Result<Value, UiError> {
+    run_daemon_blocking(|| daemon_request(DaemonCommand::VideoSources, None)).await
 }
 
 #[tauri::command]
-fn translator_pick_monitor_region(app: AppHandle) -> Result<Value, UiError> {
-    daemon_request_from_webview(&app, DaemonCommand::PickMonitorRegion, Some(json!({})))
+async fn translator_pick_monitor_region(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(&app, DaemonCommand::PickMonitorRegion, Some(json!({})))
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_round_trip_status() -> Result<Value, UiError> {
-    daemon_request(DaemonCommand::RoundTripStatus, None)
+async fn translator_round_trip_status() -> Result<Value, UiError> {
+    run_daemon_blocking(|| daemon_request(DaemonCommand::RoundTripStatus, None)).await
 }
 
 #[tauri::command]
-fn translator_start_round_trip(app: AppHandle) -> Result<Value, UiError> {
-    daemon_request(DaemonCommand::StartRoundTrip, None)?;
-    refresh_status_from_webview(&app, DaemonCommand::StartRoundTrip)
+async fn translator_start_round_trip(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request(DaemonCommand::StartRoundTrip, None)?;
+        refresh_status_from_webview(&app, DaemonCommand::StartRoundTrip)
+    })
+    .await
 }
 
 #[tauri::command]
-fn translator_stop_round_trip(app: AppHandle) -> Result<Value, UiError> {
-    daemon_request(DaemonCommand::StopRoundTrip, None)?;
-    refresh_status_from_webview(&app, DaemonCommand::StopRoundTrip)
+async fn translator_stop_round_trip(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request(DaemonCommand::StopRoundTrip, None)?;
+        refresh_status_from_webview(&app, DaemonCommand::StopRoundTrip)
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

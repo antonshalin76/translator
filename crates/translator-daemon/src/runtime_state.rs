@@ -1165,10 +1165,34 @@ fn is_valid_monitor_source(source: &str, virtual_camera_device: &str) -> bool {
     if source.is_empty() || source.len() > 256 || source.chars().any(char::is_control) {
         return false;
     }
-    if let Some(wid) = source.strip_prefix("x11:") {
-        return wid.strip_prefix("0x").is_some_and(|hex| {
+    if let Some(spec) = source.strip_prefix("x11:") {
+        let (wid, crop) = match spec.split_once('@') {
+            Some((w, c)) => (w, Some(c)),
+            None => (spec, None),
+        };
+        let wid_ok = wid.strip_prefix("0x").is_some_and(|hex| {
             !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
         });
+        if !wid_ok {
+            return false;
+        }
+        if let Some(coords) = crop {
+            let mut parts = coords.split(',');
+            let (Some(x), Some(y), Some(w), Some(h), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                return false;
+            };
+            return x.trim().parse::<u32>().is_ok()
+                && y.trim().parse::<u32>().is_ok()
+                && w.trim().parse::<u32>().is_ok_and(|val| val > 0)
+                && h.trim().parse::<u32>().is_ok_and(|val| val > 0);
+        }
+        return true;
     }
     if let Some(coords) = source.strip_prefix("region:") {
         let mut parts = coords.split(',');
@@ -1440,6 +1464,9 @@ mod tests {
             "",
             "invalid:foo",
             "x11:not-hex",
+            "x11:0x2c00004@10,20,0,360",
+            "x11:0x2c00004@1,2,3",
+            "x11:0x2c00004@-1,0,10,10",
             "region:1,2,0,4",
             "v4l2:/dev/video42",
         ] {
@@ -1454,14 +1481,17 @@ mod tests {
                 "expected invalid monitor source for {bad_source}"
             );
         }
-        assert!(
-            store
-                .patch_video(super::VideoPatch {
-                    monitor_source: Some(Some("region:-1920,0,1280,720".to_owned())),
-                    ..Default::default()
-                })
-                .is_ok()
-        );
+        for good_source in ["region:-1920,0,1280,720", "x11:0x2c00004@10,20,640,360"] {
+            assert!(
+                store
+                    .patch_video(super::VideoPatch {
+                        monitor_source: Some(Some(good_source.to_owned())),
+                        ..Default::default()
+                    })
+                    .is_ok(),
+                "expected valid monitor source for {good_source}"
+            );
+        }
     }
 
     #[test]

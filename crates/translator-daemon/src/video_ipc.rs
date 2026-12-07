@@ -373,7 +373,11 @@ pub fn parse_xprop_window_meta(output: &str) -> Option<(String, Option<String>)>
         }
     }
     let title = title?;
-    if title == "Translator Monitor" {
+    if title == "Translator Monitor"
+        || wm_class
+            .as_deref()
+            .is_some_and(|cls| cls.eq_ignore_ascii_case("translator-ui"))
+    {
         return None;
     }
     Some((title, wm_class))
@@ -862,6 +866,10 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
 
         let own = parse_xprop_window_meta("_NET_WM_NAME(UTF8_STRING) = \"Translator Monitor\"\n");
         assert_eq!(own, None);
+        let self_ui = parse_xprop_window_meta(
+            "_NET_WM_NAME(UTF8_STRING) = \"Translator\"\nWM_CLASS(STRING) = \"translator-ui\", \"Translator-ui\"\n",
+        );
+        assert_eq!(self_ui, None);
 
         let geom = parse_xwininfo_geometry(
             "  Absolute upper-left X:  120\n  Absolute upper-left Y:  80\n  Width: 1280\n  Height: 720\n",

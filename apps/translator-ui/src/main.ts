@@ -1040,10 +1040,17 @@ function updateDirectionPanel(
     }
     const selectedSrc = videoState.monitor_source ?? "";
     if (selectedSrc && !monitorOptions.some(([id]) => id === selectedSrc)) {
-      monitorOptions.push([
-        selectedSrc,
-        selectedSrc.startsWith("region:") ? `Область (${selectedSrc.slice(7)})` : selectedSrc,
-      ]);
+      let fallbackLabel = selectedSrc;
+      if (selectedSrc.includes("@")) {
+        const [baseId, cropCoords = ""] = selectedSrc.split("@", 2);
+        const baseLabel = monitorOptions.find(([id]) => id === baseId)?.[1] ?? "Окно";
+        const cropParts = cropCoords.split(",");
+        const dims = cropParts.length === 4 ? `${cropParts[2]}x${cropParts[3]}` : cropCoords;
+        fallbackLabel = `${baseLabel} · область ${dims}`;
+      } else if (selectedSrc.startsWith("region:")) {
+        fallbackLabel = `Область (${selectedSrc.slice(7)})`;
+      }
+      monitorOptions.push([selectedSrc, fallbackLabel]);
     }
     panel.videoMonitorSelectKey = syncSelectOptions(
       panel.videoMonitorSelect,
