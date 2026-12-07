@@ -128,6 +128,19 @@ def _build_placeholder_frame(message: str, delay_ms: float, label: str) -> np.nd
     return _draw_sync_pill(canvas, delay_ms, label)
 
 
+def _should_show_placeholder(
+    message: str | None,
+    last_frame_at: float,
+    now_m: float,
+    active_delay_ms: float,
+    has_frame: bool,
+) -> bool:
+    if not isinstance(message, str):
+        return False
+    grace_s = (max(0.0, active_delay_ms) / 1000.0 + 1.0) if has_frame else 1.0
+    return (now_m - last_frame_at) > grace_s
+
+
 def _open_monitor_v4l2(device: str) -> cv2.VideoCapture:
     cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -265,6 +278,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         if ok and cap_frame is not None:
                             frame_buffer.push(time.monotonic_ns(), cap_frame)
                             set_status(None, got_frame=True)
+                        else:
+                            set_status(f"Source unavailable: {raw}")
                         elapsed = time.monotonic() - loop_t0
                         sleep_s = (1.0 / 30.0) - elapsed
                         if sleep_s > 0:
@@ -409,16 +424,21 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 now_ns=now_ns, dt_s=dt_s, target_delay_ms=target_ms
             )
             label = cur_state.monitor_source or "auto"
-            if frame is not None:
+            with status_lock:
+                msg = placeholder_state["message"]
+                last_frame_at = float(placeholder_state["last_frame_at"])
+            if _should_show_placeholder(
+                msg if isinstance(msg, str) else None,
+                last_frame_at,
+                time.monotonic(),
+                active_delay_ms,
+                has_frame=frame is not None,
+            ):
+                shown = _build_placeholder_frame(str(msg), active_delay_ms, label)
+                cv2.imshow(WINDOW_TITLE, shown)
+            elif frame is not None:
                 shown = _draw_sync_pill(frame, active_delay_ms, label)
                 cv2.imshow(WINDOW_TITLE, shown)
-            else:
-                with status_lock:
-                    msg = placeholder_state["message"]
-                    last_frame_at = float(placeholder_state["last_frame_at"])
-                if isinstance(msg, str) and (time.monotonic() - last_frame_at) > 1.0:
-                    shown = _build_placeholder_frame(msg, active_delay_ms, label)
-                    cv2.imshow(WINDOW_TITLE, shown)
 
             key = cv2.waitKey(16) & 0xFF
             if not stop_event.is_set() and (

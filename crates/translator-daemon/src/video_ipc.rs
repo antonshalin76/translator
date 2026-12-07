@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -506,6 +507,15 @@ pub struct VideoProcessSupervisor {
     store: RuntimeStore,
     camera_child: Arc<Mutex<Option<Child>>>,
     monitor_child: Arc<Mutex<Option<Child>>>,
+    picker_active: Arc<AtomicBool>,
+}
+
+struct PickerActiveGuard(Arc<AtomicBool>);
+
+impl Drop for PickerActiveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl VideoProcessSupervisor {
@@ -515,6 +525,7 @@ impl VideoProcessSupervisor {
             store,
             camera_child: Arc::new(Mutex::new(None)),
             monitor_child: Arc::new(Mutex::new(None)),
+            picker_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -591,7 +602,8 @@ impl VideoProcessSupervisor {
                 }
             }
         }
-        if enabled && !alive {
+        let picker_blocked = worker_name == "monitor" && self.picker_active.load(Ordering::Acquire);
+        if enabled && !alive && !picker_blocked {
             if slot_status == VideoWorkerStatus::Error {
                 self.store.disable_errored_video_slot(worker_name);
                 return Ok(());
@@ -667,7 +679,9 @@ impl VideoController for VideoProcessSupervisor {
                 code: "video_picker_unavailable",
             });
         }
-        // Unmap the Monitor window before taking the fullscreen picker snapshot.
+        // Suppress concurrent reconcile respawns and unmap Monitor before grabbing screenshot.
+        self.picker_active.store(true, Ordering::SeqCst);
+        let _picker_guard = PickerActiveGuard(Arc::clone(&self.picker_active));
         if stop_managed_child(&self.monitor_child) {
             std::thread::sleep(Duration::from_millis(180));
         }
@@ -1109,5 +1123,36 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
         let err = supervisor.pick_monitor_region().unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(err.code, "video_picker_invalid_output");
+    }
+
+    #[test]
+    fn reconcile_skips_monitor_spawn_while_picker_is_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::default();
+        store
+            .patch_video(crate::VideoPatch {
+                monitor_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let supervisor = super::VideoProcessSupervisor::new(
+            super::VideoSupervisorConfig {
+                socket_path: temp.path().join("video.sock"),
+                token_path: temp.path().join("control.token"),
+                video_root: temp.path().to_path_buf(),
+                python: temp.path().join("missing-python"),
+            },
+            store.clone(),
+        );
+        supervisor
+            .picker_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        supervisor.reconcile(store.snapshot().video).unwrap();
+
+        let after = store.snapshot().video;
+        assert!(after.monitor_enabled);
+        assert_eq!(after.monitor_worker_state, VideoWorkerStatus::Stopped);
+        assert_eq!(after.last_error_code, None);
     }
 }

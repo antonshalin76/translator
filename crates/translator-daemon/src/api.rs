@@ -645,12 +645,10 @@ async fn video_sources(State(state): State<ApiState>) -> axum::response::Respons
     }
 }
 
-async fn reconcile_current_video(
-    state: &ApiState,
+async fn reconcile_video_state(
     controller: Arc<dyn VideoController>,
+    video_state: VideoState,
 ) -> Result<(), axum::response::Response> {
-    let _guard = state.video_op.lock().await;
-    let video_state = state.store.snapshot().video;
     match tokio::task::spawn_blocking(move || controller.reconcile(video_state)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(ProblemDetails::new(error.status, error.code).into_response()),
@@ -660,6 +658,15 @@ async fn reconcile_current_video(
         )
         .into_response()),
     }
+}
+
+async fn reconcile_current_video(
+    state: &ApiState,
+    controller: Arc<dyn VideoController>,
+) -> Result<(), axum::response::Response> {
+    let _guard = state.video_op.lock().await;
+    let video_state = state.store.snapshot().video;
+    reconcile_video_state(controller, video_state).await
 }
 
 async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::Response {
@@ -694,19 +701,14 @@ async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::R
             ..Default::default()
         }) {
             Ok(snapshot) => snapshot,
-            Err(error) => return mutation_error_response(error),
-        };
-        let video_state = snapshot.video;
-        match tokio::task::spawn_blocking(move || controller.reconcile(video_state)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return ProblemDetails::new(error.status, error.code).into_response(),
-            Err(_) => {
-                return ProblemDetails::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "video_controller_failed",
-                )
-                .into_response();
+            Err(error) => {
+                drop(_guard);
+                let _ = reconcile_current_video(&state, controller).await;
+                return mutation_error_response(error);
             }
+        };
+        if let Err(response) = reconcile_video_state(controller, snapshot.video).await {
+            return response;
         }
     } else if let Err(response) = reconcile_current_video(&state, controller).await {
         return response;

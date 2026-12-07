@@ -46,7 +46,7 @@ def run_selector(preview: np.ndarray) -> tuple[int, int, int, int] | None:
     height, width = preview.shape[:2]
     ok, png = cv2.imencode(".png", preview, [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not ok:
-        return None
+        raise RuntimeError("failed to encode root screenshot")
 
     root = tk.Tk()
     root.title(WINDOW_TITLE)
@@ -200,7 +200,7 @@ def run_selector(preview: np.ndarray) -> tuple[int, int, int, int] | None:
 def select_region_json() -> dict[str, object]:
     screenshot = x11grab.grab_root_frame()
     if screenshot is None:
-        return {"selected": False}
+        raise RuntimeError("failed to capture X11 root screenshot")
 
     # Snapshot window stacking alongside the frozen screenshot before opening any overlay.
     windows = snapshot_windows()

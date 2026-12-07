@@ -73,14 +73,6 @@ def query_window(wid: str) -> WindowInfo | None:
     return parse_xwininfo(res.stdout, wid=wid)
 
 
-def query_x11_window_geometry(window_id: str) -> tuple[int, int, int, int] | None:
-    """Compatibility helper returning `(x, y, width, height)` for an X11 window id."""
-    info = query_window(window_id)
-    if info is None:
-        return None
-    return info.x, info.y, info.width, info.height
-
-
 def query_root_size() -> tuple[int, int] | None:
     """Return `(width, height)` of the X11 root window."""
     try:

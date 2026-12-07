@@ -93,6 +93,18 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
         self.assertAlmostEqual(delay_ms, 1000.0, places=2)
         self.assertEqual(int(frame[0, 0, 0]), 25)
 
+    def test_outage_placeholder_triggers_after_active_delay_even_when_ring_retains_last_frame(self) -> None:
+        from monitor_worker import _should_show_placeholder
+
+        # Startup without frames: triggers after 1.0s grace
+        self.assertFalse(_should_show_placeholder("No video", 10.0, 10.5, 1800.0, has_frame=False))
+        self.assertTrue(_should_show_placeholder("No video", 10.0, 11.2, 1800.0, has_frame=False))
+
+        # Mid-session outage while FrameRingBuffer still returns the frozen last frame: waits active_delay + 1.0s
+        self.assertFalse(_should_show_placeholder("Source unavailable: x11:0x1", 10.0, 12.0, 1800.0, has_frame=True))
+        self.assertTrue(_should_show_placeholder("Source unavailable: x11:0x1", 10.0, 13.0, 1800.0, has_frame=True))
+        self.assertFalse(_should_show_placeholder(None, 10.0, 20.0, 1800.0, has_frame=True))
+
     def test_auto_window_choice_and_region_clipping(self) -> None:
         from x11grab import choose_auto_window, clip_capture_region, clip_crop_to_window
 
@@ -169,11 +181,11 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
         self.assertEqual(reg_cmd[reg_cmd.index("-video_size") + 1], "800x450")
 
     def test_geometry_parser_and_timeout_fail_safely(self) -> None:
-        from x11grab import parse_xwininfo_geometry, query_x11_window_geometry
+        from x11grab import parse_xwininfo_geometry, query_window
 
         self.assertIsNone(parse_xwininfo_geometry("  Absolute upper-left X: bad\n  Width: 100\n  Height: 100\n"))
         with mock.patch("x11grab.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="xwininfo", timeout=1.5)):
-            self.assertIsNone(query_x11_window_geometry("0x2c00004"))
+            self.assertIsNone(query_window("0x2c00004"))
 
     def test_region_picker_binds_selection_to_window_and_rejects_cancel(self) -> None:
         import region_picker
@@ -221,6 +233,10 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
 
         self.assertEqual(region_picker.normalize_drag((900, 700), (400, 380)), (400, 380, 500, 320))
         self.assertEqual(region_picker.clamp_point(-10, 1500, 1920, 1080), (0, 1080))
+
+        with mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=None):
+            with self.assertRaises(RuntimeError):
+                region_picker.select_region_json()
 
     def test_monitor_worker_exits_cleanly_without_window_if_stopped_during_wait(self) -> None:
         import signal as signal_mod
