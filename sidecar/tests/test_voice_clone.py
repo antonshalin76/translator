@@ -1532,3 +1532,188 @@ def test_voice_clone_rpm_exhaustion_with_stale_buffered_tail_switches_immediatel
         )
 
     asyncio.run(run())
+
+
+def test_adaptive_segmenter_flushes_short_sentences_when_idle_and_coalesces_under_pressure() -> None:
+    segmenter = TranslationSegmenter(min_chars=16, max_chars=480)
+    assert segmenter.push("Hi.") == []
+    assert segmenter.push(" Okay, sounds good.") == ["Hi. Okay, sounds good."]
+    # Under pressure (min_chars=80), short sentence waits to coalesce
+    assert segmenter.push("Hi, how are you?", min_chars=80) == []
+    assert (
+        segmenter.push(
+            " Let's keep talking until this whole segment reaches eighty characters.",
+            min_chars=80,
+        )
+        == [
+            "Hi, how are you? Let's keep talking until this whole segment reaches eighty characters."
+        ]
+    )
+
+    now_s = [100.0]
+    scheduler = VoiceCloneTtsScheduler(rpm_limit=4, max_wait_s=8.0, now=lambda: now_s[0])
+    assert not scheduler.is_budget_pressured("gemini-3.8-flash-lite-tts")
+    scheduler.record_request("gemini-3.8-flash-lite-tts")  # 1 < 4 // 2 -> not pressured
+    assert not scheduler.is_budget_pressured("gemini-3.8-flash-lite-tts")
+
+    async def run() -> None:
+        keep_open = asyncio.Event()
+        first_done = asyncio.Event()
+        second_done = asyncio.Event()
+
+        class _AdaptiveSession:
+            async def send_realtime_input(self, *, audio: Any) -> None:
+                return None
+
+            async def receive(self) -> AsyncIterator[Any]:
+                # Idle + unpressured: 17-char sentence flushes immediately (request #2 -> 2 >= 4 // 2 -> now pressured!)
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text="Hi, how are you?", finished=False
+                        ),
+                        turn_complete=False,
+                    )
+                )
+                await asyncio.wait_for(first_done.wait(), timeout=2.0)
+                # Under RPM pressure (effective min_chars=80), short follow-up sentences stay buffered
+                # and coalesce via idle flush instead of burning two separate TTS calls.
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text="First short phrase. Second short phrase.",
+                            finished=False,
+                        ),
+                        turn_complete=False,
+                    )
+                )
+                await asyncio.wait_for(second_done.wait(), timeout=2.0)
+                await keep_open.wait()
+
+        @contextlib.asynccontextmanager
+        async def session_factory(request: OpenProviderSession, api_key: str, resumption: str | None):
+            yield _AdaptiveSession()
+
+        tts_calls: list[str] = []
+
+        async def ok_tts(text: str, tts_model: str, voice_id: str, api_key: str):
+            tts_calls.append(text)
+            yield b"\x11" * GEMINI_OUTPUT_FRAME_BYTES
+            if len(tts_calls) == 1:
+                first_done.set()
+            elif len(tts_calls) == 2:
+                second_done.set()
+
+        async def publish(batch: tuple[object, ...], commit) -> None:
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(
+                voice_clone_idle_flush_ms=80,
+                voice_clone_turn_flush_ms=60,
+                voice_clone_min_segment_chars=16,
+                voice_clone_rpm_limit=4,
+                connect_timeout_s=2.0,
+            ),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=session_factory,
+            tts_stream_factory=ok_tts,
+            tts_scheduler=scheduler,
+        )
+        req = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
+        await provider.open_session(req, publish)
+        await asyncio.wait_for(second_done.wait(), timeout=2.0)
+        keep_open.set()
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+        assert tts_calls == [
+            "Hi, how are you?",
+            "First short phrase. Second short phrase.",
+        ]
+
+    asyncio.run(run())
+
+
+def test_open_default_tts_stream_factory_prewarms_model_nonblocking_and_cancels_on_close(
+    monkeypatch,
+) -> None:
+    prewarm_models: list[str] = []
+    prewarm_cancelled = False
+    closed_called = False
+    prewarm_started = asyncio.Event()
+
+    class _FakeModels:
+        async def get(self, *, model: str) -> object:
+            nonlocal prewarm_cancelled
+            prewarm_models.append(model)
+            prewarm_started.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                prewarm_cancelled = True
+                raise
+            return SimpleNamespace(name=model)
+
+    class _FakeAio:
+        def __init__(self) -> None:
+            self.models = _FakeModels()
+
+        async def aclose(self) -> None:
+            nonlocal closed_called
+            assert prewarm_cancelled
+            closed_called = True
+
+    class _FakeGenaiClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, object]) -> None:
+            self.aio = _FakeAio()
+
+    monkeypatch.setattr(voice_clone_tts.genai, "Client", _FakeGenaiClient)
+
+    async def run() -> None:
+        async with open_default_tts_stream_factory(
+            api_key="fake-api-key",
+            api_version="v1beta",
+            prewarm_model="gemini-3.8-flash-lite-tts",
+        ) as factory:
+            assert callable(factory)
+            await asyncio.wait_for(prewarm_started.wait(), timeout=1.0)
+            assert not closed_called
+        assert prewarm_models == ["gemini-3.8-flash-lite-tts"]
+        assert prewarm_cancelled
+        assert closed_called
+
+    asyncio.run(run())
+
+    # Failing prewarm must never bubble out or prevent normal operation.
+    class _FailingModels:
+        async def get(self, *, model: str) -> object:
+            raise RuntimeError("transient network hiccup")
+
+    class _FailingAio:
+        def __init__(self) -> None:
+            self.models = _FailingModels()
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FailingClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, object]) -> None:
+            self.aio = _FailingAio()
+
+    monkeypatch.setattr(voice_clone_tts.genai, "Client", _FailingClient)
+
+    async def run_failing() -> None:
+        async with open_default_tts_stream_factory(
+            api_key="fake-api-key",
+            api_version="v1beta",
+            prewarm_model="gemini-3.8-flash-lite-tts",
+        ):
+            await asyncio.sleep(0.01)
+
+    asyncio.run(run_failing())

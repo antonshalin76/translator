@@ -42,11 +42,11 @@ class GeminiLiveConfig:
     credential_env_name: str = _DEFAULT_CREDENTIAL_ENV
     voice_clone_env_name: str = _DEFAULT_VOICE_ID_ENV
     api_version: str = GEMINI_API_VERSION
-    input_batch_ms: int = 60
-    input_idle_flush_ms: int = 40
-    voice_clone_idle_flush_ms: int = 1400
-    voice_clone_turn_flush_ms: int = 900
-    voice_clone_min_segment_chars: int = 80
+    input_batch_ms: int = 20
+    input_idle_flush_ms: int = 20
+    voice_clone_idle_flush_ms: int = 500
+    voice_clone_turn_flush_ms: int = 250
+    voice_clone_min_segment_chars: int = 16
     voice_clone_max_segment_chars: int = 480
     voice_clone_max_coalesced_chars: int = 600
     voice_clone_rpm_limit: int = 9

@@ -58,6 +58,7 @@ from .provider_contract import (
     make_provider_error,
 )
 from .voice_clone_tts import (
+    COALESCED_SEGMENT_MIN_CHARS,
     TranslationSegmenter,
     TtsStreamFactory,
     VoiceCloneTtsScheduler,
@@ -787,6 +788,7 @@ class GeminiLiveProvider:
             else open_default_tts_stream_factory(
                 api_key=session.api_key,
                 api_version=self._config.api_version,
+                prewarm_model=session.voice_clone_tts_model,
             )
         )
         deferred_segment: _TtsSegment | None = None
@@ -900,6 +902,15 @@ class GeminiLiveProvider:
             if session.voice_clone_enabled
             else None
         )
+
+        def effective_min_chars() -> int:
+            base = self._config.voice_clone_min_segment_chars
+            if self._tts_scheduler.is_budget_pressured(session.voice_clone_tts_model):
+                return min(
+                    self._config.voice_clone_max_segment_chars,
+                    max(base, COALESCED_SEGMENT_MIN_CHARS),
+                )
+            return base
         idle_timer: asyncio.TimerHandle | None = None
 
         def cancel_idle_timer() -> None:
@@ -1046,7 +1057,10 @@ class GeminiLiveProvider:
                             if out_text:
                                 healthy_traffic = True
                                 cancel_idle_timer()
-                                for seg in segmenter.push(out_text):
+                                for seg in segmenter.push(
+                                    out_text,
+                                    min_chars=effective_min_chars(),
+                                ):
                                     self._enqueue_tts_segment(session, seg)
                                 arm_idle_timer()
                             if go_away_seen:
@@ -1057,7 +1071,7 @@ class GeminiLiveProvider:
                             elif out_finished or turn_done:
                                 cancel_idle_timer()
                                 if (
-                                    segmenter.buffered_len() >= self._config.voice_clone_min_segment_chars
+                                    segmenter.buffered_len() >= effective_min_chars()
                                     or self._config.voice_clone_turn_flush_ms == 0
                                 ):
                                     flushed = segmenter.flush()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 import time
@@ -21,7 +22,8 @@ _SENTENCE_ENDINGS = frozenset(".!?。！？")
 _CLOSING_PUNCTUATION = frozenset(".!?。！？\"')]}»”’")
 _CLAUSE_SEPARATORS = (",", ";", ":", "—", "–", " ")
 DEFAULT_TTS_HTTP_TIMEOUT_MS = 15_000
-DEFAULT_SEGMENT_MIN_CHARS = 80
+DEFAULT_SEGMENT_MIN_CHARS = 16
+COALESCED_SEGMENT_MIN_CHARS = 80
 DEFAULT_SEGMENT_MAX_CHARS = 480
 DEFAULT_TTS_RPM_LIMIT = 9
 DEFAULT_TTS_MAX_WAIT_S = 8.0
@@ -207,6 +209,22 @@ class VoiceCloneTtsScheduler:
         if target > prev:
             self._cooldown_until[model_id] = target
 
+    def recent_request_count(self, model_id: str) -> int:
+        current = self._now()
+        window = self._request_times.get(model_id)
+        if window is None:
+            return 0
+        cutoff = current - _RPM_WINDOW_S
+        while window and window[0] <= cutoff:
+            window.popleft()
+        return len(window)
+
+    def is_budget_pressured(self, primary_model: str) -> bool:
+        return (
+            self.recent_request_count(primary_model) >= max(1, self._rpm_limit // 2)
+            or self._model_wait_s(primary_model, self._now()) > 0.0
+        )
+
     def has_ready_model(self, primary_model: str) -> bool:
         return self.next_decision(primary_model).action == "run"
 
@@ -243,7 +261,7 @@ class TranslationSegmenter:
         self._buffer = ""
         self._pending_space = False
 
-    def push(self, delta: str) -> list[str]:
+    def push(self, delta: str, *, min_chars: int | None = None) -> list[str]:
         if not delta:
             return []
         if self._pending_space:
@@ -258,7 +276,7 @@ class TranslationSegmenter:
         self._buffer += delta
         segments: list[str] = []
         while True:
-            split_idx = self._find_split_index()
+            split_idx = self._find_split_index(min_chars=min_chars)
             if split_idx is None:
                 break
             chunk = self._buffer[:split_idx].strip()
@@ -273,7 +291,12 @@ class TranslationSegmenter:
         self._pending_space = False
         return chunk if _has_speakable_text(chunk) else None
 
-    def _find_split_index(self) -> int | None:
+    def _find_split_index(self, min_chars: int | None = None) -> int | None:
+        effective_min = (
+            self._min_chars
+            if min_chars is None
+            else max(0, min(min_chars, self._max_chars))
+        )
         buf = self._buffer
         length = len(buf)
         scan_limit = min(length, self._max_chars)
@@ -292,7 +315,7 @@ class TranslationSegmenter:
             if (
                 end is not None
                 and end <= self._max_chars
-                and (self._min_chars == 0 or end >= self._min_chars)
+                and (effective_min == 0 or end >= effective_min)
             ):
                 return end
         if length >= self._max_chars:
@@ -355,6 +378,7 @@ async def open_default_tts_stream_factory(
     api_key: str,
     api_version: str,
     timeout_ms: int = DEFAULT_TTS_HTTP_TIMEOUT_MS,
+    prewarm_model: str | None = None,
 ) -> AsyncIterator[TtsStreamFactory]:
     """Yield a session-scoped TTS streamer reusing one bounded-timeout genai.Client."""
     if timeout_ms < 1:
@@ -367,6 +391,16 @@ async def open_default_tts_stream_factory(
             "retry_options": {"attempts": 1},
         },
     )
+
+    async def _prewarm() -> None:
+        if not prewarm_model:
+            return
+        models_api = getattr(getattr(client, "aio", None), "models", None)
+        get_fn = getattr(models_api, "get", None)
+        if not callable(get_fn):
+            return
+        with contextlib.suppress(Exception):
+            await get_fn(model=prewarm_model)
 
     async def _stream(
         text: str,
@@ -382,8 +416,13 @@ async def open_default_tts_stream_factory(
         ):
             yield pcm_chunk
 
+    prewarm_task = asyncio.create_task(_prewarm()) if prewarm_model else None
     try:
         yield _stream
     finally:
+        if prewarm_task is not None:
+            if not prewarm_task.done():
+                prewarm_task.cancel()
+            await asyncio.gather(prewarm_task, return_exceptions=True)
         with contextlib.suppress(Exception):
             await client.aio.aclose()

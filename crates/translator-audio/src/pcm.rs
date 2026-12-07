@@ -9,9 +9,10 @@ use uuid::Uuid;
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 const MAX_BUFFERED_MS: u32 = 400;
-const CAPTURE_LATENCY_MS: u16 = 60;
+const CAPTURE_LATENCY_MS: u16 = 20;
+const CAPTURE_PROCESS_TIME_MS: u16 = 10;
 const PLAYBACK_LATENCY_MS: u16 = 160;
-const PROCESS_TIME_MS: u16 = 20;
+const PLAYBACK_PROCESS_TIME_MS: u16 = 20;
 const DEFAULT_SPEECH_CONFIRMATION_FRAMES: usize = 10;
 const MIN_SPEECH_CONFIRMATION_FRAMES: usize = 3;
 const MAX_SPEECH_CONFIRMATION_FRAMES: usize = 25;
@@ -671,9 +672,13 @@ impl PulsePcmCommand {
         stream_name: &str,
         sample_rate_hz: u32,
     ) -> Self {
-        let (mode, latency_ms) = match operation {
-            PulsePcmOperation::Capture => ("--record", CAPTURE_LATENCY_MS),
-            PulsePcmOperation::Playback => ("--playback", PLAYBACK_LATENCY_MS),
+        let (mode, latency_ms, process_time_ms) = match operation {
+            PulsePcmOperation::Capture => ("--record", CAPTURE_LATENCY_MS, CAPTURE_PROCESS_TIME_MS),
+            PulsePcmOperation::Playback => (
+                "--playback",
+                PLAYBACK_LATENCY_MS,
+                PLAYBACK_PROCESS_TIME_MS,
+            ),
         };
         Self {
             operation,
@@ -687,7 +692,7 @@ impl PulsePcmCommand {
                 "--channels=1".to_owned(),
                 "--channel-map=mono".to_owned(),
                 format!("--latency-msec={latency_ms}"),
-                format!("--process-time-msec={PROCESS_TIME_MS}"),
+                format!("--process-time-msec={process_time_ms}"),
                 "--client-name=translator-daemon".to_owned(),
                 format!("--stream-name={stream_name}"),
                 "--property=translator.owner=true".to_owned(),
