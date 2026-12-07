@@ -287,10 +287,28 @@ async fn translator_video_sources() -> Result<Value, UiError> {
 
 #[tauri::command]
 async fn translator_pick_monitor_region(app: AppHandle) -> Result<Value, UiError> {
-    run_daemon_blocking(move || {
-        daemon_request_from_webview(&app, DaemonCommand::PickMonitorRegion, Some(json!({})))
+    let main_window = app.get_webview_window("main");
+    let hid_main = main_window
+        .as_ref()
+        .is_some_and(|win| win.is_visible().unwrap_or(false) && win.hide().is_ok());
+    let app_for_req = app.clone();
+    let result = run_daemon_blocking(move || {
+        if hid_main {
+            // Let the window manager unmap Translator before taking the fullscreen picker snapshot.
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
+        daemon_request_from_webview(
+            &app_for_req,
+            DaemonCommand::PickMonitorRegion,
+            Some(json!({})),
+        )
     })
-    .await
+    .await;
+    if hid_main && let Some(win) = main_window {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    result
 }
 
 #[tauri::command]

@@ -645,8 +645,25 @@ async fn video_sources(State(state): State<ApiState>) -> axum::response::Respons
     }
 }
 
+async fn reconcile_current_video(
+    state: &ApiState,
+    controller: Arc<dyn VideoController>,
+) -> Result<(), axum::response::Response> {
+    let _guard = state.video_op.lock().await;
+    let video_state = state.store.snapshot().video;
+    match tokio::task::spawn_blocking(move || controller.reconcile(video_state)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(ProblemDetails::new(error.status, error.code).into_response()),
+        Err(_) => Err(ProblemDetails::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "video_controller_failed",
+        )
+        .into_response()),
+    }
+}
+
 async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::Response {
-    let Some(controller) = state.video else {
+    let Some(controller) = state.video.clone() else {
         return ProblemDetails::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "video_controller_unavailable",
@@ -660,8 +677,12 @@ async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::R
     let selected = match tokio::task::spawn_blocking(move || pick_ctrl.pick_monitor_region()).await
     {
         Ok(Ok(source)) => source,
-        Ok(Err(error)) => return ProblemDetails::new(error.status, error.code).into_response(),
+        Ok(Err(error)) => {
+            let _ = reconcile_current_video(&state, controller).await;
+            return ProblemDetails::new(error.status, error.code).into_response();
+        }
         Err(_) => {
+            let _ = reconcile_current_video(&state, controller).await;
             return ProblemDetails::new(StatusCode::INTERNAL_SERVER_ERROR, "video_picker_failed")
                 .into_response();
         }
@@ -687,6 +708,8 @@ async fn pick_monitor_region(State(state): State<ApiState>) -> axum::response::R
                 .into_response();
             }
         }
+    } else if let Err(response) = reconcile_current_video(&state, controller).await {
+        return response;
     }
     Json(state.store.snapshot()).into_response()
 }

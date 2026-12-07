@@ -484,6 +484,19 @@ export function videoPickRegionIntent() {
   };
 }
 
+export function videoClearMonitorRegionIntent(monitorSource: string | null | undefined) {
+  if (!monitorSource) {
+    return null;
+  }
+  if (monitorSource.startsWith("x11:") && monitorSource.includes("@")) {
+    return videoMonitorSourceIntent(monitorSource.slice(0, monitorSource.indexOf("@")));
+  }
+  if (monitorSource.startsWith("region:")) {
+    return videoMonitorSourceIntent("");
+  }
+  return null;
+}
+
 export function formatOutgoingVideoHint(video: VideoState | undefined): string {
   const v = video ?? DEFAULT_VIDEO_STATE;
   if (v.camera_worker_state === "error" && v.last_error_code) {

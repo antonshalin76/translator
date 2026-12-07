@@ -181,9 +181,12 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
 
         screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
         win = WindowInfo(wid="0x4400004", x=100, y=80, width=1200, height=800, viewable=True)
+        manager = mock.Mock()
         with (
             mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
-            mock.patch.object(region_picker.x11grab, "stacking_windows", return_value=["0x4400004"]),
+            mock.patch.object(
+                region_picker.x11grab, "stacking_windows", return_value=["0x4400004"]
+            ) as stacking_windows,
             mock.patch.object(region_picker.x11grab, "query_window", return_value=win),
             mock.patch.object(
                 region_picker.x11grab,
@@ -192,25 +195,32 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
             ),
             mock.patch.object(region_picker, "run_selector", return_value=(200, 180, 500, 300)) as run_selector,
         ):
+            manager.attach_mock(stacking_windows, "stacking_windows")
+            manager.attach_mock(run_selector, "run_selector")
             res = region_picker.select_region_json()
 
+        call_names = [call[0] for call in manager.mock_calls]
+        self.assertLess(call_names.index("stacking_windows"), call_names.index("run_selector"))
         run_selector.assert_called_once()
         self.assertEqual(run_selector.call_args.args[0].shape, (1080, 1920, 3))
         self.assertEqual(res, {"selected": True, "source": "x11:0x4400004@100,100,500,300"})
 
         with (
             mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
+            mock.patch.object(region_picker.x11grab, "stacking_windows", return_value=[]),
             mock.patch.object(region_picker, "run_selector", return_value=None),
         ):
             self.assertEqual(region_picker.select_region_json(), {"selected": False})
 
         with (
             mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
+            mock.patch.object(region_picker.x11grab, "stacking_windows", return_value=[]),
             mock.patch.object(region_picker, "run_selector", return_value=(0, 0, 10, 10)),
         ):
             self.assertEqual(region_picker.select_region_json(), {"selected": False})
 
         self.assertEqual(region_picker.normalize_drag((900, 700), (400, 380)), (400, 380, 500, 320))
+        self.assertEqual(region_picker.clamp_point(-10, 1500, 1920, 1080), (0, 1080))
 
     def test_monitor_worker_exits_cleanly_without_window_if_stopped_during_wait(self) -> None:
         import signal as signal_mod

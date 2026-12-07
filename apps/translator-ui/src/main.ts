@@ -26,6 +26,7 @@ import {
   roundTripControlState,
   videoCameraDeviceIntent,
   videoCameraToggleIntent,
+  videoClearMonitorRegionIntent,
   videoLipsyncToggleIntent,
   videoMonitorSourceIntent,
   videoMonitorToggleIntent,
@@ -86,6 +87,7 @@ interface MountedDirectionPanel {
   videoMonitorSelect: HTMLSelectElement | null;
   videoMonitorSelectKey: string;
   videoPickRegionButton: HTMLButtonElement | null;
+  videoClearRegionButton: HTMLButtonElement | null;
   videoRefreshSourcesButton: HTMLButtonElement | null;
   videoMonitorHint: HTMLElement | null;
 }
@@ -761,6 +763,7 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
   let videoMonitorInput: HTMLInputElement | null = null;
   let videoMonitorSelect: HTMLSelectElement | null = null;
   let videoPickRegionButton: HTMLButtonElement | null = null;
+  let videoClearRegionButton: HTMLButtonElement | null = null;
   let videoRefreshSourcesButton: HTMLButtonElement | null = null;
   let videoMonitorHint: HTMLElement | null = null;
 
@@ -835,9 +838,21 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     videoPickRegionButton = element("button", "control-button", "Область мышью") as HTMLButtonElement;
     videoPickRegionButton.type = "button";
     videoPickRegionButton.setAttribute("data-control", "video-pick-region");
-    videoPickRegionButton.addEventListener("click", () => {
+    videoPickRegionButton.addEventListener("click", async () => {
       const intent = videoPickRegionIntent();
-      void invokeAction(intent.command, intent.args, "video-pick-region");
+      await invokeAction(intent.command, intent.args, "video-pick-region");
+      void refreshVideoSources();
+    });
+
+    videoClearRegionButton = element("button", "control-button", "Сбросить область") as HTMLButtonElement;
+    videoClearRegionButton.type = "button";
+    videoClearRegionButton.setAttribute("data-control", "video-clear-region");
+    videoClearRegionButton.hidden = true;
+    videoClearRegionButton.addEventListener("click", () => {
+      const intent = videoClearMonitorRegionIntent(state.snapshot.video?.monitor_source);
+      if (intent) {
+        void invokeAction(intent.command, intent.args, "video-clear-region");
+      }
     });
 
     videoRefreshSourcesButton = element("button", "control-button", "Обновить") as HTMLButtonElement;
@@ -853,6 +868,7 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
       monitorCheck.label,
       labeledControl("Источник видео", videoMonitorSelect),
       videoPickRegionButton,
+      videoClearRegionButton,
       videoRefreshSourcesButton,
       videoMonitorHint,
     );
@@ -881,6 +897,7 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     videoMonitorSelect,
     videoMonitorSelectKey: "",
     videoPickRegionButton,
+    videoClearRegionButton,
     videoRefreshSourcesButton,
     videoMonitorHint,
   };
@@ -1024,6 +1041,7 @@ function updateDirectionPanel(
     panel.videoMonitorInput &&
     panel.videoMonitorSelect &&
     panel.videoPickRegionButton &&
+    panel.videoClearRegionButton &&
     panel.videoRefreshSourcesButton &&
     panel.videoMonitorHint
   ) {
@@ -1046,9 +1064,13 @@ function updateDirectionPanel(
         const baseLabel = monitorOptions.find(([id]) => id === baseId)?.[1] ?? "Окно";
         const cropParts = cropCoords.split(",");
         const dims = cropParts.length === 4 ? `${cropParts[2]}x${cropParts[3]}` : cropCoords;
-        fallbackLabel = `${baseLabel} · область ${dims}`;
+        fallbackLabel = `Область ${dims} · ${baseLabel}`;
       } else if (selectedSrc.startsWith("region:")) {
-        fallbackLabel = `Область (${selectedSrc.slice(7)})`;
+        const regionParts = selectedSrc.slice(7).split(",");
+        fallbackLabel =
+          regionParts.length === 4
+            ? `Область экрана ${regionParts[2]}x${regionParts[3]}`
+            : `Область (${selectedSrc.slice(7)})`;
       }
       monitorOptions.push([selectedSrc, fallbackLabel]);
     }
@@ -1064,6 +1086,9 @@ function updateDirectionPanel(
     if (panel.videoPickRegionButton.disabled !== videoDisabled) {
       panel.videoPickRegionButton.disabled = videoDisabled;
     }
+    const clearIntent = videoClearMonitorRegionIntent(videoState.monitor_source);
+    panel.videoClearRegionButton.hidden = clearIntent === null;
+    panel.videoClearRegionButton.disabled = videoDisabled || clearIntent === null;
     if (panel.videoRefreshSourcesButton.disabled !== videoDisabled) {
       panel.videoRefreshSourcesButton.disabled = videoDisabled;
     }

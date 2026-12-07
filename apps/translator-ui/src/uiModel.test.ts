@@ -22,6 +22,7 @@ import {
   roundTripControlState,
   videoCameraDeviceIntent,
   videoCameraToggleIntent,
+  videoClearMonitorRegionIntent,
   videoLipsyncToggleIntent,
   videoMonitorSourceIntent,
   videoMonitorToggleIntent,
@@ -315,6 +316,16 @@ describe("video controls model", () => {
       command: "translator_pick_monitor_region",
       args: {},
     });
+    expect(videoClearMonitorRegionIntent("x11:0x2000003@10,20,640,360")).toEqual({
+      command: "translator_set_video",
+      args: { monitorSource: "x11:0x2000003" },
+    });
+    expect(videoClearMonitorRegionIntent("region:50,60,800,450")).toEqual({
+      command: "translator_set_video",
+      args: { clearMonitorSource: true },
+    });
+    expect(videoClearMonitorRegionIntent("x11:0x2000003")).toBeNull();
+    expect(videoClearMonitorRegionIntent(null)).toBeNull();
     expect(
       formatOutgoingVideoHint({
         camera_enabled: true,

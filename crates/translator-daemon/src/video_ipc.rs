@@ -615,7 +615,7 @@ impl VideoProcessSupervisor {
     }
 }
 
-fn stop_managed_child(slot: &Arc<Mutex<Option<Child>>>) {
+fn stop_managed_child(slot: &Arc<Mutex<Option<Child>>>) -> bool {
     let mut guard = slot.lock().expect("video child mutex poisoned");
     if let Some(mut child) = guard.take() {
         if let Ok(pid) = i32::try_from(child.id())
@@ -625,13 +625,15 @@ fn stop_managed_child(slot: &Arc<Mutex<Option<Child>>>) {
         }
         for _ in 0..20 {
             if let Ok(Some(_)) = child.try_wait() {
-                return;
+                return true;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = child.kill();
         let _ = child.wait();
+        return true;
     }
+    false
 }
 
 fn resolve_video_cache_root(
@@ -664,6 +666,10 @@ impl VideoController for VideoProcessSupervisor {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "video_picker_unavailable",
             });
+        }
+        // Unmap the Monitor window before taking the fullscreen picker snapshot.
+        if stop_managed_child(&self.monitor_child) {
+            std::thread::sleep(Duration::from_millis(180));
         }
         let mut child = Command::new(&self.config.python)
             .arg(&picker_script)

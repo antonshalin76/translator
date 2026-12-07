@@ -2342,6 +2342,68 @@ async fn video_sources_and_region_picker_endpoints_require_auth_and_update_snaps
 }
 
 #[tokio::test]
+async fn pick_monitor_region_cancel_reconciles_existing_monitor_state() {
+    struct CancelingPickerController {
+        reconciled: Mutex<Vec<VideoState>>,
+    }
+
+    impl VideoController for CancelingPickerController {
+        fn reconcile(&self, state: VideoState) -> Result<(), ControlFailure> {
+            self.reconciled.lock().unwrap().push(state);
+            Ok(())
+        }
+
+        fn pick_monitor_region(&self) -> Result<Option<String>, ControlFailure> {
+            Ok(None)
+        }
+    }
+
+    let store = RuntimeStore::default();
+    store
+        .patch_video(translator_daemon::VideoPatch {
+            monitor_enabled: Some(true),
+            monitor_source: Some(Some("x11:0x2000003".to_owned())),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let controller = Arc::new(CancelingPickerController {
+        reconciled: Mutex::new(Vec::new()),
+    });
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            video: Some(controller.clone()),
+            ..ApiControllers::default()
+        },
+    );
+
+    let resp = router
+        .oneshot(request(
+            Method::POST,
+            "/v1/video/pick-region",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reconciled = controller.reconciled.lock().unwrap();
+    assert_eq!(reconciled.len(), 1);
+    assert!(reconciled[0].monitor_enabled);
+    assert_eq!(
+        reconciled[0].monitor_source.as_deref(),
+        Some("x11:0x2000003")
+    );
+    assert_eq!(
+        store.snapshot().video.monitor_source.as_deref(),
+        Some("x11:0x2000003")
+    );
+}
+
+#[tokio::test]
 async fn patch_video_does_not_block_while_monitor_region_picker_is_open() {
     struct BlockingPickerController {
         started: Arc<tokio::sync::Notify>,

@@ -37,6 +37,7 @@ class FakeElement {
   type = "";
   disabled = false;
   checked = false;
+  hidden = false;
   min = "";
   max = "";
   step = "";
@@ -817,6 +818,7 @@ describe("DOM control stability across status polls", () => {
     const monitorToggle = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-monitor-toggle");
     const monitorSelect = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-monitor-source");
     const pickRegionBtn = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-pick-region");
+    const clearRegionBtn = speakerPanel.findOne((el) => el.getAttribute("data-control") === "video-clear-region");
 
     lipsyncToggle.checked = true;
     lipsyncToggle.dispatchEvent("change");
@@ -840,20 +842,31 @@ describe("DOM control stability across status polls", () => {
     monitorSelect.dispatchEvent("change");
     await flushAsync();
     expect(monitorSelect.value).toBe("x11:0x2000003");
+    expect(clearRegionBtn.hidden).toBe(true);
 
     pickRegionBtn.dispatchEvent("click");
     await flushAsync();
     expect(monitorSelect.value).toBe("region:50,60,800,450");
+    expect(clearRegionBtn.hidden).toBe(false);
+    clearRegionBtn.dispatchEvent("click");
+    await flushAsync();
+    expect(monitorSelect.value).toBe("");
+    expect(clearRegionBtn.hidden).toBe(true);
 
     currentSnapshot.video!.monitor_source = "x11:0x2000003@10,20,640,360";
     intervalCallback!();
     await flushAsync();
     expect(monitorSelect.value).toBe("x11:0x2000003@10,20,640,360");
+    expect(clearRegionBtn.hidden).toBe(false);
     const cropOption = monitorSelect.children.find(
       (opt): opt is FakeElement =>
         opt instanceof FakeElement && opt.value === "x11:0x2000003@10,20,640,360",
     );
-    expect(cropOption?.textContent).toBe("Zoom Meeting · 1280x720 · область 640x360");
+    expect(cropOption?.textContent).toBe("Область 640x360 · Zoom Meeting · 1280x720");
+    clearRegionBtn.dispatchEvent("click");
+    await flushAsync();
+    expect(monitorSelect.value).toBe("x11:0x2000003");
+    expect(clearRegionBtn.hidden).toBe(true);
 
     monitorToggle.checked = true;
     monitorToggle.dispatchEvent("change");
