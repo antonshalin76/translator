@@ -537,6 +537,82 @@ class Task9DesktopRunModeTests(unittest.TestCase):
             )
             self.assertEqual(ok_check.returncode, 0, ok_check.stderr)
 
+    def test_video_setup_requires_video42_index_and_falls_back_when_v4l2_ctl_errors(self) -> None:
+        script_path = ROOT / "scripts/translator-desktop"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            etc_root = tmp_path / "etc"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            loaded_flag = tmp_path / "v4l2_loaded"
+            loaded_flag.write_text("loaded\n")
+            sysfs_name = tmp_path / "video42_name"
+            v4l2_ctl = fake_bin / "v4l2-ctl"
+
+            (fake_bin / "id").write_text("#!/usr/bin/env bash\nprintf '0\\n'\n")
+            (fake_bin / "modprobe").write_text("#!/usr/bin/env bash\nexit 0\n")
+            v4l2_ctl.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf 'Translator_Camera (platform:v4l2loopback-000):\\n\\t/dev/video10\\n'\n"
+                "printf 'Integrated Camera (usb-0000:00:14.0-11):\\n\\t/dev/video42\\n'\n"
+            )
+            for helper in fake_bin.iterdir():
+                helper.chmod(0o700)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(tmp_path / "home"),
+                    "PATH": f"{fake_bin}:{env['PATH']}",
+                    "TRANSLATOR_V4L2_ETC_ROOT": str(etc_root),
+                    "TRANSLATOR_V4L2_SYSFS_MODULE": str(loaded_flag),
+                    "TRANSLATOR_V4L2_SYSFS_DEVICE_NAME": str(sysfs_name),
+                }
+            )
+
+            wrong_index_apply = subprocess.run(
+                [str(script_path), "video-setup"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(wrong_index_apply.returncode, 0)
+            wrong_index_check = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(wrong_index_check.returncode, 0)
+
+            v4l2_ctl.write_text("#!/usr/bin/env bash\nexit 1\n")
+            v4l2_ctl.chmod(0o700)
+            sysfs_name.write_text("OBS Virtual Camera\n")
+            fallback_fail = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(fallback_fail.returncode, 0)
+
+            sysfs_name.write_text("Translator_Camera\n")
+            fallback_ok = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(fallback_ok.returncode, 0, fallback_ok.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

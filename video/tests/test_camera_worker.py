@@ -401,6 +401,27 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         self.assertEqual(tels[-1].get("state"), "running")
         self.assertIsNone(tels[-1].get("error_code"))
 
+    def test_camera_worker_fails_closed_on_handshake_timeout(self) -> None:
+        from unittest import mock
+        import camera_worker
+
+        fake_ipc = mock.MagicMock()
+        fake_ipc.state.return_value = mock.MagicMock(camera_enabled=False)
+        ticks = iter([0.0, 0.5, 4.0])
+
+        with (
+            mock.patch("camera_worker.VideoIpcClient", return_value=fake_ipc),
+            mock.patch("camera_worker.time.monotonic", side_effect=lambda: next(ticks, 5.0)),
+            mock.patch("camera_worker.time.sleep"),
+            mock.patch("camera_worker._open_v4l2_capture") as open_cap,
+        ):
+            rc = camera_worker.run_worker("/tmp/video.sock", "/tmp/control.token")
+
+        self.assertEqual(rc, 1)
+        fake_ipc.start.assert_called_once()
+        fake_ipc.stop.assert_called_once()
+        open_cap.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

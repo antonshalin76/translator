@@ -213,6 +213,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
             time.sleep(0.02)
         if stop_event.is_set():
             return 0
+        if not ipc.state().monitor_enabled:
+            return 1
 
         frame_buffer = FrameRingBuffer(max_frames=240)
         pipeline = MonitorPipeline(

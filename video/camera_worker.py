@@ -232,6 +232,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
             time.sleep(0.02)
         if stop_event.is_set():
             return 0
+        if not ipc.state().camera_enabled:
+            return 1
 
         import pyvirtualcam
 

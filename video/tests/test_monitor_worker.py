@@ -154,6 +154,28 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
         named_window.assert_not_called()
         destroy_windows.assert_not_called()
 
+    def test_monitor_worker_fails_closed_on_handshake_timeout(self) -> None:
+        import monitor_worker
+
+        fake_ipc = mock.MagicMock()
+        fake_ipc.state.return_value = mock.MagicMock(monitor_enabled=False)
+        ticks = iter([0.0, 0.5, 4.0])
+
+        with (
+            mock.patch("monitor_worker.VideoIpcClient", return_value=fake_ipc),
+            mock.patch("monitor_worker.time.monotonic", side_effect=lambda: next(ticks, 5.0)),
+            mock.patch("monitor_worker.time.sleep"),
+            mock.patch.object(monitor_worker.cv2, "namedWindow") as named_window,
+            mock.patch.object(monitor_worker.cv2, "destroyAllWindows") as destroy_windows,
+        ):
+            rc = monitor_worker.run_worker("/tmp/video.sock", "/tmp/control.token")
+
+        self.assertEqual(rc, 1)
+        fake_ipc.start.assert_called_once()
+        fake_ipc.stop.assert_called_once()
+        named_window.assert_not_called()
+        destroy_windows.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -242,11 +242,33 @@ video_setup() {
 
   has_translator_camera() {
     if command -v v4l2-ctl >/dev/null 2>&1; then
-      v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null || true)"
-      case "${v4l2_devices}" in
-        *Translator_Camera*) return 0 ;;
-        *) return 1 ;;
-      esac
+      v4l2_devices=""
+      if v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null)"; then
+        in_translator_card=0
+        while IFS= read -r line; do
+          case "${line}" in
+            "")
+              in_translator_card=0
+              ;;
+            $'\t'*|" "*)
+              if [ "${in_translator_card}" -eq 1 ]; then
+                trimmed="${line#"${line%%[![:space:]]*}"}"
+                trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                if [ "${trimmed}" = "/dev/video42" ]; then
+                  return 0
+                fi
+              fi
+              ;;
+            "Translator_Camera ("*|"Translator_Camera:")
+              in_translator_card=1
+              ;;
+            *)
+              in_translator_card=0
+              ;;
+          esac
+        done <<< "${v4l2_devices}"
+        return 1
+      fi
     fi
     [ -f "${sysfs_device_name}" ] && grep -qxF 'Translator_Camera' "${sysfs_device_name}"
   }
