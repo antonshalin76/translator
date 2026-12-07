@@ -291,7 +291,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
                     else:
                         if spec.kind == "x11" and spec.window_id is not None:
                             now_m = time.monotonic()
-                            if cached_geom is None or (now_m - last_geom_check) >= 0.5:
+                            if last_geom_check == 0.0 or (now_m - last_geom_check) >= 0.5:
                                 geom = query_x11_window_geometry(spec.window_id)
                                 cached_geom = geom
                                 last_geom_check = now_m
