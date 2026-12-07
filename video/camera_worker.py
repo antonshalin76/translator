@@ -475,7 +475,10 @@ def run_worker(socket_path: str, token_file: str) -> int:
                             active_fps=fps,
                             active_resolution=f"{width}x{height}",
                         )
-                cam.sleep_until_next_frame()
+                if out_frame is not None:
+                    cam.sleep_until_next_frame()
+                else:
+                    time.sleep(0.01)
     except Exception:
         ipc.send_telemetry(worker="camera", state="error", active_fps=0, error_code="virtual_camera_failed")
         return 1

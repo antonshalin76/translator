@@ -422,6 +422,107 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         fake_ipc.stop.assert_called_once()
         open_cap.assert_not_called()
 
+    def test_camera_worker_waits_for_first_frame_without_calling_sleep_until_next_frame(self) -> None:
+        from unittest import mock
+        import types
+        import signal as signal_mod
+        import camera_worker
+
+        handlers: dict[int, object] = {}
+
+        def fake_signal(sig: int, fn: object) -> None:
+            handlers[sig] = fn
+
+        class _FakeCap:
+            def isOpened(self) -> bool:
+                return True
+
+            def read(self) -> tuple[bool, np.ndarray]:
+                return True, np.full((720, 1280, 3), 64, dtype=np.uint8)
+
+            def release(self) -> None:
+                return None
+
+        sent_frames: list[np.ndarray] = []
+        telemetries: list[dict[str, object]] = []
+        sleep_calls = 0
+
+        class _FakeIpc:
+            def __init__(self, **_kwargs: object) -> None:
+                return None
+
+            def start(self) -> None:
+                return None
+
+            def stop(self) -> None:
+                return None
+
+            def state(self) -> object:
+                return mock.MagicMock(
+                    camera_enabled=True,
+                    lipsync_enabled=False,
+                    camera_device="/dev/video0",
+                    virtual_camera_device="/dev/video42",
+                    microphone_delay_ms=1800,
+                )
+
+            def send_telemetry(self, **kwargs: object) -> None:
+                telemetries.append(kwargs)
+
+        class _FakeCam:
+            def __init__(self, **_kwargs: object) -> None:
+                return None
+
+            def __enter__(self) -> "_FakeCam":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def send(self, frame: np.ndarray) -> None:
+                sent_frames.append(frame)
+
+            def sleep_until_next_frame(self) -> None:
+                nonlocal sleep_calls
+                if not sent_frames:
+                    raise TypeError("unsupported operand type(s) for +: 'NoneType' and 'float'")
+                sleep_calls += 1
+                handlers[signal_mod.SIGTERM](signal_mod.SIGTERM, None)
+
+        class _WarmupPipeline:
+            def __init__(self, frame_buffer: object, **_kwargs: object) -> None:
+                self.frame_buffer = frame_buffer
+                self._calls = 0
+
+            def reset_reference(self) -> None:
+                return None
+
+            def render_frame(self, **_kwargs: object) -> np.ndarray | None:
+                self._calls += 1
+                if self._calls == 1:
+                    return None
+                return np.full((720, 1280, 3), 64, dtype=np.uint8)
+
+        fake_pyvirtualcam = types.SimpleNamespace(
+            PixelFormat=types.SimpleNamespace(BGR="BGR"),
+            Camera=_FakeCam,
+        )
+
+        with (
+            mock.patch.dict(sys.modules, {"pyvirtualcam": fake_pyvirtualcam}),
+            mock.patch("camera_worker.signal.signal", side_effect=fake_signal),
+            mock.patch("camera_worker.VideoIpcClient", side_effect=lambda **kw: _FakeIpc(**kw)),
+            mock.patch("camera_worker._open_v4l2_capture", return_value=_FakeCap()),
+            mock.patch("camera_worker.CameraPipeline", _WarmupPipeline),
+            mock.patch("camera_worker.time.sleep"),
+        ):
+            rc = camera_worker.run_worker("/tmp/video.sock", "/tmp/control.token")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(sent_frames), 1)
+        self.assertEqual(sleep_calls, 1)
+        self.assertFalse(any(t.get("error_code") == "virtual_camera_failed" for t in telemetries), telemetries)
+
 
 if __name__ == "__main__":
     unittest.main()
