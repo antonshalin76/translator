@@ -29,7 +29,10 @@ def select_region_json() -> dict[str, object]:
 
     win = "Select Monitor Region"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+    cv2.imshow(win, preview)
     cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    for _ in range(10):
+        cv2.waitKey(25)
     rx, ry, rw, rh = cv2.selectROI(
         win, preview, showCrosshair=True, fromCenter=False, printNotice=False
     )

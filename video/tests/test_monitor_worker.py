@@ -181,6 +181,7 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
 
         screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
         win = WindowInfo(wid="0x4400004", x=100, y=80, width=1200, height=800, viewable=True)
+        manager = mock.Mock()
         with (
             mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
             mock.patch.object(region_picker.x11grab, "stacking_windows", return_value=["0x4400004"]),
@@ -191,15 +192,21 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
                 return_value=("YouTube - Chrome", "Google-chrome", "_NET_WM_WINDOW_TYPE_NORMAL"),
             ),
             mock.patch.object(region_picker.cv2, "namedWindow") as named_window,
+            mock.patch.object(region_picker.cv2, "imshow") as imshow,
             mock.patch.object(region_picker.cv2, "setWindowProperty") as set_prop,
             mock.patch.object(region_picker.cv2, "destroyAllWindows"),
             mock.patch.object(region_picker.cv2, "waitKey"),
             mock.patch.object(region_picker.cv2, "selectROI", return_value=(200, 180, 500, 300)) as select_roi,
         ):
+            manager.attach_mock(imshow, "imshow")
+            manager.attach_mock(set_prop, "setWindowProperty")
             res = region_picker.select_region_json()
 
         named_window.assert_called_once()
+        imshow.assert_called_once()
         set_prop.assert_called_once()
+        call_names = [call[0] for call in manager.mock_calls]
+        self.assertLess(call_names.index("imshow"), call_names.index("setWindowProperty"))
         self.assertEqual(select_roi.call_args.kwargs.get("printNotice"), False)
         self.assertEqual(res, {"selected": True, "source": "x11:0x4400004@100,100,500,300"})
 

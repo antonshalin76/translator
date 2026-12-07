@@ -387,7 +387,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
         cap_thread = threading.Thread(target=capture_loop, name="monitor-capture", daemon=True)
         cap_thread.start()
 
-        cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
+        cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
         window_created = True
         cv2.resizeWindow(WINDOW_TITLE, 960, 540)
         last_tick_ns = time.monotonic_ns()
