@@ -219,7 +219,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
     ipc.start()
 
     cap_thread: threading.Thread | None = None
-    errored = False
     cap_ready = threading.Event()
     cap_init_failed = threading.Event()
     capture_error = threading.Event()
@@ -309,7 +308,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
         cap_thread = threading.Thread(target=capture_loop, name="camera-capture", daemon=True)
         cap_thread.start()
         if not cap_ready.wait(timeout=4.0):
-            errored = True
             ipc.send_telemetry(
                 worker="camera",
                 state="error",
@@ -318,7 +316,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
             )
             return 1
         if cap_init_failed.is_set() or capture_failed.is_set():
-            errored = True
             return 1
 
         pipeline = CameraPipeline(
@@ -349,7 +346,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
             lipsync_failed = False
             while not stop_event.is_set():
                 if capture_failed.is_set() or not cap_thread.is_alive():
-                    errored = True
                     if not capture_failed.is_set():
                         ipc.send_telemetry(
                             worker="camera",
@@ -479,7 +475,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         )
                 cam.sleep_until_next_frame()
     except Exception:
-        errored = True
         ipc.send_telemetry(worker="camera", state="error", active_fps=0, error_code="virtual_camera_failed")
         return 1
     finally:

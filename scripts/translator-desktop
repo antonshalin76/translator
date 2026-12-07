@@ -234,10 +234,22 @@ disable_unit_if_loaded() {
 video_setup() {
   etc_root="${TRANSLATOR_V4L2_ETC_ROOT:-/etc}"
   sysfs_module="${TRANSLATOR_V4L2_SYSFS_MODULE:-/sys/module/v4l2loopback}"
+  sysfs_device_name="${TRANSLATOR_V4L2_SYSFS_DEVICE_NAME:-/sys/class/video4linux/video42/name}"
   modules_file="${etc_root}/modules-load.d/translator-v4l2loopback.conf"
   modprobe_file="${etc_root}/modprobe.d/translator-v4l2loopback.conf"
   modprobe_opts="options v4l2loopback video_nr=42 card_label=Translator_Camera exclusive_caps=1"
   mode="apply"
+
+  has_translator_camera() {
+    if command -v v4l2-ctl >/dev/null 2>&1; then
+      v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null || true)"
+      case "${v4l2_devices}" in
+        *Translator_Camera*) return 0 ;;
+        *) return 1 ;;
+      esac
+    fi
+    [ -f "${sysfs_device_name}" ] && grep -qxF 'Translator_Camera' "${sysfs_device_name}"
+  }
 
   case "${1:-}" in
     "") ;;
@@ -253,13 +265,7 @@ video_setup() {
     [ -f "${modules_file}" ] && grep -qx 'v4l2loopback' "${modules_file}" || ok=1
     [ -f "${modprobe_file}" ] && grep -qxF "${modprobe_opts}" "${modprobe_file}" || ok=1
     [ -e "${sysfs_module}" ] || ok=1
-    if command -v v4l2-ctl >/dev/null 2>&1; then
-      v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null || true)"
-      case "${v4l2_devices}" in
-        *Translator_Camera*) ;;
-        *) ok=1 ;;
-      esac
-    fi
+    has_translator_camera || ok=1
     if [ "${ok}" -eq 0 ]; then
       printf 'v4l2loopback configured and loaded (Translator_Camera /dev/video42)\n'
       return 0
@@ -290,15 +296,9 @@ video_setup() {
     printf 'v4l2loopback failed to load into %s\n' "${sysfs_module}" >&2
     return 1
   fi
-  if command -v v4l2-ctl >/dev/null 2>&1; then
-    v4l2_devices="$(v4l2-ctl --list-devices 2>/dev/null || true)"
-    case "${v4l2_devices}" in
-      *Translator_Camera*) ;;
-      *)
-        printf 'v4l2loopback is loaded without Translator_Camera (/dev/video42); close apps using existing virtual cameras and retry\n' >&2
-        return 1
-        ;;
-    esac
+  if ! has_translator_camera; then
+    printf 'v4l2loopback is loaded without Translator_Camera (/dev/video42); close apps using existing virtual cameras and retry\n' >&2
+    return 1
   fi
   printf 'v4l2loopback configured and loaded (Translator_Camera /dev/video42)\n'
 }

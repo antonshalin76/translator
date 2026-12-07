@@ -225,7 +225,6 @@ def run_worker(socket_path: str, token_file: str) -> int:
             v4l2_cap: cv2.VideoCapture | None = None
             active_raw: str | None = None
             cached_auto_source: str | None = None
-            last_auto_probe = 0.0
             last_v4l2_retry = 0.0
             spec: MonitorSourceSpec | None = None
             cached_geom: tuple[int, int, int, int] | None = None
@@ -242,9 +241,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         raw = explicit
                         cached_auto_source = None
                     else:
-                        if cached_auto_source is None or (loop_t0 - last_auto_probe) >= 1.0 and spec is not None and spec.kind == "x11" and cached_geom is None:
+                        if cached_auto_source is None:
                             cached_auto_source = _auto_detect_default_source()
-                            last_auto_probe = loop_t0
                         raw = cached_auto_source
 
                     if raw != active_raw:

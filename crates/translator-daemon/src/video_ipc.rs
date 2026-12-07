@@ -553,7 +553,7 @@ impl VideoProcessSupervisor {
             .env("XDG_CACHE_HOME", cache_root.join("xdg-cache"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::null());
 
         let child = command.spawn().map_err(|_| ControlFailure {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -606,13 +606,6 @@ impl VideoProcessSupervisor {
             }
         } else if !enabled && alive {
             stop_managed_child(slot);
-            self.store.update_video_worker_telemetry(
-                worker_name,
-                VideoWorkerStatus::Stopped,
-                Some(0),
-                None,
-                None,
-            );
         }
         Ok(())
     }

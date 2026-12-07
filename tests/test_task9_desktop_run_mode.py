@@ -466,6 +466,77 @@ class Task9DesktopRunModeTests(unittest.TestCase):
             self.assertNotEqual(busy.returncode, 0)
             self.assertIn("Translator_Camera", busy.stderr)
 
+    def test_video_setup_falls_back_to_sysfs_device_name_when_v4l2_ctl_is_absent(self) -> None:
+        script_path = ROOT / "scripts/translator-desktop"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            etc_root = tmp_path / "etc"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            loaded_flag = tmp_path / "v4l2_loaded"
+            loaded_flag.write_text("loaded\n")
+            sysfs_name = tmp_path / "video42_name"
+
+            for tool in ("env", "bash", "readlink", "dirname", "grep", "install", "chmod"):
+                resolved = shutil.which(tool)
+                assert resolved is not None, f"missing required tool {tool}"
+                (fake_bin / tool).symlink_to(resolved)
+
+            (fake_bin / "id").write_text("#!/usr/bin/env bash\nprintf '0\\n'\n")
+            (fake_bin / "modprobe").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "id").chmod(0o700)
+            (fake_bin / "modprobe").chmod(0o700)
+
+            env = {
+                "HOME": str(tmp_path / "home"),
+                "PATH": str(fake_bin),
+                "TRANSLATOR_V4L2_ETC_ROOT": str(etc_root),
+                "TRANSLATOR_V4L2_SYSFS_MODULE": str(loaded_flag),
+                "TRANSLATOR_V4L2_SYSFS_DEVICE_NAME": str(sysfs_name),
+            }
+
+            missing = subprocess.run(
+                [str(script_path), "video-setup"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Translator_Camera", missing.stderr)
+
+            sysfs_name.write_text("OBS Virtual Camera\n")
+            wrong = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(wrong.returncode, 0)
+
+            sysfs_name.write_text("Translator_Camera\n")
+            ok_apply = subprocess.run(
+                [str(script_path), "video-setup"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok_apply.returncode, 0, ok_apply.stderr)
+            ok_check = subprocess.run(
+                [str(script_path), "video-setup", "--check"],
+                cwd="/tmp",
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok_check.returncode, 0, ok_check.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -770,7 +770,7 @@ async fn main() -> ExitCode {
                     Some(Arc::new(VideoProcessSupervisor::new(cfg, store.clone())))
                 }
                 Err(error) => {
-                    tracing::warn!(event = "video_ipc_bind_failed", error = %error);
+                    tracing::warn!(event = "video_ipc_bind_failed", code = ?error.kind());
                     None
                 }
             }
