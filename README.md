@@ -33,7 +33,7 @@ The daemon owns audio routing and device selection. The Python sidecar owns Gemi
 - Ubuntu 24.04 (or comparable Linux desktop) with PipeWire and PulseAudio compatibility (`pactl`, `pw-link`, `wpctl`).
 - Rust 1.88+, Python 3.12 with `uv`, Bun, and `protobuf-compiler`.
 - Google AI Studio / Gemini API key configured in `.env` (`GEMINI_API_KEY=...`).
-- Optional video channel: `v4l2loopback-dkms`, `v4l-utils`, `x11-utils`, `ffmpeg`, and an NVIDIA CUDA GPU for MuseTalk 1.5 lip-sync.
+- Optional video channel: `v4l2loopback-dkms`, `v4l-utils`, `x11-utils`, `python3-tk` (mouse region picker), `ffmpeg`, and an NVIDIA CUDA GPU for MuseTalk 1.5 lip-sync.
 
 ## Development & Validation
 

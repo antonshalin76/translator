@@ -175,13 +175,12 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
         with mock.patch("x11grab.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="xwininfo", timeout=1.5)):
             self.assertIsNone(query_x11_window_geometry("0x2c00004"))
 
-    def test_region_picker_uses_fullscreen_1_to_1_and_binds_to_window(self) -> None:
+    def test_region_picker_binds_selection_to_window_and_rejects_cancel(self) -> None:
         import region_picker
         from x11grab import WindowInfo
 
         screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
         win = WindowInfo(wid="0x4400004", x=100, y=80, width=1200, height=800, viewable=True)
-        manager = mock.Mock()
         with (
             mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
             mock.patch.object(region_picker.x11grab, "stacking_windows", return_value=["0x4400004"]),
@@ -191,33 +190,27 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
                 "window_meta",
                 return_value=("YouTube - Chrome", "Google-chrome", "_NET_WM_WINDOW_TYPE_NORMAL"),
             ),
-            mock.patch.object(region_picker.cv2, "namedWindow") as named_window,
-            mock.patch.object(region_picker.cv2, "imshow") as imshow,
-            mock.patch.object(region_picker.cv2, "moveWindow") as move_window,
-            mock.patch.object(region_picker.cv2, "resizeWindow") as resize_window,
-            mock.patch.object(region_picker.cv2, "setWindowProperty") as set_prop,
-            mock.patch.object(
-                region_picker.cv2,
-                "getWindowImageRect",
-                side_effect=[(66, 77, 400, 263), (0, 0, 1920, 1080)],
-            ),
-            mock.patch.object(region_picker.cv2, "destroyAllWindows"),
-            mock.patch.object(region_picker.cv2, "waitKey"),
-            mock.patch.object(region_picker.cv2, "selectROI", return_value=(200, 180, 500, 300)) as select_roi,
+            mock.patch.object(region_picker, "run_selector", return_value=(200, 180, 500, 300)) as run_selector,
         ):
-            manager.attach_mock(imshow, "imshow")
-            manager.attach_mock(set_prop, "setWindowProperty")
             res = region_picker.select_region_json()
 
-        named_window.assert_called_once()
-        imshow.assert_called_once()
-        move_window.assert_called_once_with("Select Monitor Region", 0, 0)
-        resize_window.assert_called_once_with("Select Monitor Region", 1920, 1080)
-        self.assertEqual(set_prop.call_count, 2)
-        call_names = [call[0] for call in manager.mock_calls]
-        self.assertLess(call_names.index("imshow"), call_names.index("setWindowProperty"))
-        self.assertEqual(select_roi.call_args.kwargs.get("printNotice"), False)
+        run_selector.assert_called_once()
+        self.assertEqual(run_selector.call_args.args[0].shape, (1080, 1920, 3))
         self.assertEqual(res, {"selected": True, "source": "x11:0x4400004@100,100,500,300"})
+
+        with (
+            mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
+            mock.patch.object(region_picker, "run_selector", return_value=None),
+        ):
+            self.assertEqual(region_picker.select_region_json(), {"selected": False})
+
+        with (
+            mock.patch.object(region_picker.x11grab, "grab_root_frame", return_value=screen),
+            mock.patch.object(region_picker, "run_selector", return_value=(0, 0, 10, 10)),
+        ):
+            self.assertEqual(region_picker.select_region_json(), {"selected": False})
+
+        self.assertEqual(region_picker.normalize_drag((900, 700), (400, 380)), (400, 380, 500, 320))
 
     def test_monitor_worker_exits_cleanly_without_window_if_stopped_during_wait(self) -> None:
         import signal as signal_mod
