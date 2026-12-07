@@ -231,6 +231,8 @@ def run_worker(socket_path: str, token_file: str) -> int:
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not ipc.state().camera_enabled and not stop_event.is_set():
             time.sleep(0.02)
+        if stop_event.is_set():
+            return 0
 
         import pyvirtualcam
 
@@ -344,6 +346,7 @@ def run_worker(socket_path: str, token_file: str) -> int:
             last_tick_ns = time.monotonic_ns()
             last_synth_ns = 0
             last_synth_frame: np.ndarray | None = None
+            lipsync_failed = False
             while not stop_event.is_set():
                 if capture_failed.is_set() or not cap_thread.is_alive():
                     errored = True
@@ -368,11 +371,22 @@ def run_worker(socket_path: str, token_file: str) -> int:
                 last_tick_ns = now_ns
 
                 if not cur_state.lipsync_enabled:
+                    if lipsync_failed:
+                        lipsync_failed = False
+                        last_tel_at = 0.0
                     profile_ctrl.reset()
                     pacer.reset()
                     latencies_ms.clear()
                     last_synth_frame = None
                     last_synth_ns = 0
+                    width, height, fps = (1280, 720, 30)
+                    out_frame = pipeline.render_frame(
+                        now_ns=now_ns,
+                        dt_s=dt_s,
+                        lipsync_enabled=False,
+                        target_delay_ms=0.0,
+                    )
+                elif lipsync_failed:
                     width, height, fps = (1280, 720, 30)
                     out_frame = pipeline.render_frame(
                         now_ns=now_ns,
@@ -386,23 +400,50 @@ def run_worker(socket_path: str, token_file: str) -> int:
                         t0 = time.perf_counter()
                         target_delay = float(cur_state.microphone_delay_ms or 1800)
                         synth_dt = dt_s if last_synth_ns == 0 else max(1e-3, (now_ns - last_synth_ns) / 1e9)
-                        rendered = pipeline.render_frame(
-                            now_ns=now_ns,
-                            dt_s=synth_dt,
-                            lipsync_enabled=True,
-                            target_delay_ms=target_delay,
-                            render_size=(width, height),
-                            active_fps=fps,
-                        )
-                        if rendered is not None:
-                            last_synth_ns = now_ns
-                            last_synth_frame = rendered
-                            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-                            if len(latencies_ms) == 30:
-                                p95 = float(np.percentile(list(latencies_ms), 95))
-                                profile_ctrl.observe_p95_ms(p95)
-                                latencies_ms.clear()
-                    out_frame = last_synth_frame
+                        try:
+                            rendered = pipeline.render_frame(
+                                now_ns=now_ns,
+                                dt_s=synth_dt,
+                                lipsync_enabled=True,
+                                target_delay_ms=target_delay,
+                                render_size=(width, height),
+                                active_fps=fps,
+                            )
+                        except Exception:
+                            lipsync_failed = True
+                            profile_ctrl.reset()
+                            pacer.reset()
+                            latencies_ms.clear()
+                            last_synth_frame = None
+                            last_synth_ns = 0
+                            width, height, fps = (1280, 720, 30)
+                            out_frame = pipeline.render_frame(
+                                now_ns=now_ns,
+                                dt_s=dt_s,
+                                lipsync_enabled=False,
+                                target_delay_ms=0.0,
+                            )
+                            if not capture_error.is_set():
+                                ipc.send_telemetry(
+                                    worker="camera",
+                                    state="running",
+                                    active_fps=30,
+                                    active_resolution="1280x720",
+                                    error_code="lipsync_failed",
+                                )
+                                last_tel_at = time.monotonic()
+                        else:
+                            if rendered is not None:
+                                last_synth_ns = now_ns
+                                last_synth_frame = rendered
+                                latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                                if len(latencies_ms) == 30:
+                                    p95 = float(np.percentile(list(latencies_ms), 95))
+                                    profile_ctrl.observe_p95_ms(p95)
+                                    latencies_ms.clear()
+                            out_frame = last_synth_frame
+                    else:
+                        out_frame = last_synth_frame
 
                 if out_frame is not None:
                     if out_frame.shape[1] != 1280 or out_frame.shape[0] != 720:
@@ -420,6 +461,14 @@ def run_worker(socket_path: str, token_file: str) -> int:
                             state="error",
                             active_fps=0,
                             error_code="camera_open_failed",
+                        )
+                    elif lipsync_failed:
+                        ipc.send_telemetry(
+                            worker="camera",
+                            state="running",
+                            active_fps=30,
+                            active_resolution="1280x720",
+                            error_code="lipsync_failed",
                         )
                     else:
                         ipc.send_telemetry(

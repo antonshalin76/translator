@@ -242,6 +242,165 @@ class AdaptiveProfileAndPipelineTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
+    def test_camera_worker_exits_cleanly_without_opening_devices_if_stopped_during_wait(self) -> None:
+        from unittest import mock
+        import signal as signal_mod
+        import camera_worker
+
+        handlers: dict[int, object] = {}
+        fake_ipc = mock.MagicMock()
+        fake_ipc.state.return_value = mock.MagicMock(camera_enabled=False)
+
+        def fake_signal(sig: int, fn: object) -> None:
+            handlers[sig] = fn
+
+        def trigger_sigterm(_secs: float) -> None:
+            handlers[signal_mod.SIGTERM](signal_mod.SIGTERM, None)
+
+        with (
+            mock.patch("camera_worker.signal.signal", side_effect=fake_signal),
+            mock.patch("camera_worker.VideoIpcClient", return_value=fake_ipc),
+            mock.patch("camera_worker.time.sleep", side_effect=trigger_sigterm),
+            mock.patch("camera_worker._open_v4l2_capture") as open_cap,
+        ):
+            rc = camera_worker.run_worker("/tmp/video.sock", "/tmp/control.token")
+
+        self.assertEqual(rc, 0)
+        fake_ipc.start.assert_called_once()
+        fake_ipc.stop.assert_called_once()
+        open_cap.assert_not_called()
+
+    def test_camera_worker_falls_back_to_passthrough_on_lipsync_error_and_recovers(self) -> None:
+        from unittest import mock
+        import types
+        import signal as signal_mod
+        import camera_worker
+
+        handlers: dict[int, object] = {}
+
+        def fake_signal(sig: int, fn: object) -> None:
+            handlers[sig] = fn
+
+        class _FakeCap:
+            def isOpened(self) -> bool:
+                return True
+
+            def read(self) -> tuple[bool, np.ndarray]:
+                return True, np.full((720, 1280, 3), 77, dtype=np.uint8)
+
+            def release(self) -> None:
+                return None
+
+        state_seq = [
+            mock.MagicMock(
+                camera_enabled=True,
+                lipsync_enabled=True,
+                camera_device="/dev/video0",
+                virtual_camera_device="/dev/video42",
+                microphone_delay_ms=1800,
+            ),
+            mock.MagicMock(
+                camera_enabled=True,
+                lipsync_enabled=True,
+                camera_device="/dev/video0",
+                virtual_camera_device="/dev/video42",
+                microphone_delay_ms=1800,
+            ),
+            mock.MagicMock(
+                camera_enabled=True,
+                lipsync_enabled=False,
+                camera_device="/dev/video0",
+                virtual_camera_device="/dev/video42",
+                microphone_delay_ms=1800,
+            ),
+        ]
+        state_idx = 0
+        sent_frames: list[np.ndarray] = []
+
+        class _FakeIpc:
+            def __init__(self, **_kwargs: object) -> None:
+                self.telemetries: list[dict[str, object]] = []
+
+            def start(self) -> None:
+                return None
+
+            def stop(self) -> None:
+                return None
+
+            def state(self) -> object:
+                return state_seq[min(state_idx, len(state_seq) - 1)]
+
+            def send_telemetry(self, **kwargs: object) -> None:
+                self.telemetries.append(kwargs)
+
+        fake_ipc_holder: list[_FakeIpc] = []
+
+        def build_ipc(**kwargs: object) -> _FakeIpc:
+            inst = _FakeIpc(**kwargs)
+            fake_ipc_holder.append(inst)
+            return inst
+
+        class _FakeCam:
+            def __init__(self, **_kwargs: object) -> None:
+                self._loops = 0
+
+            def __enter__(self) -> "_FakeCam":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def send(self, frame: np.ndarray) -> None:
+                sent_frames.append(frame)
+
+            def sleep_until_next_frame(self) -> None:
+                nonlocal state_idx
+                self._loops += 1
+                if self._loops >= len(state_seq):
+                    handlers[signal_mod.SIGTERM](signal_mod.SIGTERM, None)
+                else:
+                    state_idx = self._loops
+
+        fake_pyvirtualcam = types.SimpleNamespace(
+            PixelFormat=types.SimpleNamespace(BGR="BGR"),
+            Camera=_FakeCam,
+        )
+
+        class _FailingPipeline:
+            def __init__(self, frame_buffer: object, **_kwargs: object) -> None:
+                self.frame_buffer = frame_buffer
+
+            def reset_reference(self) -> None:
+                return None
+
+            def render_frame(self, *, lipsync_enabled: bool, **_kwargs: object) -> np.ndarray:
+                if lipsync_enabled:
+                    raise FileNotFoundError("missing MuseTalk weights")
+                return np.full((720, 1280, 3), 77, dtype=np.uint8)
+
+        with (
+            mock.patch.dict(sys.modules, {"pyvirtualcam": fake_pyvirtualcam}),
+            mock.patch("camera_worker.signal.signal", side_effect=fake_signal),
+            mock.patch("camera_worker.VideoIpcClient", side_effect=build_ipc),
+            mock.patch("camera_worker._open_v4l2_capture", return_value=_FakeCap()),
+            mock.patch("camera_worker.CameraPipeline", _FailingPipeline),
+        ):
+            rc = camera_worker.run_worker("/tmp/video.sock", "/tmp/control.token")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(sent_frames), 3)
+        tels = fake_ipc_holder[0].telemetries
+        self.assertTrue(
+            any(t.get("state") == "running" and t.get("error_code") == "lipsync_failed" for t in tels),
+            tels,
+        )
+        self.assertFalse(
+            any(t.get("error_code") == "virtual_camera_failed" for t in tels),
+            tels,
+        )
+        self.assertEqual(tels[-1].get("state"), "running")
+        self.assertIsNone(tels[-1].get("error_code"))
+
 
 if __name__ == "__main__":
     unittest.main()

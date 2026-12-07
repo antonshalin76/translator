@@ -97,6 +97,63 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
         with mock.patch("monitor_worker.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="xwininfo", timeout=1.5)):
             self.assertIsNone(query_x11_window_geometry("0x2c00004"))
 
+    def test_region_picker_disables_opencv_notice_and_scales_coordinates(self) -> None:
+        import types
+        import region_picker
+
+        class _FakeSct:
+            monitors = [{"left": 100, "top": 50, "width": 3200, "height": 1800}]
+
+            def __enter__(self) -> "_FakeSct":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def grab(self, _mon: object) -> np.ndarray:
+                return np.zeros((1800, 3200, 4), dtype=np.uint8)
+
+        fake_mss = types.SimpleNamespace(mss=lambda: _FakeSct())
+        with (
+            mock.patch.dict(sys.modules, {"mss": fake_mss}),
+            mock.patch.object(region_picker.cv2, "namedWindow"),
+            mock.patch.object(region_picker.cv2, "destroyAllWindows"),
+            mock.patch.object(region_picker.cv2, "selectROI", return_value=(100, 50, 400, 200)) as select_roi,
+        ):
+            res = region_picker.select_region_json()
+
+        self.assertEqual(select_roi.call_args.kwargs.get("printNotice"), False)
+        self.assertEqual(res, {"selected": True, "source": "region:300,150,800,400"})
+
+    def test_monitor_worker_exits_cleanly_without_window_if_stopped_during_wait(self) -> None:
+        import signal as signal_mod
+        import monitor_worker
+
+        handlers: dict[int, object] = {}
+        fake_ipc = mock.MagicMock()
+        fake_ipc.state.return_value = mock.MagicMock(monitor_enabled=False)
+
+        def fake_signal(sig: int, fn: object) -> None:
+            handlers[sig] = fn
+
+        def trigger_sigterm(_secs: float) -> None:
+            handlers[signal_mod.SIGTERM](signal_mod.SIGTERM, None)
+
+        with (
+            mock.patch("monitor_worker.signal.signal", side_effect=fake_signal),
+            mock.patch("monitor_worker.VideoIpcClient", return_value=fake_ipc),
+            mock.patch("monitor_worker.time.sleep", side_effect=trigger_sigterm),
+            mock.patch.object(monitor_worker.cv2, "namedWindow") as named_window,
+            mock.patch.object(monitor_worker.cv2, "destroyAllWindows") as destroy_windows,
+        ):
+            rc = monitor_worker.run_worker("/tmp/video.sock", "/tmp/control.token")
+
+        self.assertEqual(rc, 0)
+        fake_ipc.start.assert_called_once()
+        fake_ipc.stop.assert_called_once()
+        named_window.assert_not_called()
+        destroy_windows.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

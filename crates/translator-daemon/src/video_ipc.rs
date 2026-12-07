@@ -354,10 +354,7 @@ pub fn parse_xprop_window_meta(output: &str) -> Option<(String, Option<String>)>
         {
             return None;
         }
-        if let Some((_, raw)) = line
-            .split_once("_NET_WM_NAME(UTF8_STRING) = ")
-            .or_else(|| line.split_once("WM_NAME(STRING) = "))
-        {
+        if let Some((_, raw)) = line.split_once("_NET_WM_NAME(UTF8_STRING) = ") {
             let trimmed = raw.trim().trim_matches('"');
             if !trimmed.is_empty() {
                 title = Some(trimmed.to_owned());
@@ -571,8 +568,13 @@ impl VideoProcessSupervisor {
         slot: &Arc<Mutex<Option<Child>>>,
         worker_name: &str,
         script_name: &str,
-        enabled: bool,
     ) -> Result<(), ControlFailure> {
+        let video = self.store.snapshot().video;
+        let (enabled, slot_status) = match worker_name {
+            "camera" => (video.camera_enabled, video.camera_worker_state),
+            "monitor" => (video.monitor_enabled, video.monitor_worker_state),
+            _ => (false, VideoWorkerStatus::Stopped),
+        };
         let mut alive = false;
         {
             let mut guard = slot.lock().expect("video child mutex poisoned");
@@ -586,14 +588,6 @@ impl VideoProcessSupervisor {
             }
         }
         if enabled && !alive {
-            let slot_status = {
-                let video = self.store.snapshot().video;
-                match worker_name {
-                    "camera" => video.camera_worker_state,
-                    "monitor" => video.monitor_worker_state,
-                    _ => VideoWorkerStatus::Stopped,
-                }
-            };
             if slot_status == VideoWorkerStatus::Error {
                 self.store.disable_errored_video_slot(worker_name);
                 return Ok(());
@@ -656,19 +650,9 @@ fn resolve_video_cache_root(
 }
 
 impl VideoController for VideoProcessSupervisor {
-    fn reconcile(&self, state: VideoState) -> Result<(), ControlFailure> {
-        let cam_res = self.reconcile_slot(
-            &self.camera_child,
-            "camera",
-            "camera_worker.py",
-            state.camera_enabled,
-        );
-        let mon_res = self.reconcile_slot(
-            &self.monitor_child,
-            "monitor",
-            "monitor_worker.py",
-            state.monitor_enabled,
-        );
+    fn reconcile(&self, _state: VideoState) -> Result<(), ControlFailure> {
+        let cam_res = self.reconcile_slot(&self.camera_child, "camera", "camera_worker.py");
+        let mon_res = self.reconcile_slot(&self.monitor_child, "monitor", "monitor_worker.py");
         cam_res.and(mon_res)
     }
 
@@ -722,8 +706,17 @@ impl VideoController for VideoProcessSupervisor {
                 code: "video_picker_failed",
             });
         }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json_line = stdout
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .ok_or(ControlFailure {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "video_picker_invalid_output",
+            })?;
         let parsed: RegionPickerResult =
-            serde_json::from_slice(&output.stdout).map_err(|_| ControlFailure {
+            serde_json::from_str(json_line).map_err(|_| ControlFailure {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "video_picker_invalid_output",
             })?;
@@ -1002,9 +995,14 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
             },
             store.clone(),
         );
-        let mut state = store.snapshot().video;
-        state.camera_enabled = true;
-        state.monitor_enabled = true;
+        store
+            .patch_video(VideoPatch {
+                camera_enabled: Some(true),
+                monitor_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let state = store.snapshot().video;
         let err = supervisor.reconcile(state).unwrap_err();
         assert_eq!(err.code, "video_worker_unavailable");
         let after = store.snapshot().video;
@@ -1045,5 +1043,64 @@ Integrated Camera: Integrated C (usb-0000:00:14.0-11):
         let err = supervisor.pick_monitor_region().unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(err.code, "video_picker_failed");
+    }
+
+    #[test]
+    fn supervisor_ignores_stale_reconcile_snapshot_for_disabled_monitor() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::default();
+        let supervisor = super::VideoProcessSupervisor::new(
+            super::VideoSupervisorConfig {
+                socket_path: temp.path().join("video.sock"),
+                token_path: temp.path().join("control.token"),
+                video_root: temp.path().to_path_buf(),
+                python: temp.path().join("missing-python"),
+            },
+            store.clone(),
+        );
+        let mut stale_state = store.snapshot().video;
+        stale_state.monitor_enabled = true;
+        supervisor.reconcile(stale_state).unwrap();
+
+        let after = store.snapshot().video;
+        assert_eq!(after.monitor_worker_state, VideoWorkerStatus::Stopped);
+        assert!(!after.monitor_enabled);
+        assert_eq!(after.last_error_code, None);
+    }
+
+    #[test]
+    fn pick_monitor_region_parses_last_non_empty_json_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fake_py = temp.path().join("fake-python");
+        std::fs::write(
+            &fake_py,
+            "#!/usr/bin/env bash\nprintf 'Select a ROI and then press SPACE or ENTER button!\\n'\nprintf 'Cancel the selection process by pressing c button!\\n'\nprintf '{\"selected\":true,\"source\":\"region:10,20,300,200\"}\\n'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+        std::fs::write(temp.path().join("region_picker.py"), "").unwrap();
+
+        let supervisor = super::VideoProcessSupervisor::new(
+            super::VideoSupervisorConfig {
+                socket_path: temp.path().join("video.sock"),
+                token_path: temp.path().join("control.token"),
+                video_root: temp.path().to_path_buf(),
+                python: fake_py.clone(),
+            },
+            RuntimeStore::default(),
+        );
+        assert_eq!(
+            supervisor.pick_monitor_region().unwrap().as_deref(),
+            Some("region:10,20,300,200")
+        );
+
+        std::fs::write(&fake_py, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        let err = supervisor.pick_monitor_region().unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code, "video_picker_invalid_output");
     }
 }

@@ -331,6 +331,23 @@ describe("video controls model", () => {
         active_resolution: "1280x720",
       }),
     ).toBe("1280x720 @ 30 FPS · Lip-Sync ~1900 ms");
+    expect(
+      formatOutgoingVideoHint({
+        camera_enabled: true,
+        lipsync_enabled: true,
+        camera_device: "/dev/video0",
+        virtual_camera_device: "/dev/video42",
+        monitor_enabled: false,
+        monitor_source: null,
+        microphone_delay_ms: 1900,
+        speaker_delay_ms: 0,
+        camera_worker_state: "running",
+        monitor_worker_state: "stopped",
+        active_fps: 30,
+        active_resolution: "1280x720",
+        last_error_code: "lipsync_failed",
+      }),
+    ).toBe("1280x720 @ 30 FPS · Passthrough (ошибка Lip-Sync: lipsync_failed)");
     expect(formatIncomingMonitorHint(undefined)).toBe("Выкл — смотрите оригинал");
   });
 });

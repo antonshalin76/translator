@@ -25,7 +25,9 @@ def select_region_json() -> dict[str, object]:
     )
     win = "Select Monitor Region (Enter=OK, Esc=Cancel)"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-    rx, ry, rw, rh = cv2.selectROI(win, preview, showCrosshair=True, fromCenter=False)
+    rx, ry, rw, rh = cv2.selectROI(
+        win, preview, showCrosshair=True, fromCenter=False, printNotice=False
+    )
     cv2.destroyAllWindows()
 
     if rw < 32 or rh < 32:

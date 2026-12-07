@@ -200,134 +200,139 @@ def run_worker(socket_path: str, token_file: str) -> int:
     ipc = VideoIpcClient(socket_path=socket_path, token_path=token_file, pcm_buffer=None)
     ipc.start()
 
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and not ipc.state().monitor_enabled and not stop_event.is_set():
-        time.sleep(0.02)
-
-    frame_buffer = FrameRingBuffer(max_frames=240)
-    pipeline = MonitorPipeline(
-        frame_buffer=frame_buffer,
-        delay_clock=SlewedDelayClock(max_slew_ms_per_sec=250.0, max_delay_ms=6000.0, initial_ms=1200.0),
-    )
-
+    cap_thread: threading.Thread | None = None
     v4l2_error = threading.Event()
     capture_failed = threading.Event()
-
-    def capture_loop() -> None:
-        sct = None
-        v4l2_cap: cv2.VideoCapture | None = None
-        active_raw: str | None = None
-        cached_auto_source: str | None = None
-        last_auto_probe = 0.0
-        last_v4l2_retry = 0.0
-        spec: MonitorSourceSpec | None = None
-        cached_geom: tuple[int, int, int, int] | None = None
-        last_geom_check = 0.0
-
-        try:
-            import mss
-
-            sct = mss.mss()
-            while not stop_event.is_set():
-                loop_t0 = time.monotonic()
-                explicit = ipc.state().monitor_source
-                if explicit:
-                    raw = explicit
-                    cached_auto_source = None
-                else:
-                    if cached_auto_source is None or (loop_t0 - last_auto_probe) >= 1.0 and spec is not None and spec.kind == "x11" and cached_geom is None:
-                        cached_auto_source = _auto_detect_default_source()
-                        last_auto_probe = loop_t0
-                    raw = cached_auto_source
-
-                if raw != active_raw:
-                    active_raw = raw
-                    frame_buffer.clear()
-                    if v4l2_cap is not None:
-                        v4l2_cap.release()
-                        v4l2_cap = None
-                    try:
-                        spec = parse_monitor_source(raw)
-                    except ValueError:
-                        spec = parse_monitor_source("region:0,0,1280,720")
-                    if spec.kind == "v4l2" and spec.device is not None:
-                        v4l2_cap = _open_monitor_v4l2(spec.device)
-                        last_v4l2_retry = loop_t0
-                        if v4l2_cap.isOpened():
-                            v4l2_error.clear()
-                        else:
-                            v4l2_error.set()
-                            ipc.send_telemetry(
-                                worker="monitor",
-                                state="error",
-                                error_code="monitor_v4l2_open_failed",
-                            )
-                    else:
-                        v4l2_error.clear()
-                    cached_geom = None
-                    last_geom_check = 0.0
-
-                assert spec is not None
-                frame_bgr: np.ndarray | None = None
-                if spec.kind == "v4l2" and v4l2_cap is not None:
-                    if not v4l2_cap.isOpened():
-                        now_m = time.monotonic()
-                        if spec.device is not None and (now_m - last_v4l2_retry) >= 1.0:
-                            last_v4l2_retry = now_m
-                            v4l2_cap.release()
-                            v4l2_cap = _open_monitor_v4l2(spec.device)
-                            if v4l2_cap.isOpened():
-                                v4l2_error.clear()
-                        time.sleep(0.05)
-                        continue
-                    ok, cap_frame = v4l2_cap.read()
-                    if ok and cap_frame is not None:
-                        frame_bgr = cap_frame
-                else:
-                    if spec.kind == "x11" and spec.window_id is not None:
-                        now_m = time.monotonic()
-                        if cached_geom is None or (now_m - last_geom_check) >= 0.5:
-                            geom = query_x11_window_geometry(spec.window_id)
-                            cached_geom = geom
-                            last_geom_check = now_m
-                            if geom is None and not explicit:
-                                cached_auto_source = None
-                        region = cached_geom
-                    else:
-                        region = spec.region
-
-                    if region is not None:
-                        bounds = sct.monitors[0]
-                        mon = clip_capture_region(region, bounds)
-                        if mon is not None:
-                            try:
-                                raw_bgra = np.asarray(sct.grab(mon), dtype=np.uint8)
-                                frame_bgr = raw_bgra[:, :, :3].copy()
-                            except Exception:
-                                frame_bgr = None
-
-                if frame_bgr is not None:
-                    frame_buffer.push(time.monotonic_ns(), frame_bgr)
-                elapsed = time.monotonic() - loop_t0
-                sleep_s = (1.0 / 30.0) - elapsed
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-        except Exception:
-            capture_failed.set()
-            ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_capture_failed")
-        finally:
-            if v4l2_cap is not None:
-                v4l2_cap.release()
-            if sct is not None:
-                sct.close()
-
-    cap_thread = threading.Thread(target=capture_loop, name="monitor-capture", daemon=True)
-    cap_thread.start()
-
     errored = False
     user_closed = False
+    window_created = False
+
     try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not ipc.state().monitor_enabled and not stop_event.is_set():
+            time.sleep(0.02)
+        if stop_event.is_set():
+            return 0
+
+        frame_buffer = FrameRingBuffer(max_frames=240)
+        pipeline = MonitorPipeline(
+            frame_buffer=frame_buffer,
+            delay_clock=SlewedDelayClock(max_slew_ms_per_sec=250.0, max_delay_ms=6000.0, initial_ms=1200.0),
+        )
+
+        def capture_loop() -> None:
+            sct = None
+            v4l2_cap: cv2.VideoCapture | None = None
+            active_raw: str | None = None
+            cached_auto_source: str | None = None
+            last_auto_probe = 0.0
+            last_v4l2_retry = 0.0
+            spec: MonitorSourceSpec | None = None
+            cached_geom: tuple[int, int, int, int] | None = None
+            last_geom_check = 0.0
+
+            try:
+                import mss
+
+                sct = mss.mss()
+                while not stop_event.is_set():
+                    loop_t0 = time.monotonic()
+                    explicit = ipc.state().monitor_source
+                    if explicit:
+                        raw = explicit
+                        cached_auto_source = None
+                    else:
+                        if cached_auto_source is None or (loop_t0 - last_auto_probe) >= 1.0 and spec is not None and spec.kind == "x11" and cached_geom is None:
+                            cached_auto_source = _auto_detect_default_source()
+                            last_auto_probe = loop_t0
+                        raw = cached_auto_source
+
+                    if raw != active_raw:
+                        active_raw = raw
+                        frame_buffer.clear()
+                        if v4l2_cap is not None:
+                            v4l2_cap.release()
+                            v4l2_cap = None
+                        try:
+                            spec = parse_monitor_source(raw)
+                        except ValueError:
+                            spec = parse_monitor_source("region:0,0,1280,720")
+                        if spec.kind == "v4l2" and spec.device is not None:
+                            v4l2_cap = _open_monitor_v4l2(spec.device)
+                            last_v4l2_retry = loop_t0
+                            if v4l2_cap.isOpened():
+                                v4l2_error.clear()
+                            else:
+                                v4l2_error.set()
+                                ipc.send_telemetry(
+                                    worker="monitor",
+                                    state="error",
+                                    error_code="monitor_v4l2_open_failed",
+                                )
+                        else:
+                            v4l2_error.clear()
+                        cached_geom = None
+                        last_geom_check = 0.0
+
+                    assert spec is not None
+                    frame_bgr: np.ndarray | None = None
+                    if spec.kind == "v4l2" and v4l2_cap is not None:
+                        if not v4l2_cap.isOpened():
+                            now_m = time.monotonic()
+                            if spec.device is not None and (now_m - last_v4l2_retry) >= 1.0:
+                                last_v4l2_retry = now_m
+                                v4l2_cap.release()
+                                v4l2_cap = _open_monitor_v4l2(spec.device)
+                                if v4l2_cap.isOpened():
+                                    v4l2_error.clear()
+                            time.sleep(0.05)
+                            continue
+                        ok, cap_frame = v4l2_cap.read()
+                        if ok and cap_frame is not None:
+                            frame_bgr = cap_frame
+                    else:
+                        if spec.kind == "x11" and spec.window_id is not None:
+                            now_m = time.monotonic()
+                            if cached_geom is None or (now_m - last_geom_check) >= 0.5:
+                                geom = query_x11_window_geometry(spec.window_id)
+                                cached_geom = geom
+                                last_geom_check = now_m
+                                if geom is None and not explicit:
+                                    cached_auto_source = None
+                            region = cached_geom
+                        else:
+                            region = spec.region
+
+                        if region is not None:
+                            bounds = sct.monitors[0]
+                            mon = clip_capture_region(region, bounds)
+                            if mon is not None:
+                                try:
+                                    raw_bgra = np.asarray(sct.grab(mon), dtype=np.uint8)
+                                    frame_bgr = raw_bgra[:, :, :3].copy()
+                                except Exception:
+                                    frame_bgr = None
+
+                    if frame_bgr is not None:
+                        frame_buffer.push(time.monotonic_ns(), frame_bgr)
+                    elapsed = time.monotonic() - loop_t0
+                    sleep_s = (1.0 / 30.0) - elapsed
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+            except Exception:
+                capture_failed.set()
+                ipc.send_telemetry(worker="monitor", state="error", error_code="monitor_capture_failed")
+            finally:
+                if v4l2_cap is not None:
+                    v4l2_cap.release()
+                if sct is not None:
+                    sct.close()
+
+        cap_thread = threading.Thread(target=capture_loop, name="monitor-capture", daemon=True)
+        cap_thread.start()
+
         cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
+        window_created = True
         cv2.resizeWindow(WINDOW_TITLE, 960, 540)
         last_tick_ns = time.monotonic_ns()
         last_tel_at = 0.0
@@ -374,11 +379,13 @@ def run_worker(socket_path: str, token_file: str) -> int:
         return 1
     finally:
         stop_event.set()
-        cap_thread.join(timeout=1.5)
-        try:
-            cv2.destroyAllWindows()
-        except Exception:
-            pass
+        if cap_thread is not None:
+            cap_thread.join(timeout=1.5)
+        if window_created:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
         if user_closed and not errored and not v4l2_error.is_set() and not capture_failed.is_set():
             ipc.send_telemetry(worker="monitor", state="stopped")
         ipc.stop()

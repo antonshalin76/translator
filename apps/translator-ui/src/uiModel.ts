@@ -492,9 +492,12 @@ export function formatOutgoingVideoHint(video: VideoState | undefined): string {
   if (!v.camera_enabled) {
     return "Translator_Camera (/dev/video42) выкл";
   }
-  const mode = v.lipsync_enabled
-    ? `Lip-Sync ~${v.microphone_delay_ms > 0 ? v.microphone_delay_ms : 1800} ms`
-    : "Passthrough (0 ms)";
+  const mode =
+    v.last_error_code === "lipsync_failed"
+      ? "Passthrough (ошибка Lip-Sync: lipsync_failed)"
+      : v.lipsync_enabled
+        ? `Lip-Sync ~${v.microphone_delay_ms > 0 ? v.microphone_delay_ms : 1800} ms`
+        : "Passthrough (0 ms)";
   const profile = v.active_fps > 0
     ? `${v.active_resolution ?? "1280x720"} @ ${v.active_fps} FPS`
     : v.camera_worker_state === "starting"
