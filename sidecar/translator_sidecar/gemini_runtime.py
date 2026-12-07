@@ -544,10 +544,38 @@ class GeminiLiveProvider:
         try:
             tts_queue.put_nowait(segment)
         except asyncio.QueueFull:
-            with contextlib.suppress(asyncio.QueueEmpty):
-                tts_queue.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                tts_queue.put_nowait(segment)
+            items: list[_TtsSegment] = []
+            while True:
+                try:
+                    items.append(tts_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            items.append(segment)
+            compacted: list[_TtsSegment] = []
+            for item in items:
+                if (
+                    compacted
+                    and compacted[-1].stream_id == item.stream_id
+                    and compacted[-1].utterance_id == item.utterance_id
+                ):
+                    merged = coalesce_tts_text(
+                        compacted[-1].text,
+                        item.text,
+                        max_chars=self._config.voice_clone_max_coalesced_chars,
+                    )
+                    if merged is not None:
+                        compacted[-1] = _TtsSegment(
+                            text=merged,
+                            stream_id=item.stream_id,
+                            utterance_id=item.utterance_id,
+                        )
+                        continue
+                compacted.append(item)
+            if tts_queue.maxsize > 0 and len(compacted) > tts_queue.maxsize:
+                compacted = compacted[-tts_queue.maxsize :]
+            for item in compacted:
+                with contextlib.suppress(asyncio.QueueFull):
+                    tts_queue.put_nowait(item)
 
     @staticmethod
     def _raise_if_tts_failed(session: _GeminiSession) -> None:
