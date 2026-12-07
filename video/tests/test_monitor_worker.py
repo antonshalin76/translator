@@ -193,7 +193,14 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
             ),
             mock.patch.object(region_picker.cv2, "namedWindow") as named_window,
             mock.patch.object(region_picker.cv2, "imshow") as imshow,
+            mock.patch.object(region_picker.cv2, "moveWindow") as move_window,
+            mock.patch.object(region_picker.cv2, "resizeWindow") as resize_window,
             mock.patch.object(region_picker.cv2, "setWindowProperty") as set_prop,
+            mock.patch.object(
+                region_picker.cv2,
+                "getWindowImageRect",
+                side_effect=[(66, 77, 400, 263), (0, 0, 1920, 1080)],
+            ),
             mock.patch.object(region_picker.cv2, "destroyAllWindows"),
             mock.patch.object(region_picker.cv2, "waitKey"),
             mock.patch.object(region_picker.cv2, "selectROI", return_value=(200, 180, 500, 300)) as select_roi,
@@ -204,7 +211,9 @@ class MonitorWorkerAndRegionPickerTests(unittest.TestCase):
 
         named_window.assert_called_once()
         imshow.assert_called_once()
-        set_prop.assert_called_once()
+        move_window.assert_called_once_with("Select Monitor Region", 0, 0)
+        resize_window.assert_called_once_with("Select Monitor Region", 1920, 1080)
+        self.assertEqual(set_prop.call_count, 2)
         call_names = [call[0] for call in manager.mock_calls]
         self.assertLess(call_names.index("imshow"), call_names.index("setWindowProperty"))
         self.assertEqual(select_roi.call_args.kwargs.get("printNotice"), False)

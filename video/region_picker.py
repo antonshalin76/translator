@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import cv2
 
@@ -28,11 +29,20 @@ def select_region_json() -> dict[str, object]:
     )
 
     win = "Select Monitor Region"
+    height, width = preview.shape[:2]
     cv2.namedWindow(win, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
     cv2.imshow(win, preview)
-    cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-    for _ in range(10):
-        cv2.waitKey(25)
+    cv2.waitKey(50)
+    cv2.moveWindow(win, 0, 0)
+    cv2.resizeWindow(win, width, height)
+    deadline = time.monotonic() + 3.0
+    while True:
+        # Mutter may drop a fullscreen request sent before the window is mapped; retry until applied.
+        cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        cv2.waitKey(50)
+        _, _, shown_w, shown_h = cv2.getWindowImageRect(win)
+        if (shown_w >= width and shown_h >= height) or time.monotonic() >= deadline:
+            break
     rx, ry, rw, rh = cv2.selectROI(
         win, preview, showCrosshair=True, fromCenter=False, printNotice=False
     )
