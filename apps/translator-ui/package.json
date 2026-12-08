@@ -1,7 +1,7 @@
 {
   "name": "translator-ui",
   "private": true,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Tauri control UI for the local full-duplex Translator desktop service.",
   "author": "Anton Shalin <anton.shalin@gmail.com>",
   "license": "MIT",

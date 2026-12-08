@@ -1,6 +1,6 @@
 [project]
 name = "translator-tts"
-version = "0.2.3"
+version = "0.2.4"
 description = "Isolated local GPU voice-cloning worker (Qwen3-TTS 1.7B via faster-qwen3-tts)"
 requires-python = ">=3.12,<3.13"
 dependencies = [

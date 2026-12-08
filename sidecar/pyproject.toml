@@ -1,6 +1,6 @@
 [project]
 name = "translator-sidecar"
-version = "0.2.3"
+version = "0.2.4"
 authors = [
     { name = "Anton Shalin", email = "anton.shalin@gmail.com" },
 ]
