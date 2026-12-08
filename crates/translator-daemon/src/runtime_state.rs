@@ -145,6 +145,10 @@ impl RuntimeSnapshot {
             .is_some_and(|direction| direction.enabled)
     }
 
+    pub fn speaker_translation_active(&self) -> bool {
+        self.translation_running && self.direction_enabled(AudioDirection::Speaker)
+    }
+
     pub fn is_voice_clone_model_available(&self, model: &VoiceCloneTtsModel) -> bool {
         if model.is_local() {
             self.voice_clone.local_ready()
@@ -165,7 +169,7 @@ impl RuntimeSnapshot {
                 (100, 0)
             };
         let (speaker_original_percent, speaker_translation_percent) =
-            if self.translation_running && self.direction_enabled(AudioDirection::Speaker) {
+            if self.speaker_translation_active() {
                 (
                     self.audio_mix.speaker_original_percent,
                     self.audio_mix.speaker_translation_percent,

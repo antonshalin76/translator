@@ -119,7 +119,14 @@ pub trait ManualRouteController: Send + Sync {
 
     fn refresh_original_loopbacks(&self, _store: &RuntimeStore) {}
 
-    fn reset_speaker_original_loopback(&self, _store: &RuntimeStore) {}
+    fn reset_speaker_original_loopback(&self, store: &RuntimeStore) {
+        self.refresh_original_loopbacks(store);
+    }
+
+    fn refresh_audio_state_and_reset_speaker_loopback(&self, store: &RuntimeStore) {
+        self.refresh_audio_state(store);
+        self.reset_speaker_original_loopback(store);
+    }
 
     fn restore(&self) -> Result<(), RoutingSafeError> {
         Ok(())
@@ -392,7 +399,7 @@ async fn start_translation(State(state): State<ApiState>) -> axum::response::Res
     };
     match tokio::task::spawn_blocking(move || controller.start(snapshot)).await {
         Ok(Ok(())) => {
-            sync_effective_audio_mix(manual_routes, audio_mix, state.store.clone()).await;
+            sync_effective_audio_mix(manual_routes, audio_mix, state.store.clone(), false).await;
             Json(state.store.snapshot()).into_response()
         }
         Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
@@ -413,6 +420,7 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
         .into_response();
     };
     let _guard = state.translation_op.lock().await;
+    let was_speaker_active = state.store.snapshot().speaker_translation_active();
     match tokio::task::spawn_blocking(move || controller.stop()).await {
         Ok(Ok(())) => {
             let manual_routes = state.manual_routes.clone();
@@ -420,8 +428,11 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
             let store = state.store.clone();
             if tokio::task::spawn_blocking(move || {
                 if let Some(manual_routes) = manual_routes {
-                    manual_routes.refresh_audio_state(&store);
-                    manual_routes.reset_speaker_original_loopback(&store);
+                    if was_speaker_active {
+                        manual_routes.refresh_audio_state_and_reset_speaker_loopback(&store);
+                    } else {
+                        manual_routes.refresh_audio_state(&store);
+                    }
                 }
                 if let Some(audio_mix) = audio_mix
                     && let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix())
@@ -448,9 +459,7 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
                 if manual_routes.is_some() || audio_mix.is_some() {
                     let result = tokio::task::spawn_blocking(move || {
                         if let Some(routes) = manual_routes {
-                            routes.refresh_audio_state(&store);
-                            routes.reset_speaker_original_loopback(&store);
-                            routes.refresh_original_loopbacks(&store);
+                            routes.refresh_audio_state_and_reset_speaker_loopback(&store);
                         }
                         if let Some(audio_mix) = audio_mix
                             && let Err(error) =
@@ -548,13 +557,18 @@ async fn sync_effective_audio_mix(
     manual_routes: Option<Arc<dyn ManualRouteController>>,
     audio_mix: Option<Arc<dyn AudioMixController>>,
     store: RuntimeStore,
+    reset_speaker_loopback: bool,
 ) {
     if manual_routes.is_none() && audio_mix.is_none() {
         return;
     }
     let result = tokio::task::spawn_blocking(move || {
         if let Some(manual_routes) = manual_routes {
-            manual_routes.refresh_original_loopbacks(&store);
+            if reset_speaker_loopback {
+                manual_routes.reset_speaker_original_loopback(&store);
+            } else {
+                manual_routes.refresh_original_loopbacks(&store);
+            }
         }
         if let Some(audio_mix) = audio_mix
             && let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix())
@@ -576,7 +590,9 @@ async fn patch_direction(
     Json(patch): Json<DirectionPatch>,
 ) -> axum::response::Response {
     let _guard = state.translation_op.lock().await;
-    let was_running = state.store.snapshot().translation_running;
+    let snapshot_before = state.store.snapshot();
+    let was_running = snapshot_before.translation_running;
+    let was_speaker_active = snapshot_before.speaker_translation_active();
     if let Err(error) = state.store.set_direction(patch) {
         return mutation_error_response(error);
     }
@@ -601,7 +617,15 @@ async fn patch_direction(
             ));
         }
     }
-    sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone()).await;
+    let reset_speaker_loopback =
+        was_speaker_active && !state.store.snapshot().speaker_translation_active();
+    sync_effective_audio_mix(
+        state.manual_routes,
+        state.audio_mix,
+        state.store.clone(),
+        reset_speaker_loopback,
+    )
+    .await;
     if let Some(problem) = reconfigure_error {
         return problem.into_response();
     }
@@ -849,8 +873,13 @@ async fn manual_route_override(
     match result {
         Ok(Ok(routes)) => {
             state.store.set_routes(routes);
-            sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
-                .await;
+            sync_effective_audio_mix(
+                state.manual_routes,
+                state.audio_mix,
+                state.store.clone(),
+                false,
+            )
+            .await;
             Json(state.store.snapshot()).into_response()
         }
         Ok(Err(error)) => {

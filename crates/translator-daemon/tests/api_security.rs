@@ -3130,7 +3130,7 @@ async fn stop_translation_resets_speaker_loopback_and_manual_route_syncs_loopbac
     assert_eq!(manual_routes.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(audio_mix.applies.load(Ordering::SeqCst), 1);
 
-    // Start then stop: stop must recycle/reset speaker loopback.
+    // Start then disable Speaker direction while running: disabling Speaker must recycle speaker loopback.
     let started = router
         .clone()
         .oneshot(request(
@@ -3143,6 +3143,57 @@ async fn stop_translation_resets_speaker_loopback_and_manual_route_syncs_loopbac
         .unwrap();
     assert_eq!(started.status(), StatusCode::OK);
 
+    let speaker_disabled = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"speaker","enabled":false}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(speaker_disabled.status(), StatusCode::OK);
+    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 1);
+
+    // Stopping while Speaker is already disabled does not trigger an extra speaker reset.
+    let stopped_with_speaker_off = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/stop",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stopped_with_speaker_off.status(), StatusCode::OK);
+    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 1);
+
+    // Re-enable Speaker, start, then stop: stop must recycle/reset speaker loopback.
+    let speaker_enabled = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(r#"{"direction_id":"speaker","enabled":true}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(speaker_enabled.status(), StatusCode::OK);
+    let restarted = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/start",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(restarted.status(), StatusCode::OK);
+
     let stopped = router
         .clone()
         .oneshot(request(
@@ -3154,7 +3205,7 @@ async fn stop_translation_resets_speaker_loopback_and_manual_route_syncs_loopbac
         .await
         .unwrap();
     assert_eq!(stopped.status(), StatusCode::OK);
-    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 1);
+    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 2);
 
     // Calling stop again while already stopped still resets any stale speaker loopback.
     let stopped_again = router
@@ -3167,5 +3218,5 @@ async fn stop_translation_resets_speaker_loopback_and_manual_route_syncs_loopbac
         .await
         .unwrap();
     assert_eq!(stopped_again.status(), StatusCode::CONFLICT);
-    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 2);
+    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 3);
 }

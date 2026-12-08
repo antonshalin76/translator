@@ -827,16 +827,8 @@ impl PulsePcmPlayback {
     }
 
     pub async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), PulsePcmError> {
-        self.write_frame_timeout(frame, PLAYBACK_WRITE_TIMEOUT)
-            .await
-    }
-
-    pub async fn write_frame_timeout(
-        &mut self,
-        frame: &PcmFrame,
-        timeout: Duration,
-    ) -> Result<(), PulsePcmError> {
-        match tokio::time::timeout(timeout, self.input.write_all(frame.pcm())).await {
+        match tokio::time::timeout(PLAYBACK_WRITE_TIMEOUT, self.input.write_all(frame.pcm())).await
+        {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => {
                 let _ = stop_child(&mut self.child).await;
