@@ -19,6 +19,8 @@ const VIDEO_SOURCES_TIMEOUT: Duration = Duration::from_secs(3);
 const VIDEO_PICK_REGION_TIMEOUT: Duration = Duration::from_secs(65);
 const TRANSLATION_START_TIMEOUT: Duration = Duration::from_secs(135);
 const TRANSLATION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const VOICE_CLONE_RECORD_TIMEOUT: Duration = Duration::from_secs(15);
+const VOICE_CLONE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const TRAY_ID: &str = "translator-control";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,7 @@ enum HttpMethod {
     Get,
     Post,
     Patch,
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,9 @@ enum DaemonCommand {
     VideoSources,
     PickMonitorRegion,
     ManualRouteOverride,
+    RecordVoiceReference,
+    UploadVoiceReference,
+    DeleteVoiceReference,
     RoundTripStatus,
     StartRoundTrip,
     StopRoundTrip,
@@ -97,6 +103,9 @@ fn main() {
             translator_video_sources,
             translator_pick_monitor_region,
             translator_select_route,
+            translator_record_voice_reference,
+            translator_upload_voice_reference,
+            translator_delete_voice_reference,
             translator_round_trip_status,
             translator_start_round_trip,
             translator_stop_round_trip,
@@ -238,6 +247,43 @@ async fn translator_select_route(app: AppHandle, stream_id: u32) -> Result<Value
             DaemonCommand::ManualRouteOverride,
             Some(json!({ "stream_id": stream_id })),
         )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn translator_record_voice_reference(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(&app, DaemonCommand::RecordVoiceReference, None)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn translator_upload_voice_reference(
+    app: AppHandle,
+    wav_base64: String,
+    ref_text: Option<String>,
+) -> Result<Value, UiError> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("wav_base64".to_owned(), Value::String(wav_base64));
+    if let Some(text) = ref_text {
+        payload.insert("ref_text".to_owned(), Value::String(text));
+    }
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(
+            &app,
+            DaemonCommand::UploadVoiceReference,
+            Some(Value::Object(payload)),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn translator_delete_voice_reference(app: AppHandle) -> Result<Value, UiError> {
+    run_daemon_blocking(move || {
+        daemon_request_from_webview(&app, DaemonCommand::DeleteVoiceReference, None)
     })
     .await
 }
@@ -826,6 +872,7 @@ fn daemon_request(command: DaemonCommand, body: Option<Value>) -> Result<Value, 
         HttpMethod::Get => client.get(url),
         HttpMethod::Post => client.post(url),
         HttpMethod::Patch => client.patch(url),
+        HttpMethod::Delete => client.delete(url),
     }
     .bearer_auth(token);
     let request = if let Some(body) = body {
@@ -869,6 +916,9 @@ fn daemon_endpoint(command: DaemonCommand) -> (HttpMethod, &'static str) {
         DaemonCommand::VideoSources => (HttpMethod::Get, "/v1/video/sources"),
         DaemonCommand::PickMonitorRegion => (HttpMethod::Post, "/v1/video/pick-region"),
         DaemonCommand::ManualRouteOverride => (HttpMethod::Post, "/v1/routes/manual-override"),
+        DaemonCommand::RecordVoiceReference => (HttpMethod::Post, "/v1/voice-clone/record"),
+        DaemonCommand::UploadVoiceReference => (HttpMethod::Post, "/v1/voice-clone/reference"),
+        DaemonCommand::DeleteVoiceReference => (HttpMethod::Delete, "/v1/voice-clone/reference"),
         DaemonCommand::RoundTripStatus => (HttpMethod::Get, "/v1/self-test/round-trip"),
         DaemonCommand::StartRoundTrip => (HttpMethod::Post, "/v1/self-test/round-trip/start"),
         DaemonCommand::StopRoundTrip => (HttpMethod::Post, "/v1/self-test/round-trip/stop"),
@@ -883,6 +933,8 @@ fn daemon_request_timeout(command: DaemonCommand) -> Duration {
         DaemonCommand::PatchVideo => VIDEO_PATCH_TIMEOUT,
         DaemonCommand::VideoSources => VIDEO_SOURCES_TIMEOUT,
         DaemonCommand::PickMonitorRegion => VIDEO_PICK_REGION_TIMEOUT,
+        DaemonCommand::RecordVoiceReference => VOICE_CLONE_RECORD_TIMEOUT,
+        DaemonCommand::UploadVoiceReference => VOICE_CLONE_UPLOAD_TIMEOUT,
         _ => FAST_REQUEST_TIMEOUT,
     }
 }
@@ -989,6 +1041,14 @@ fn problem_code(body: &str) -> Option<&'static str> {
         "invalid_voice_clone_tts_model" => Some("invalid_voice_clone_tts_model"),
         "invalid_voice_clone_direction" => Some("invalid_voice_clone_direction"),
         "voice_clone_unavailable" => Some("voice_clone_unavailable"),
+        "audio_operation_busy" => Some("audio_operation_busy"),
+        "microphone_unavailable" => Some("microphone_unavailable"),
+        "reference_too_quiet" => Some("reference_too_quiet"),
+        "invalid_reference_audio" => Some("invalid_reference_audio"),
+        "invalid_reference_text" => Some("invalid_reference_text"),
+        "voice_clone_record_failed" => Some("voice_clone_record_failed"),
+        "voice_clone_storage_failed" => Some("voice_clone_storage_failed"),
+        "voice_clone_controller_failed" => Some("voice_clone_controller_failed"),
         "body_too_large" => Some("body_too_large"),
         "invalid_json" => Some("invalid_json"),
         "not_found" => Some("not_found"),
@@ -1022,6 +1082,34 @@ mod tests {
         assert_eq!(
             daemon_endpoint(DaemonCommand::PatchAudioMix),
             (HttpMethod::Patch, "/v1/audio-mix")
+        );
+    }
+
+    #[test]
+    fn daemon_endpoint_maps_voice_clone_reference_commands_and_errors() {
+        assert_eq!(
+            daemon_endpoint(DaemonCommand::RecordVoiceReference),
+            (HttpMethod::Post, "/v1/voice-clone/record")
+        );
+        assert_eq!(
+            daemon_endpoint(DaemonCommand::UploadVoiceReference),
+            (HttpMethod::Post, "/v1/voice-clone/reference")
+        );
+        assert_eq!(
+            daemon_endpoint(DaemonCommand::DeleteVoiceReference),
+            (HttpMethod::Delete, "/v1/voice-clone/reference")
+        );
+        assert_eq!(
+            daemon_request_timeout(DaemonCommand::RecordVoiceReference),
+            VOICE_CLONE_RECORD_TIMEOUT
+        );
+        assert_eq!(
+            problem_code(r#"{"code":"audio_operation_busy"}"#),
+            Some("audio_operation_busy")
+        );
+        assert_eq!(
+            problem_code(r#"{"code":"reference_too_quiet"}"#),
+            Some("reference_too_quiet")
         );
     }
 

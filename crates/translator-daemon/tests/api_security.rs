@@ -2595,3 +2595,435 @@ async fn patch_video_enabling_workers_without_controller_returns_503() {
     .await;
     assert!(!store.snapshot().video.camera_enabled);
 }
+
+struct FakeVoiceRecorder {
+    result: Mutex<Result<Vec<u8>, translator_daemon::VoiceCloneReferenceError>>,
+}
+
+impl translator_daemon::ReferenceRecorder for FakeVoiceRecorder {
+    fn record_24k_mono_6s(
+        &self,
+        _source_name: &str,
+    ) -> Result<Vec<u8>, translator_daemon::VoiceCloneReferenceError> {
+        self.result.lock().unwrap().clone()
+    }
+}
+
+fn synthetic_voice_pcm_24k(seconds: usize, amplitude: i16) -> Vec<u8> {
+    let total = 24_000 * seconds;
+    let mut pcm = Vec::with_capacity(total * 2);
+    for idx in 0..total {
+        let t = idx as f64 / 24_000.0;
+        let s = (f64::from(amplitude) * (2.0 * std::f64::consts::PI * 210.0 * t).sin()).round()
+            as i16;
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    pcm
+}
+
+fn ready_mic_devices() -> translator_audio::DeviceState {
+    translator_audio::DeviceState {
+        source: translator_audio::DeviceSelectionState {
+            health: translator_audio::DeviceHealth::Available,
+            selected: Some(translator_audio::PhysicalDevice {
+                id: 1,
+                name: "alsa_input.usb-mic".to_owned(),
+                description: "USB Mic".to_owned(),
+                active_port: None,
+                active_port_type: None,
+                available: true,
+            }),
+            pinned_name: None,
+            current_default: Some("alsa_input.usb-mic".to_owned()),
+            pending_default: None,
+        },
+        sink: translator_audio::DeviceSelectionState {
+            health: translator_audio::DeviceHealth::Available,
+            selected: None,
+            pinned_name: None,
+            current_default: None,
+            pending_default: None,
+        },
+        acoustic: translator_audio::AcousticSafety {
+            mode: translator_audio::OutputMode::Headphones,
+            aec_capability: translator_audio::AecCapability::Unavailable,
+            full_duplex_allowed: true,
+            warning: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn voice_clone_record_upload_delete_and_gate_invariants() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::default();
+    store.set_local_voice_clone_state(true, false, None, None);
+    let gate = translator_daemon::AudioOperationGate::new();
+    let ref_store = translator_daemon::VoiceCloneReferenceStore::new(temp.path().join("vc"));
+    let recorder = Arc::new(FakeVoiceRecorder {
+        result: Mutex::new(Ok(synthetic_voice_pcm_24k(6, 1800))),
+    });
+    let controller = Arc::new(translator_daemon::VoiceCloneReferenceManager::with_recorder(
+        store.clone(),
+        ref_store.clone(),
+        gate.clone(),
+        recorder.clone(),
+    ));
+    let router = build_router_with_controllers(
+        store.clone(),
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            voice_clone: Some(controller),
+            ..ApiControllers::default()
+        },
+    );
+
+    // Scenario 3: missing microphone -> 503 microphone_unavailable
+    let no_mic = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/record",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        no_mic,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+        "microphone_unavailable",
+    )
+    .await;
+
+    store.set_devices(ready_mic_devices());
+
+    // Scenario 3: silent recording -> 422 reference_too_quiet
+    *recorder.result.lock().unwrap() = Ok(vec![0u8; translator_daemon::RECORD_PCM_BYTES]);
+    let quiet = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/record",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        quiet,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Unprocessable Entity",
+        "reference_too_quiet",
+    )
+    .await;
+    assert!(!store.snapshot().voice_clone.local_reference_present);
+
+    // Scenario 1: valid 6s recording succeeds and enables local availability without VOICE_ID
+    *recorder.result.lock().unwrap() = Ok(synthetic_voice_pcm_24k(6, 2000));
+    let recorded = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/record",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(recorded.status(), StatusCode::OK);
+    let body = json_body(recorded).await;
+    assert_eq!(body["voice_clone_available"], true);
+    assert_eq!(body["voice_clone"]["local_reference_present"], true);
+    assert_eq!(body["voice_clone"]["local_reference_duration_ms"], 6000);
+    assert_eq!(body["voice_clone"]["recording_active"], false);
+
+    // Scenario 5: without VOICE_ID, local model can be enabled while cloud model is rejected
+    let enable_cloud = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(
+                r#"{"direction_id":"microphone","voice_clone_enabled":true,"voice_clone_tts_model":"gemini-3.8-flash-lite-tts"}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        enable_cloud,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+        "voice_clone_unavailable",
+    )
+    .await;
+
+    let enable_local = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(
+                r#"{"direction_id":"microphone","voice_clone_enabled":true,"voice_clone_tts_model":"local-qwen3-tts-1.7b"}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(enable_local.status(), StatusCode::OK);
+    assert!(store.snapshot().directions[0].voice_clone_enabled);
+    assert_eq!(
+        store.snapshot().directions[0].voice_clone_tts_model.as_str(),
+        "local-qwen3-tts-1.7b"
+    );
+
+    // Scenario 2: while AudioOperationGate is held (e.g. translation running), record/upload/delete all fail 409
+    let lease = gate.acquire_production().unwrap();
+    let wav_large = translator_daemon::encode_mono_s16le_wav(24_000, &synthetic_voice_pcm_24k(4, 1500));
+    let upload_json = serde_json::json!({
+        "wav_base64": BASE64.encode(&wav_large),
+        "ref_text": "sample text",
+    })
+    .to_string();
+    for (method, path, payload) in [
+        (Method::POST, "/v1/voice-clone/record", Body::empty()),
+        (
+            Method::POST,
+            "/v1/voice-clone/reference",
+            Body::from(upload_json.clone()),
+        ),
+        (Method::DELETE, "/v1/voice-clone/reference", Body::empty()),
+    ] {
+        let busy = router
+            .clone()
+            .oneshot(request(method, path, Some(TOKEN), payload))
+            .await
+            .unwrap();
+        assert_problem(
+            busy,
+            StatusCode::CONFLICT,
+            "Conflict",
+            "audio_operation_busy",
+        )
+        .await;
+    }
+    drop(lease);
+
+    // Scenario 3: >64 KiB WAV upload succeeds on POST /v1/voice-clone/reference while >64 KiB standard route rejects 413
+    assert!(upload_json.len() > 64 * 1024);
+    let uploaded = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::from(upload_json),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    assert_eq!(
+        store.snapshot().voice_clone.local_reference_duration_ms,
+        Some(4000)
+    );
+    assert!(ref_store.txt_path().exists());
+
+    let oversized_standard = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(vec![b' '; 70 * 1024]),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        oversized_standard,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Payload Too Large",
+        "body_too_large",
+    )
+    .await;
+
+    let oversized_upload = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::from(vec![b'a'; translator_daemon::MAX_UPLOAD_BODY_BYTES + 1024]),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        oversized_upload,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Payload Too Large",
+        "body_too_large",
+    )
+    .await;
+
+    // Valid WAV exceeding Axum's 2 MiB DefaultBodyLimit (~2.75 MiB WAV / ~3.66 MiB JSON) must succeed 200 OK.
+    let pcm_48k_30s: Vec<u8> = (0..(48_000 * 30))
+        .flat_map(|idx| {
+            let sample = if (idx / 24) % 2 == 0 { 1500_i16 } else { -1500_i16 };
+            sample.to_le_bytes()
+        })
+        .collect();
+    let wav_over_2mib = translator_daemon::encode_mono_s16le_wav(48_000, &pcm_48k_30s);
+    assert!(wav_over_2mib.len() > 2 * 1024 * 1024);
+    assert!(wav_over_2mib.len() <= translator_daemon::MAX_UPLOAD_WAV_BYTES);
+    let upload_over_2mib_json = serde_json::json!({
+        "wav_base64": BASE64.encode(&wav_over_2mib),
+        "ref_text": "30 second sample",
+    })
+    .to_string();
+    assert!(upload_over_2mib_json.len() > 3 * 1024 * 1024);
+    assert!(upload_over_2mib_json.len() < translator_daemon::MAX_UPLOAD_BODY_BYTES);
+    let uploaded_over_2mib = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::from(upload_over_2mib_json),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(uploaded_over_2mib.status(), StatusCode::OK);
+    assert_eq!(
+        store.snapshot().voice_clone.local_reference_duration_ms,
+        Some(30_000)
+    );
+
+    // Base64 payload decoding to MAX_UPLOAD_WAV_BYTES + 1 bytes (~6.67 MiB JSON, inside 8 MiB HTTP limit)
+    // must be rejected by upload()'s 5 MiB decoded-WAV cap with 413 body_too_large.
+    let over_5mib_wav_json = serde_json::json!({
+        "wav_base64": BASE64.encode(vec![0_u8; translator_daemon::MAX_UPLOAD_WAV_BYTES + 1]),
+    })
+    .to_string();
+    assert!(over_5mib_wav_json.len() < translator_daemon::MAX_UPLOAD_BODY_BYTES);
+    let over_5mib_rejected = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::from(over_5mib_wav_json),
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        over_5mib_rejected,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Payload Too Large",
+        "body_too_large",
+    )
+    .await;
+
+    // Streaming/chunked DELETE without Content-Length > 64 KiB must fail 413 BEFORE deleting!
+    let chunked_delete_body = Body::from_stream(futures_util::stream::iter([
+        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 40 * 1024])),
+        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 40 * 1024])),
+    ]));
+    let oversized_delete = router
+        .clone()
+        .oneshot(request(
+            Method::DELETE,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            chunked_delete_body,
+        ))
+        .await
+        .unwrap();
+    assert_problem(
+        oversized_delete,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Payload Too Large",
+        "body_too_large",
+    )
+    .await;
+    assert!(store.snapshot().voice_clone.local_reference_present);
+    assert!(ref_store.wav_path().exists());
+
+    // Scenario 4 (cloud_available = false): deleting reference disables local voice_clone_enabled & preserves model
+    let deleted = router
+        .clone()
+        .oneshot(request(
+            Method::DELETE,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let snap = store.snapshot();
+    assert!(!snap.voice_clone.local_reference_present);
+    assert!(!snap.voice_clone_available);
+    assert!(!snap.directions[0].voice_clone_enabled);
+    assert_eq!(
+        snap.directions[0].voice_clone_tts_model.as_str(),
+        "local-qwen3-tts-1.7b"
+    );
+
+    // Scenario 4 (cloud_available = true): deleting reference STILL disables local voice_clone_enabled!
+    store.set_voice_clone_available(true);
+    let reupload = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::from(
+                serde_json::json!({
+                    "wav_base64": BASE64.encode(&wav_large),
+                })
+                .to_string(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reupload.status(), StatusCode::OK);
+    let reenable = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            "/v1/directions",
+            Some(TOKEN),
+            Body::from(
+                r#"{"direction_id":"microphone","voice_clone_enabled":true,"voice_clone_tts_model":"local-qwen3-tts-1.7b"}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reenable.status(), StatusCode::OK);
+    assert!(store.snapshot().directions[0].voice_clone_enabled);
+
+    let deleted_with_cloud = router
+        .oneshot(request(
+            Method::DELETE,
+            "/v1/voice-clone/reference",
+            Some(TOKEN),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted_with_cloud.status(), StatusCode::OK);
+    let snap2 = store.snapshot();
+    assert!(snap2.voice_clone.cloud_available);
+    assert!(snap2.voice_clone_available);
+    assert!(!snap2.voice_clone.local_reference_present);
+    assert!(!snap2.directions[0].voice_clone_enabled);
+    assert_eq!(
+        snap2.directions[0].voice_clone_tts_model.as_str(),
+        "local-qwen3-tts-1.7b"
+    );
+}

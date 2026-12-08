@@ -1,0 +1,480 @@
+"""Isolated GPU voice-clone TTS worker for Qwen3-TTS 1.7B via faster-qwen3-tts.
+
+Protocol:
+  - stdin:  NDJSON commands:
+      {"op": "init", "ref_wav": "...", "ref_text": ""}
+      {"op": "synthesize", "id": 1, "text": "...", "language": "en", "ref_wav": "...", "ref_text": ""}
+      {"op": "shutdown"}
+  - stdout: binary frames: <B kind><I req_id><I payload_len><payload bytes>
+      kind=1 (READY):     JSON {"model_id", "sample_rate_hz", "load_ms", "warmup_ms"}
+      kind=2 (PCM_CHUNK): raw 24 kHz mono s16le PCM bytes
+      kind=3 (DONE):      JSON {"chunks", "ttfa_ms", "total_ms"}
+      kind=4 (ERROR):     JSON {"code", "message"}
+
+All library stdout output is redirected to stderr before heavy imports so the
+binary frame stream on stdout can never be corrupted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import stat
+import struct
+import sys
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, BinaryIO, Protocol, TextIO
+
+import numpy as np
+
+FRAME_HEADER = struct.Struct("<BII")
+KIND_READY = 1
+KIND_PCM_CHUNK = 2
+KIND_DONE = 3
+KIND_ERROR = 4
+
+TARGET_SAMPLE_RATE_HZ = 24_000
+DEFAULT_CHUNK_SIZE = 4
+DEFAULT_MAX_NEW_TOKENS = 400
+DEFAULT_MAX_SEQ_LEN = 2048
+
+MODEL_ID_TO_HF_REPO: dict[str, str] = {
+    "local-qwen3-tts-1.7b": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+}
+
+BCP47_TO_QWEN_LANGUAGE: dict[str, str] = {
+    "en": "English",
+    "ru": "Russian",
+    "de": "German",
+    "es": "Spanish",
+    "fr": "French",
+    "it": "Italian",
+    "pt-BR": "Portuguese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh-Hans": "Chinese",
+}
+
+
+class StreamingVoiceCloneModel(Protocol):
+    def generate_voice_clone_streaming(
+        self,
+        *,
+        text: str,
+        language: str,
+        ref_audio: str,
+        ref_text: str,
+        xvec_only: bool,
+        chunk_size: int,
+        max_new_tokens: int,
+    ) -> Iterator[tuple[np.ndarray, int, dict[str, Any]]]: ...
+
+
+def encode_frame(kind: int, req_id: int, payload: bytes) -> bytes:
+    return FRAME_HEADER.pack(kind, req_id, len(payload)) + payload
+
+
+def write_frame(stream: BinaryIO, kind: int, req_id: int, payload: bytes) -> None:
+    stream.write(encode_frame(kind, req_id, payload))
+    stream.flush()
+
+
+def write_json_frame(stream: BinaryIO, kind: int, req_id: int, data: dict[str, Any]) -> None:
+    write_frame(stream, kind, req_id, json.dumps(data, separators=(",", ":")).encode("utf-8"))
+
+
+def resolve_qwen_language(language: str) -> str:
+    if language in BCP47_TO_QWEN_LANGUAGE:
+        return BCP47_TO_QWEN_LANGUAGE[language]
+    if language in BCP47_TO_QWEN_LANGUAGE.values():
+        return language
+    raise ValueError(f"unsupported_language:{language}")
+
+
+def float_audio_to_pcm24k_s16le(audio: Any, sample_rate: int) -> bytes:
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return b""
+    if arr.ndim == 2:
+        # Collapse channels to mono regardless of (samples, ch) or (ch, samples).
+        if arr.shape[0] <= 2 and arr.shape[1] > arr.shape[0]:
+            arr = arr.mean(axis=0, dtype=np.float32)
+        else:
+            arr = arr.mean(axis=1, dtype=np.float32)
+    elif arr.ndim > 2:
+        arr = arr.reshape(-1)
+    if sample_rate <= 0:
+        raise ValueError("invalid_sample_rate")
+    if sample_rate != TARGET_SAMPLE_RATE_HZ and arr.size > 1:
+        target_len = max(1, int(round(arr.size * (TARGET_SAMPLE_RATE_HZ / float(sample_rate)))))
+        src_x = np.linspace(0.0, 1.0, num=arr.size, endpoint=False, dtype=np.float64)
+        dst_x = np.linspace(0.0, 1.0, num=target_len, endpoint=False, dtype=np.float64)
+        arr = np.interp(dst_x, src_x, arr.astype(np.float64)).astype(np.float32)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    clipped = np.clip(arr, -1.0, 1.0)
+    pcm = np.round(clipped * 32767.0).astype("<i2")
+    return pcm.tobytes()
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name == "OutOfMemoryError":
+        return True
+    msg = str(exc).lower()
+    return "cuda out of memory" in msg or "out of memory" in msg
+
+
+def _is_cache_miss_error(exc: BaseException) -> bool:
+    hf_cache_miss_types: tuple[type[BaseException], ...] = ()
+    try:
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        hf_cache_miss_types = (LocalEntryNotFoundError,)
+    except Exception:
+        hf_cache_miss_types = ()
+
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    matched_cache_miss = False
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if _is_cuda_oom(cur):
+            return False
+        if hf_cache_miss_types and isinstance(cur, hf_cache_miss_types):
+            matched_cache_miss = True
+        elif isinstance(cur, OSError):
+            msg = str(cur).lower()
+            has_hf_origin = any(
+                origin in msg
+                for origin in (
+                    "huggingface.co",
+                    "hf.co",
+                    "huggingface_hub",
+                    "transformers/installation#offline-mode",
+                )
+            )
+            has_cache_miss_detail = any(
+                marker in msg
+                for marker in (
+                    "cannot find the requested files in the disk cache",
+                    "cannot find an appropriate cached snapshot folder",
+                    "couldn't find them in the cached files",
+                )
+            )
+            if has_hf_origin and has_cache_miss_detail:
+                matched_cache_miss = True
+        cur = (
+            cur.__cause__
+            if cur.__cause__ is not None
+            else (None if cur.__suppress_context__ else cur.__context__)
+        )
+    return matched_cache_miss
+
+
+def _clear_cuda_cache() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _is_safe_regular_ref_file(ref_wav: str) -> bool:
+    if not ref_wav:
+        return False
+    p = Path(ref_wav)
+    try:
+        parent_stat = p.parent.lstat()
+        file_stat = p.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(parent_stat.st_mode) and stat.S_ISREG(file_stat.st_mode) and file_stat.st_size > 0
+
+
+def run_worker_loop(
+    stdin: TextIO,
+    protocol_out: BinaryIO,
+    model: StreamingVoiceCloneModel,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    on_oom: Any = _clear_cuda_cache,
+) -> None:
+    for raw_line in stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except json.JSONDecodeError:
+            write_json_frame(
+                protocol_out,
+                KIND_ERROR,
+                0,
+                {"code": "invalid_command", "message": "Invalid JSON command"},
+            )
+            continue
+        if not isinstance(cmd, dict):
+            write_json_frame(
+                protocol_out,
+                KIND_ERROR,
+                0,
+                {"code": "invalid_command", "message": "Command must be a JSON object"},
+            )
+            continue
+
+        op = cmd.get("op")
+        if op == "shutdown":
+            return
+        if op != "synthesize":
+            write_json_frame(
+                protocol_out,
+                KIND_ERROR,
+                int(cmd.get("id") or 0),
+                {"code": "unknown_op", "message": f"Unknown op: {op}"},
+            )
+            continue
+
+        req_id = int(cmd.get("id") or 0)
+        text = str(cmd.get("text") or "").strip()
+        language = str(cmd.get("language") or "en")
+        ref_wav = str(cmd.get("ref_wav") or "")
+        ref_text = str(cmd.get("ref_text") or "").strip()
+        req_chunk_size = int(cmd.get("chunk_size") or chunk_size)
+
+        if not text:
+            write_json_frame(
+                protocol_out,
+                KIND_DONE,
+                req_id,
+                {"chunks": 0, "ttfa_ms": 0.0, "total_ms": 0.0},
+            )
+            continue
+        if not _is_safe_regular_ref_file(ref_wav):
+            write_json_frame(
+                protocol_out,
+                KIND_ERROR,
+                req_id,
+                {"code": "missing_reference_audio", "message": "Reference WAV not found"},
+            )
+            continue
+        try:
+            qwen_lang = resolve_qwen_language(language)
+        except ValueError:
+            write_json_frame(
+                protocol_out,
+                KIND_ERROR,
+                req_id,
+                {"code": "unsupported_language", "message": "Unsupported target language"},
+            )
+            continue
+
+        xvec_only = not bool(ref_text)
+        t_start = time.perf_counter()
+        ttfa_ms: float | None = None
+        chunks_emitted = 0
+        try:
+            for audio_chunk, sr, _timing in model.generate_voice_clone_streaming(
+                text=text,
+                language=qwen_lang,
+                ref_audio=ref_wav,
+                ref_text=ref_text,
+                xvec_only=xvec_only,
+                chunk_size=max(1, req_chunk_size),
+                max_new_tokens=max_new_tokens,
+            ):
+                pcm = float_audio_to_pcm24k_s16le(audio_chunk, int(sr))
+                if not pcm:
+                    continue
+                if ttfa_ms is None:
+                    ttfa_ms = (time.perf_counter() - t_start) * 1000.0
+                write_frame(protocol_out, KIND_PCM_CHUNK, req_id, pcm)
+                chunks_emitted += 1
+            if chunks_emitted == 0:
+                write_json_frame(
+                    protocol_out,
+                    KIND_ERROR,
+                    req_id,
+                    {"code": "empty_audio", "message": "Synthesis produced no PCM audio"},
+                )
+                continue
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            write_json_frame(
+                protocol_out,
+                KIND_DONE,
+                req_id,
+                {
+                    "chunks": chunks_emitted,
+                    "ttfa_ms": round(ttfa_ms or total_ms, 2),
+                    "total_ms": round(total_ms, 2),
+                },
+            )
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                on_oom()
+                write_json_frame(
+                    protocol_out,
+                    KIND_ERROR,
+                    req_id,
+                    {"code": "cuda_oom", "message": "CUDA out of memory during synthesis"},
+                )
+            else:
+                write_json_frame(
+                    protocol_out,
+                    KIND_ERROR,
+                    req_id,
+                    {"code": "synthesis_failed", "message": type(exc).__name__},
+                )
+
+
+def _isolate_protocol_stdout() -> BinaryIO:
+    """Duplicate fd 1 for binary frames and redirect stdout (fd 1) to stderr (fd 2)."""
+    sys.stdout.flush()
+    protocol_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return io.BufferedWriter(os.fdopen(protocol_fd, "wb", buffering=0))
+
+
+def _load_and_warmup_model(
+    model_id: str,
+    cache_dir: str | None,
+    ref_wav: str | None,
+    ref_text: str,
+    chunk_size: int,
+) -> tuple[Any, float, float]:
+    hf_repo = MODEL_ID_TO_HF_REPO.get(model_id)
+    if hf_repo is None:
+        raise ValueError(f"unsupported_model:{model_id}")
+
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        os.environ["HF_HOME"] = cache_dir
+        os.environ["HUGGINGFACE_HUB_CACHE"] = cache_dir
+
+    import torch
+    from faster_qwen3_tts import FasterQwen3TTS
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("cuda_unavailable")
+
+    t0 = time.perf_counter()
+    try:
+        model = FasterQwen3TTS.from_pretrained(
+            hf_repo,
+            device="cuda",
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            max_seq_len=DEFAULT_MAX_SEQ_LEN,
+            cache_dir=cache_dir,
+            local_files_only=True,
+        )
+    except Exception as exc:
+        if not _is_cache_miss_error(exc):
+            raise
+        model = FasterQwen3TTS.from_pretrained(
+            hf_repo,
+            device="cuda",
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            max_seq_len=DEFAULT_MAX_SEQ_LEN,
+            cache_dir=cache_dir,
+            local_files_only=False,
+        )
+    load_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    model.warmup(prefill_len=100)
+    # Pre-extract and cache the reference speaker embedding so the very first live
+    # utterance runs at warm ~153 ms TTFA instead of cold ~714 ms.
+    if ref_wav and _is_safe_regular_ref_file(ref_wav):
+        xvec_only = not bool(ref_text.strip())
+        for _chunk in model.generate_voice_clone_streaming(
+            text="Hello.",
+            language="English",
+            ref_audio=ref_wav,
+            ref_text=ref_text.strip(),
+            xvec_only=xvec_only,
+            chunk_size=max(1, chunk_size),
+            max_new_tokens=8,
+        ):
+            break
+    warmup_ms = (time.perf_counter() - t1) * 1000.0
+    return model, load_ms, warmup_ms
+
+
+def _read_init_command(stdin: TextIO) -> tuple[str | None, str] | None:
+    """Read initial private warmup reference configuration from stdin before model warmup."""
+    for raw_line in stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        cmd = json.loads(line)
+        if not isinstance(cmd, dict):
+            raise ValueError("invalid_init_command")
+        op = cmd.get("op")
+        if op == "shutdown":
+            return None
+        if op != "init":
+            raise ValueError("invalid_init_command")
+        ref_wav = str(cmd.get("ref_wav") or "").strip() or None
+        ref_text = str(cmd.get("ref_text") or "")
+        return ref_wav, ref_text
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Translator local Qwen3-TTS 1.7B GPU worker")
+    parser.add_argument("--model-id", default="local-qwen3-tts-1.7b")
+    parser.add_argument("--cache-dir", default=None)
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
+    args = parser.parse_args(argv)
+
+    protocol_out = _isolate_protocol_stdout()
+    try:
+        init_cfg = _read_init_command(sys.stdin)
+        if init_cfg is None:
+            return 0
+        ref_wav, ref_text = init_cfg
+        model, load_ms, warmup_ms = _load_and_warmup_model(
+            model_id=args.model_id,
+            cache_dir=args.cache_dir,
+            ref_wav=ref_wav,
+            ref_text=ref_text,
+            chunk_size=args.chunk_size,
+        )
+    except Exception as exc:
+        code = "cuda_oom" if _is_cuda_oom(exc) else "worker_init_failed"
+        if code == "cuda_oom":
+            _clear_cuda_cache()
+        write_json_frame(
+            protocol_out,
+            KIND_ERROR,
+            0,
+            {"code": code, "message": str(exc) or type(exc).__name__},
+        )
+        return 1
+
+    write_json_frame(
+        protocol_out,
+        KIND_READY,
+        0,
+        {
+            "model_id": args.model_id,
+            "sample_rate_hz": TARGET_SAMPLE_RATE_HZ,
+            "load_ms": round(load_ms, 2),
+            "warmup_ms": round(warmup_ms, 2),
+        },
+    )
+    run_worker_loop(sys.stdin, protocol_out, model, chunk_size=args.chunk_size)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

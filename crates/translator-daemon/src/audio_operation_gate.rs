@@ -8,6 +8,7 @@ pub enum AudioOperationState {
     Idle,
     Production,
     HumanRoundTrip { session_id: Uuid },
+    VoiceCloneReference,
     Stopping,
 }
 
@@ -59,6 +60,12 @@ impl AudioOperationGate {
 
     pub fn acquire_manual(&self) -> Result<AudioOperationLease, AudioOperationAdmissionError> {
         self.acquire(AudioOperationState::Production)
+    }
+
+    pub fn acquire_voice_clone_reference(
+        &self,
+    ) -> Result<AudioOperationLease, AudioOperationAdmissionError> {
+        self.acquire(AudioOperationState::VoiceCloneReference)
     }
 
     pub fn begin_stopping(&self) {

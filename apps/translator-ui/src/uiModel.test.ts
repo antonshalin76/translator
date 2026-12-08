@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   BusyTracker,
   DEFAULT_GEMINI_MODEL_ID,
+  LOCAL_QWEN3_TTS_1_7B_MODEL,
   SUPPORTED_TARGET_LANGUAGES,
   SUPPORTED_VOICE_CLONE_TTS_MODELS,
   SnapshotGuard,
@@ -18,8 +19,14 @@ import {
   formatIncomingMonitorHint,
   formatOutgoingVideoHint,
   formatProviderHealth,
+  formatVoiceCloneHint,
+  isLocalVoiceCloneModel,
+  isVoiceCloneModelAvailable,
   lifecycleEventClearsDebugText,
   roundTripControlState,
+  voiceCloneDeleteIntent,
+  voiceCloneRecordIntent,
+  voiceCloneUploadIntent,
   videoCameraDeviceIntent,
   videoCameraToggleIntent,
   videoClearMonitorRegionIntent,
@@ -274,7 +281,164 @@ describe("direction controls", () => {
     expect(SUPPORTED_VOICE_CLONE_TTS_MODELS.map(([id]) => id)).toEqual([
       "gemini-3.8-flash-lite-tts",
       "gemini-3.8-flash-tts",
+      LOCAL_QWEN3_TTS_1_7B_MODEL,
     ]);
+    expect(isLocalVoiceCloneModel(LOCAL_QWEN3_TTS_1_7B_MODEL)).toBe(true);
+    expect(isLocalVoiceCloneModel("gemini-3.8-flash-lite-tts")).toBe(false);
+    expect(voiceCloneRecordIntent()).toEqual({
+      command: "translator_record_voice_reference",
+      args: {},
+    });
+    expect(voiceCloneUploadIntent("AAAA")).toEqual({
+      command: "translator_upload_voice_reference",
+      args: { wavBase64: "AAAA" },
+    });
+    expect(voiceCloneDeleteIntent()).toEqual({
+      command: "translator_delete_voice_reference",
+      args: {},
+    });
+  });
+
+  test("local voice clone availability and unsupported language hints match A3 contract", () => {
+    const localOnlySnap: RuntimeSnapshot = {
+      ...baseSnapshot,
+      voice_clone_available: true,
+      voice_clone: {
+        cloud_available: false,
+        local_runtime_available: true,
+        local_reference_present: true,
+        local_reference_duration_ms: 6000,
+        recording_active: false,
+      },
+    };
+    expect(isVoiceCloneModelAvailable(localOnlySnap, LOCAL_QWEN3_TTS_1_7B_MODEL)).toBe(true);
+    expect(isVoiceCloneModelAvailable(localOnlySnap, "gemini-3.8-flash-lite-tts")).toBe(false);
+
+    const plHintNoCloud = formatVoiceCloneHint(localOnlySnap, {
+      direction_id: "microphone",
+      target_language: "pl",
+      echo_target_language: false,
+      enabled: true,
+      voice_clone_enabled: true,
+      voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+    });
+    expect(plHintNoCloud).toContain("Gemini Live");
+
+    const plHintWithCloud = formatVoiceCloneHint(
+      {
+        ...localOnlySnap,
+        voice_clone: { ...localOnlySnap.voice_clone!, cloud_available: true },
+      },
+      {
+        direction_id: "microphone",
+        target_language: "pl",
+        echo_target_language: false,
+        enabled: true,
+        voice_clone_enabled: true,
+        voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+      },
+    );
+    expect(plHintWithCloud).toContain("Flash Lite TTS");
+
+    const enHintReady = formatVoiceCloneHint(localOnlySnap, {
+      direction_id: "microphone",
+      target_language: "en",
+      echo_target_language: false,
+      enabled: true,
+      voice_clone_enabled: true,
+      voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+    });
+    expect(enHintReady).toContain("Qwen3-TTS 1.7B");
+    expect(enHintReady).toContain("6.0 с");
+
+    // Pending UI-initiated recording and daemon recording_active both show the 6s recording prompt.
+    const pendingRecHint = formatVoiceCloneHint(
+      localOnlySnap,
+      {
+        direction_id: "microphone",
+        target_language: "en",
+        echo_target_language: false,
+        enabled: true,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+      },
+      true,
+    );
+    expect(pendingRecHint).toContain("Запись образца (6 с)");
+
+    // Disabled unsupported-language hint uses conditional phrasing and translation_running takes precedence.
+    const disabledPlHint = formatVoiceCloneHint(
+      {
+        ...localOnlySnap,
+        voice_clone: { ...localOnlySnap.voice_clone!, cloud_available: true },
+      },
+      {
+        direction_id: "microphone",
+        target_language: "pl",
+        echo_target_language: false,
+        enabled: true,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+      },
+    );
+    expect(disabledPlHint).toContain("при включении");
+    expect(disabledPlHint).toContain("Flash Lite TTS");
+
+    const runningNoRefHint = formatVoiceCloneHint(
+      {
+        ...localOnlySnap,
+        translation_running: true,
+        voice_clone: {
+          ...localOnlySnap.voice_clone!,
+          local_reference_present: false,
+          local_reference_duration_ms: null,
+        },
+      },
+      {
+        direction_id: "microphone",
+        target_language: "en",
+        echo_target_language: false,
+        enabled: true,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+      },
+    );
+    expect(runningNoRefHint).toContain("Остановите перевод");
+
+    // Quarantined sample surfaces explicit damage/cleanup guidance.
+    const quarantinedHint = formatVoiceCloneHint(
+      {
+        ...localOnlySnap,
+        voice_clone: {
+          ...localOnlySnap.voice_clone!,
+          local_reference_present: false,
+          local_reference_deletable: true,
+          local_reference_duration_ms: null,
+          last_error_code: "voice_clone_storage_failed",
+        },
+      },
+      {
+        direction_id: "microphone",
+        target_language: "en",
+        echo_target_language: false,
+        enabled: true,
+        voice_clone_enabled: false,
+        voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
+      },
+    );
+    expect(quarantinedHint).toContain("повреждён");
+    expect(quarantinedHint).toContain("voice_clone_storage_failed");
+
+    expect(
+      directionVoiceCloneModelIntent("microphone", LOCAL_QWEN3_TTS_1_7B_MODEL, false),
+    ).toEqual({
+      command: "translator_set_direction",
+      args: {
+        directionId: "microphone",
+        voiceCloneTtsModel: LOCAL_QWEN3_TTS_1_7B_MODEL,
+        voiceCloneEnabled: false,
+      },
+    });
   });
 
   test("provider health reflects runtime provider_ready and offline state", () => {

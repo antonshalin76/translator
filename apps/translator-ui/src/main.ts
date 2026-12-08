@@ -5,6 +5,7 @@ import {
   DEFAULT_AUDIO_MIX,
   DEFAULT_GEMINI_MODEL_ID,
   DEFAULT_VIDEO_STATE,
+  DEFAULT_VOICE_CLONE_STATE,
   DEFAULT_VOICE_CLONE_TTS_MODEL,
   SUPPORTED_TARGET_LANGUAGES,
   SUPPORTED_VOICE_CLONE_TTS_MODELS,
@@ -21,9 +22,15 @@ import {
   formatMs,
   formatOutgoingVideoHint,
   formatProviderHealth,
+  formatVoiceCloneHint,
+  isLocalVoiceCloneModel,
+  isVoiceCloneModelAvailable,
   labelLanguage,
   lifecycleEventClearsDebugText,
   roundTripControlState,
+  voiceCloneDeleteIntent,
+  voiceCloneRecordIntent,
+  voiceCloneUploadIntent,
   videoCameraDeviceIntent,
   videoCameraToggleIntent,
   videoClearMonitorRegionIntent,
@@ -77,6 +84,11 @@ interface MountedDirectionPanel {
   echoInput: HTMLInputElement;
   voiceCloneInput: HTMLInputElement | null;
   voiceCloneModelSelect: HTMLSelectElement | null;
+  voiceCloneRefControls: HTMLElement | null;
+  voiceCloneRecordButton: HTMLButtonElement | null;
+  voiceCloneUploadButton: HTMLButtonElement | null;
+  voiceCloneUploadInput: HTMLInputElement | null;
+  voiceCloneDeleteButton: HTMLButtonElement | null;
   voiceCloneHint: HTMLElement | null;
   videoCameraInput: HTMLInputElement | null;
   videoLipsyncInput: HTMLInputElement | null;
@@ -755,6 +767,11 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
 
   let voiceCloneInput: HTMLInputElement | null = null;
   let voiceCloneModelSelect: HTMLSelectElement | null = null;
+  let voiceCloneRefControls: HTMLElement | null = null;
+  let voiceCloneRecordButton: HTMLButtonElement | null = null;
+  let voiceCloneUploadButton: HTMLButtonElement | null = null;
+  let voiceCloneUploadInput: HTMLInputElement | null = null;
+  let voiceCloneDeleteButton: HTMLButtonElement | null = null;
   let voiceCloneHint: HTMLElement | null = null;
   let videoCameraInput: HTMLInputElement | null = null;
   let videoLipsyncInput: HTMLInputElement | null = null;
@@ -776,17 +793,85 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
       direction.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL,
       SUPPORTED_VOICE_CLONE_TTS_MODELS.map(([modelId, label]) => [modelId, label]),
       (voiceCloneTtsModel) => {
-        const intent = directionVoiceCloneModelIntent("microphone", voiceCloneTtsModel);
+        const targetAvailable = isVoiceCloneModelAvailable(
+          state.snapshot,
+          voiceCloneTtsModel,
+        );
+        const intent = directionVoiceCloneModelIntent(
+          "microphone",
+          voiceCloneTtsModel,
+          targetAvailable ? undefined : false,
+        );
         void invokeAction(intent.command, intent.args, "microphone-voice-clone-model");
       },
     );
     voiceCloneModelSelect.setAttribute("data-control", "voice-clone-tts-model");
     voiceCloneHint = element("span", "voice-clone-hint", "");
 
+    voiceCloneRecordButton = element(
+      "button",
+      "control-button",
+      "Записать образец (6 с)",
+    ) as HTMLButtonElement;
+    voiceCloneRecordButton.type = "button";
+    voiceCloneRecordButton.setAttribute("data-control", "voice-clone-record");
+    voiceCloneRecordButton.addEventListener("click", () => {
+      const intent = voiceCloneRecordIntent();
+      void invokeAction(intent.command, intent.args, "voice-clone-record");
+    });
+
+    voiceCloneUploadInput = document.createElement("input");
+    voiceCloneUploadInput.type = "file";
+    voiceCloneUploadInput.accept = ".wav,audio/wav,audio/x-wav";
+    voiceCloneUploadInput.hidden = true;
+    voiceCloneUploadInput.setAttribute("data-control", "voice-clone-upload-input");
+    voiceCloneUploadInput.addEventListener("change", () => {
+      const file = voiceCloneUploadInput?.files?.[0];
+      if (!file) {
+        return;
+      }
+      void uploadReferenceWavFile(file);
+      if (voiceCloneUploadInput) {
+        voiceCloneUploadInput.value = "";
+      }
+    });
+
+    voiceCloneUploadButton = element(
+      "button",
+      "control-button",
+      "Загрузить WAV",
+    ) as HTMLButtonElement;
+    voiceCloneUploadButton.type = "button";
+    voiceCloneUploadButton.setAttribute("data-control", "voice-clone-upload");
+    voiceCloneUploadButton.addEventListener("click", () => {
+      voiceCloneUploadInput?.click();
+    });
+
+    voiceCloneDeleteButton = element("button", "control-button", "×") as HTMLButtonElement;
+    voiceCloneDeleteButton.type = "button";
+    voiceCloneDeleteButton.title = "Удалить образец голоса";
+    voiceCloneDeleteButton.setAttribute("aria-label", "Удалить образец голоса");
+    voiceCloneDeleteButton.setAttribute("data-control", "voice-clone-delete");
+    voiceCloneDeleteButton.hidden = true;
+    voiceCloneDeleteButton.addEventListener("click", () => {
+      const intent = voiceCloneDeleteIntent();
+      void invokeAction(intent.command, intent.args, "voice-clone-delete");
+    });
+
+    voiceCloneRefControls = element("div", "voice-clone-ref-controls");
+    voiceCloneRefControls.hidden = true;
+    voiceCloneRefControls.append(
+      voiceCloneRecordButton,
+      voiceCloneUploadButton,
+      voiceCloneUploadInput,
+      voiceCloneDeleteButton,
+    );
+
     const voiceCloneRow = element("div", "voice-clone-controls");
     voiceCloneRow.append(
       voiceCloneCheck.label,
       labeledControl("Модель TTS", voiceCloneModelSelect),
+      voiceCloneRefControls,
       voiceCloneHint,
     );
 
@@ -887,6 +972,11 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     echoInput: echoCheck.input,
     voiceCloneInput,
     voiceCloneModelSelect,
+    voiceCloneRefControls,
+    voiceCloneRecordButton,
+    voiceCloneUploadButton,
+    voiceCloneUploadInput,
+    voiceCloneDeleteButton,
     voiceCloneHint,
     videoCameraInput,
     videoLipsyncInput,
@@ -966,16 +1056,25 @@ function updateDirectionPanel(
     panel.voiceCloneModelSelect &&
     panel.voiceCloneHint
   ) {
-    const voiceCloneAvailable = Boolean(state.snapshot.voice_clone_available);
-    const voiceCloneEnabled =
-      voiceCloneAvailable && Boolean(direction.voice_clone_enabled);
+    const vc = state.snapshot.voice_clone;
     const voiceCloneModel =
       direction.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL;
+    const selectedModelAvailable = isVoiceCloneModelAvailable(
+      state.snapshot,
+      voiceCloneModel,
+    );
+    const localSelected = isLocalVoiceCloneModel(voiceCloneModel);
+    const localRuntimeAvailable = Boolean(vc?.local_runtime_available);
+    const localRefPresent = Boolean(vc?.local_reference_present);
+    const recordingActive = Boolean(vc?.recording_active);
+    const voiceCloneEnabled =
+      selectedModelAvailable && Boolean(direction.voice_clone_enabled);
 
     if (panel.voiceCloneInput.checked !== voiceCloneEnabled) {
       panel.voiceCloneInput.checked = voiceCloneEnabled;
     }
-    const toggleDisabled = controlsLocked || !voiceCloneAvailable;
+    const toggleDisabled =
+      controlsLocked || !selectedModelAvailable || recordingActive;
     if (panel.voiceCloneInput.disabled !== toggleDisabled) {
       panel.voiceCloneInput.disabled = toggleDisabled;
     }
@@ -983,17 +1082,66 @@ function updateDirectionPanel(
     if (panel.voiceCloneModelSelect.value !== voiceCloneModel) {
       panel.voiceCloneModelSelect.value = voiceCloneModel;
     }
-    const modelDisabled = toggleDisabled || !voiceCloneEnabled;
+    const cloudAvailable = Boolean(
+      vc ? vc.cloud_available : state.snapshot.voice_clone_available,
+    );
+    // Allow selecting a TTS model when Voice Clone is active, when local runtime is installed
+    // (to pick Qwen before enabling Voice Clone), or when Qwen is selected while its runtime is
+    // unavailable and cloud TTS is available (so the user is never trapped on Qwen).
+    const canChooseModel =
+      voiceCloneEnabled ||
+      localRuntimeAvailable ||
+      (localSelected && cloudAvailable);
+    const modelDisabled = controlsLocked || recordingActive || !canChooseModel;
     if (panel.voiceCloneModelSelect.disabled !== modelDisabled) {
       panel.voiceCloneModelSelect.disabled = modelDisabled;
     }
 
-    const hintText = !voiceCloneAvailable
-      ? "VOICE_ID не задан"
-      : voiceCloneEnabled
-        ? "Каскад TTS активен"
-        : "";
-    setTextIfChanged(panel.voiceCloneHint, hintText);
+    if (
+      panel.voiceCloneRefControls &&
+      panel.voiceCloneRecordButton &&
+      panel.voiceCloneUploadButton &&
+      panel.voiceCloneDeleteButton
+    ) {
+      const localRefDeletable =
+        localRefPresent || Boolean(vc?.local_reference_deletable);
+      const showRecordAndUpload = localSelected && localRuntimeAvailable;
+      const showDelete =
+        localRefDeletable && (localSelected || !localRuntimeAvailable);
+      const showRefControls = showRecordAndUpload || showDelete;
+      panel.voiceCloneRefControls.hidden = !showRefControls;
+      const refButtonsDisabled = controlsLocked || recordingActive;
+      panel.voiceCloneRecordButton.hidden = !showRecordAndUpload;
+      panel.voiceCloneRecordButton.disabled = refButtonsDisabled;
+      setTextIfChanged(
+        panel.voiceCloneRecordButton,
+        recordingActive || state.busy === "voice-clone-record"
+          ? "Запись (6 с)..."
+          : "Записать образец (6 с)",
+      );
+      panel.voiceCloneUploadButton.hidden = !showRecordAndUpload;
+      panel.voiceCloneUploadButton.disabled = refButtonsDisabled;
+      panel.voiceCloneDeleteButton.hidden = !showDelete;
+      panel.voiceCloneDeleteButton.disabled = refButtonsDisabled;
+      setTextIfChanged(
+        panel.voiceCloneDeleteButton,
+        showRecordAndUpload ? "×" : "Удалить локальный образец ×",
+      );
+      const deleteLabel = showRecordAndUpload
+        ? "Удалить образец голоса"
+        : "Удалить локальный образец";
+      panel.voiceCloneDeleteButton.title = deleteLabel;
+      panel.voiceCloneDeleteButton.setAttribute("aria-label", deleteLabel);
+    }
+
+    setTextIfChanged(
+      panel.voiceCloneHint,
+      formatVoiceCloneHint(
+        state.snapshot,
+        direction,
+        state.busy === "voice-clone-record",
+      ),
+    );
   }
 
   const videoState = state.snapshot.video ?? DEFAULT_VIDEO_STATE;
@@ -1135,6 +1283,52 @@ function voiceCloneToggle(): { label: HTMLElement; input: HTMLInputElement } {
   });
   label.append(input, element("span", "", "Клон голоса"));
   return { label, input };
+}
+
+async function uploadReferenceWavFile(file: File): Promise<void> {
+  if (
+    !state.connected ||
+    state.busy !== null ||
+    state.snapshot.translation_running ||
+    Boolean(state.snapshot.voice_clone?.recording_active)
+  ) {
+    return;
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    state.error = "WAV-файл слишком большой (максимум 5 МБ)";
+    render();
+    return;
+  }
+  const readBusyToken = busyTracker.begin("voice-clone-upload");
+  state.busy = busyTracker.current;
+  state.error = null;
+  render();
+  let wavBase64: string;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    wavBase64 = btoa(binary);
+  } catch {
+    state.error = "Не удалось прочитать WAV-файл";
+    if (busyTracker.finish(readBusyToken)) {
+      state.busy = busyTracker.current;
+    }
+    render();
+    return;
+  }
+  try {
+    const intent = voiceCloneUploadIntent(wavBase64);
+    await invokeAction(intent.command, intent.args, "voice-clone-upload");
+  } finally {
+    if (busyTracker.finish(readBusyToken)) {
+      state.busy = busyTracker.current;
+      render();
+    }
+  }
 }
 
 function videoCheckbox(
@@ -1614,6 +1808,7 @@ function defaultSnapshot(): RuntimeSnapshot {
     provider_id: "gemini",
     provider_ready: false,
     voice_clone_available: false,
+    voice_clone: { ...DEFAULT_VOICE_CLONE_STATE },
     model_id: DEFAULT_GEMINI_MODEL_ID,
     audio_leaves_machine: true,
     audio_mix: { ...DEFAULT_AUDIO_MIX },

@@ -9,14 +9,33 @@ export type AudioMixField = keyof AudioMixVolumes;
 
 export const DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate";
 export const DEFAULT_VOICE_CLONE_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+export const LOCAL_QWEN3_TTS_1_7B_MODEL = "local-qwen3-tts-1.7b";
 
 export const SUPPORTED_VOICE_CLONE_TTS_MODELS = [
-  ["gemini-3.8-flash-lite-tts", "Flash Lite TTS · быстрее"],
-  ["gemini-3.8-flash-tts", "Flash TTS · выше качество"],
+  ["gemini-3.8-flash-lite-tts", "Flash Lite TTS · быстрее (облако)"],
+  ["gemini-3.8-flash-tts", "Flash TTS · выше качество (облако)"],
+  [LOCAL_QWEN3_TTS_1_7B_MODEL, "Qwen3-TTS 1.7B · локально GPU"],
 ] as const;
 
 export type VoiceCloneTtsModel =
   (typeof SUPPORTED_VOICE_CLONE_TTS_MODELS)[number][0];
+
+export const LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES = new Set<string>([
+  "en",
+  "ru",
+  "de",
+  "es",
+  "fr",
+  "it",
+  "pt-BR",
+  "ja",
+  "ko",
+  "zh-Hans",
+]);
+
+export function isLocalVoiceCloneModel(model: string | undefined): boolean {
+  return model === LOCAL_QWEN3_TTS_1_7B_MODEL;
+}
 
 export const SUPPORTED_TARGET_LANGUAGES = [
   ["en", "English"],
@@ -227,6 +246,26 @@ export const DEFAULT_VIDEO_STATE: VideoState = {
   last_error_code: null,
 };
 
+export interface VoiceCloneState {
+  cloud_available: boolean;
+  local_runtime_available: boolean;
+  local_reference_present: boolean;
+  local_reference_deletable?: boolean;
+  local_reference_duration_ms?: number | null;
+  recording_active: boolean;
+  last_error_code?: string | null;
+}
+
+export const DEFAULT_VOICE_CLONE_STATE: VoiceCloneState = {
+  cloud_available: false,
+  local_runtime_available: false,
+  local_reference_present: false,
+  local_reference_deletable: false,
+  local_reference_duration_ms: null,
+  recording_active: false,
+  last_error_code: null,
+};
+
 export interface RuntimeSnapshot {
   translation_running: boolean;
   debug_text_enabled: boolean;
@@ -236,6 +275,7 @@ export interface RuntimeSnapshot {
   provider_id: ProviderId;
   provider_ready: boolean;
   voice_clone_available?: boolean;
+  voice_clone?: VoiceCloneState;
   model_id?: string;
   audio_leaves_machine?: boolean;
   audio_graph?: AudioGraphState | null;
@@ -435,10 +475,14 @@ export function directionVoiceCloneIntent(
 export function directionVoiceCloneModelIntent(
   directionId: AudioDirection,
   voiceCloneTtsModel: VoiceCloneTtsModel,
+  voiceCloneEnabled?: boolean,
 ) {
   return {
     command: "translator_set_direction",
-    args: { directionId, voiceCloneTtsModel },
+    args:
+      voiceCloneEnabled === undefined
+        ? { directionId, voiceCloneTtsModel }
+        : { directionId, voiceCloneTtsModel, voiceCloneEnabled },
   };
 }
 
@@ -495,6 +539,102 @@ export function videoClearMonitorRegionIntent(monitorSource: string | null | und
     return videoMonitorSourceIntent("");
   }
   return null;
+}
+
+export function voiceCloneRecordIntent() {
+  return {
+    command: "translator_record_voice_reference",
+    args: {},
+  };
+}
+
+export function voiceCloneUploadIntent(wavBase64: string, refText?: string) {
+  return {
+    command: "translator_upload_voice_reference",
+    args: refText ? { wavBase64, refText } : { wavBase64 },
+  };
+}
+
+export function voiceCloneDeleteIntent() {
+  return {
+    command: "translator_delete_voice_reference",
+    args: {},
+  };
+}
+
+export function isVoiceCloneModelAvailable(
+  snapshot: RuntimeSnapshot,
+  model: VoiceCloneTtsModel,
+): boolean {
+  const vc = snapshot.voice_clone;
+  if (isLocalVoiceCloneModel(model)) {
+    return Boolean(vc?.local_runtime_available && vc?.local_reference_present);
+  }
+  if (vc) {
+    return vc.cloud_available;
+  }
+  return Boolean(snapshot.voice_clone_available);
+}
+
+export function formatVoiceCloneHint(
+  snapshot: RuntimeSnapshot,
+  direction: DirectionState,
+  recordingPending = false,
+): string {
+  const vc = snapshot.voice_clone;
+  const model = direction.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL;
+  const enabled = Boolean(direction.voice_clone_enabled);
+
+  if (vc?.recording_active || recordingPending) {
+    return "Запись образца (6 с) — говорите обычным голосом...";
+  }
+  if (isLocalVoiceCloneModel(model)) {
+    if (!vc?.local_runtime_available) {
+      return "Локальная среда Qwen3-TTS не установлена (tts/.venv)";
+    }
+    if (snapshot.translation_running && !enabled) {
+      return "Остановите перевод, чтобы изменить образец голоса";
+    }
+    if (!vc.local_reference_present) {
+      if (vc.local_reference_deletable) {
+        return vc.last_error_code
+          ? `Образец голоса повреждён (${vc.last_error_code}) — удалите или запишите заново`
+          : "Образец голоса повреждён — удалите или запишите заново";
+      }
+      if (vc.last_error_code) {
+        return `Ошибка образца голоса: ${vc.last_error_code} — запишите или загрузите WAV`;
+      }
+      return "Запишите образец (6 с) или загрузите WAV";
+    }
+    const durSec =
+      typeof vc.local_reference_duration_ms === "number" && vc.local_reference_duration_ms > 0
+        ? `${(vc.local_reference_duration_ms / 1000).toFixed(1)} с`
+        : "готов";
+    if (!LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES.has(direction.target_language)) {
+      if (enabled) {
+        return vc.cloud_available
+          ? "Язык не поддерживается Qwen3-TTS — автопереход на Flash Lite TTS"
+          : "Язык не поддерживается Qwen3-TTS — будет голос Gemini Live";
+      }
+      return vc.cloud_available
+        ? "Язык не поддерживается Qwen3-TTS — при включении автопереход на Flash Lite TTS"
+        : "Язык не поддерживается Qwen3-TTS — при включении будет голос Gemini Live";
+    }
+    if (snapshot.translation_running) {
+      return `Локальный Qwen3-TTS 1.7B активен (${durSec})`;
+    }
+    return enabled
+      ? `Локальный Qwen3-TTS 1.7B активен · образец ${durSec}`
+      : `Образец голоса ${durSec} · можно включить Voice Clone`;
+  }
+
+  const cloudAvailable = vc ? vc.cloud_available : Boolean(snapshot.voice_clone_available);
+  if (!cloudAvailable) {
+    return vc?.local_runtime_available
+      ? "VOICE_ID не задан · выберите Qwen3-TTS 1.7B для локального GPU"
+      : "VOICE_ID не задан";
+  }
+  return enabled ? "Каскад TTS активен" : "";
 }
 
 export function formatOutgoingVideoHint(video: VideoState | undefined): string {

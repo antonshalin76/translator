@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::Stdio, thread, time::Duration};
+use std::{ffi::OsString, path::PathBuf, process::Stdio, thread, time::Duration};
 
 use rustix::{
     io::Errno,
@@ -24,6 +24,7 @@ pub struct ProcessSidecarRuntime {
     sidecar_root: PathBuf,
     socket_path: PathBuf,
     expected_uid: u32,
+    extra_env: Vec<(OsString, OsString)>,
     child: Option<Child>,
     process_group_id: Option<u32>,
     last_reaped_pid: Option<u32>,
@@ -48,10 +49,16 @@ impl ProcessSidecarRuntime {
             sidecar_root,
             socket_path,
             expected_uid,
+            extra_env: Vec::new(),
             child: None,
             process_group_id: None,
             last_reaped_pid: None,
         })
+    }
+
+    pub fn with_extra_env(mut self, extra_env: Vec<(OsString, OsString)>) -> Self {
+        self.extra_env = extra_env;
+        self
     }
 
     pub fn child_pid(&self) -> Option<u32> {
@@ -74,6 +81,7 @@ impl ProcessSidecarRuntime {
                 "TRANSLATOR_SIDECAR_GENERATION",
                 launch.generation_id.to_string(),
             )
+            .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

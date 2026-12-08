@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Sse};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,9 +20,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 use translator_audio::{GraphHealth, RoutingSafeError, RoutingState};
 
 use crate::{
-    AudioMixPatch, AudioMixState, ControlToken, DirectionPatch, RuntimeEvent, RuntimeMutationError,
-    RuntimeSnapshot, RuntimeStore, VideoPatch, VideoSourcesSnapshot, VideoState,
-    discover_video_sources,
+    AudioMixPatch, AudioMixState, ControlToken, DirectionPatch, MAX_UPLOAD_BODY_BYTES,
+    RuntimeEvent, RuntimeMutationError, RuntimeSnapshot, RuntimeStore, VideoPatch,
+    VideoSourcesSnapshot, VideoState, discover_video_sources,
 };
 
 const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -68,6 +68,7 @@ struct ApiState {
     video: Option<Arc<dyn VideoController>>,
     video_op: Arc<tokio::sync::Mutex<()>>,
     video_picker_op: Arc<tokio::sync::Mutex<()>>,
+    voice_clone: Option<Arc<dyn VoiceCloneReferenceController>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +153,20 @@ pub trait RoundTripController: Send + Sync {
     fn stop(&self) -> Result<crate::RoundTripSelfTestState, ControlFailure>;
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceCloneReferenceUpload {
+    wav_base64: String,
+    #[serde(default)]
+    ref_text: Option<String>,
+}
+
+pub trait VoiceCloneReferenceController: Send + Sync {
+    fn record(&self) -> Result<(), ControlFailure>;
+    fn upload(&self, wav_base64: &str, ref_text: Option<&str>) -> Result<(), ControlFailure>;
+    fn delete(&self) -> Result<(), ControlFailure>;
+}
+
 pub trait VideoController: Send + Sync {
     fn reconcile(&self, state: VideoState) -> Result<(), ControlFailure>;
 
@@ -171,6 +186,7 @@ pub struct ApiControllers {
     pub translation: Option<Arc<dyn TranslationController>>,
     pub round_trip: Option<Arc<dyn RoundTripController>>,
     pub video: Option<Arc<dyn VideoController>>,
+    pub voice_clone: Option<Arc<dyn VoiceCloneReferenceController>>,
 }
 
 pub fn build_router(store: RuntimeStore, token: ControlToken, limits: ApiLimits) -> Router {
@@ -212,13 +228,13 @@ pub fn build_router_with_controllers(
         video: controllers.video,
         video_op: Arc::new(tokio::sync::Mutex::new(())),
         video_picker_op: Arc::new(tokio::sync::Mutex::new(())),
+        voice_clone: controllers.voice_clone,
     };
-    let middleware = ServiceBuilder::new()
+    let outer_middleware = ServiceBuilder::new()
         .layer(middleware::from_fn_with_state(token, authenticate))
-        .layer(middleware::from_fn(normalize_error_response))
-        .layer(RequestBodyLimitLayer::new(limits.max_body_bytes));
+        .layer(middleware::from_fn(normalize_error_response));
 
-    Router::new()
+    let standard_routes = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/audio-graph", get(audio_graph))
         .route("/v1/routes", get(routes))
@@ -230,6 +246,7 @@ pub fn build_router_with_controllers(
         .route("/v1/video", patch(patch_video))
         .route("/v1/video/sources", get(video_sources))
         .route("/v1/video/pick-region", post(pick_monitor_region))
+        .route("/v1/voice-clone/record", post(record_voice_clone_reference))
         .route("/v1/debug-capture", patch(patch_debug_capture))
         .route(
             "/v1/debug-text",
@@ -247,8 +264,22 @@ pub fn build_router_with_controllers(
         .route("/v1/self-test/round-trip", get(round_trip_self_test_status))
         .route("/v1/events/stream", get(events))
         .fallback(not_found)
+        .layer(RequestBodyLimitLayer::new(limits.max_body_bytes));
+
+    let upload_reference = post(upload_voice_clone_reference)
+        .layer::<_, Infallible>(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES))
+        .layer::<_, Infallible>(RequestBodyLimitLayer::new(MAX_UPLOAD_BODY_BYTES));
+    let delete_reference = delete(delete_voice_clone_reference)
+        .layer::<_, Infallible>(RequestBodyLimitLayer::new(limits.max_body_bytes));
+    let reference_routes = Router::new().route(
+        "/v1/voice-clone/reference",
+        upload_reference.merge(delete_reference),
+    );
+
+    standard_routes
+        .merge(reference_routes)
         .with_state(state)
-        .layer(middleware)
+        .layer(outer_middleware)
 }
 
 pub fn validate_listen_address(address: SocketAddr) -> Result<(), ListenAddressError> {
@@ -625,6 +656,67 @@ async fn patch_video(
         }
     }
     Json(state.store.snapshot()).into_response()
+}
+
+async fn record_voice_clone_reference(
+    State(state): State<ApiState>,
+    _body: axum::body::Bytes,
+) -> axum::response::Response {
+    let Some(controller) = state.voice_clone else {
+        return ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "voice_clone_unavailable")
+            .into_response();
+    };
+    match tokio::task::spawn_blocking(move || controller.record()).await {
+        Ok(Ok(())) => Json(state.store.snapshot()).into_response(),
+        Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
+        Err(_) => ProblemDetails::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_clone_controller_failed",
+        )
+        .into_response(),
+    }
+}
+
+async fn upload_voice_clone_reference(
+    State(state): State<ApiState>,
+    Json(upload): Json<VoiceCloneReferenceUpload>,
+) -> axum::response::Response {
+    let Some(controller) = state.voice_clone else {
+        return ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "voice_clone_unavailable")
+            .into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        controller.upload(&upload.wav_base64, upload.ref_text.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(state.store.snapshot()).into_response(),
+        Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
+        Err(_) => ProblemDetails::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_clone_controller_failed",
+        )
+        .into_response(),
+    }
+}
+
+async fn delete_voice_clone_reference(
+    State(state): State<ApiState>,
+    _body: axum::body::Bytes,
+) -> axum::response::Response {
+    let Some(controller) = state.voice_clone else {
+        return ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "voice_clone_unavailable")
+            .into_response();
+    };
+    match tokio::task::spawn_blocking(move || controller.delete()).await {
+        Ok(Ok(())) => Json(state.store.snapshot()).into_response(),
+        Ok(Err(error)) => ProblemDetails::new(error.status, error.code).into_response(),
+        Err(_) => ProblemDetails::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_clone_controller_failed",
+        )
+        .into_response(),
+    }
 }
 
 async fn video_sources(State(state): State<ApiState>) -> axum::response::Response {

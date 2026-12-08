@@ -21,8 +21,10 @@ use translator_daemon::{
     AudioOperationState, ControlToken, DebugCaptureLimits, DebugCaptureStore, DuplexRuntimeHandle,
     ManualRouteController, ProcessDuplexConfig, ProcessDuplexRunner, RoundTripController,
     RoundTripProcessRunner, RoundTripRuntimeHandle, RuntimeLease, RuntimeSnapshot, RuntimeStore,
-    TranslationController, VideoController, VideoFeedServer, VideoProcessSupervisor,
-    VideoSupervisorConfig, build_router_with_controllers, validate_listen_address,
+    TranslationController, VOICE_CLONE_SUBDIR, VideoController, VideoFeedServer,
+    VideoProcessSupervisor, VideoSupervisorConfig, VoiceCloneReferenceController,
+    VoiceCloneReferenceManager, VoiceCloneReferenceStore, build_router_with_controllers,
+    validate_listen_address,
 };
 
 const SPEAKER_ORIGINAL_LOOPBACK: &str = "loopback-speaker-original";
@@ -320,7 +322,7 @@ fn manual_route_admission(
     match state {
         AudioOperationState::Idle => Ok(ManualRouteAdmission::AcquireExclusive),
         AudioOperationState::Production => Ok(ManualRouteAdmission::ShareProduction),
-        AudioOperationState::HumanRoundTrip { .. } => {
+        AudioOperationState::HumanRoundTrip { .. } | AudioOperationState::VoiceCloneReference => {
             Err(invalid_manual_route("Audio operation is busy"))
         }
         AudioOperationState::Stopping => {
@@ -726,6 +728,23 @@ async fn main() -> ExitCode {
             code = "state_directory_unavailable"
         );
     }
+    let local_tts_paths = resolve_local_tts_paths();
+    let voice_clone_ref_store = local_tts_paths
+        .voice_clone_dir
+        .clone()
+        .map(VoiceCloneReferenceStore::new);
+    let local_ref_status = voice_clone_ref_store
+        .as_ref()
+        .map(VoiceCloneReferenceStore::inspect_status);
+    let local_ref_info = local_ref_status.map(|(info, _)| info);
+    let local_ref_error = local_ref_status.and_then(|(_, err)| err);
+    store.set_local_voice_clone_state_with_deletable(
+        local_tts_paths.local_runtime_available(),
+        local_ref_info.is_some_and(|info| info.present),
+        local_ref_info.is_some_and(|info| info.deletable),
+        local_ref_info.and_then(|info| info.duration_ms),
+        local_ref_error.map(str::to_owned),
+    );
     let audio_graph = default_journal_path()
         .ok()
         .map(|journal| PulseAudioGraph::new(SystemCommandRunner, journal));
@@ -747,7 +766,14 @@ async fn main() -> ExitCode {
     if let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix()) {
         tracing::warn!(event = "audio_mix_initial_apply_failed", code = error.code);
     }
-    let duplex_config = build_duplex_config(lease.token_path());
+    let duplex_config = build_duplex_config(lease.token_path(), &local_tts_paths);
+    let voice_clone_controller = voice_clone_ref_store.map(|ref_store| {
+        Arc::new(VoiceCloneReferenceManager::new(
+            store.clone(),
+            ref_store,
+            operation_gate.clone(),
+        )) as Arc<dyn VoiceCloneReferenceController>
+    });
     let translation = duplex_config.clone().map(|config| {
         Arc::new(DuplexRuntimeHandle::with_runner_and_gate(
             Arc::new(ProcessDuplexRunner::with_store(config, store.clone())),
@@ -791,6 +817,7 @@ async fn main() -> ExitCode {
             video: video_supervisor
                 .as_ref()
                 .map(|controller| controller.clone() as Arc<dyn VideoController>),
+            voice_clone: voice_clone_controller,
         },
     );
     tracing::info!(
@@ -883,7 +910,107 @@ async fn main() -> ExitCode {
     }
 }
 
-fn build_duplex_config(token_path: &std::path::Path) -> Option<ProcessDuplexConfig> {
+struct LocalTtsPaths {
+    tts_root: std::path::PathBuf,
+    tts_python: std::path::PathBuf,
+    voice_clone_dir: Option<std::path::PathBuf>,
+    tts_cache_dir: Option<std::path::PathBuf>,
+}
+
+impl LocalTtsPaths {
+    fn local_runtime_available(&self) -> bool {
+        self.voice_clone_dir.is_some()
+            && self.tts_python.is_file()
+            && self.tts_root.join("local_tts_worker.py").is_file()
+    }
+
+    fn sidecar_env(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let mut env = vec![
+            (
+                std::ffi::OsString::from("TRANSLATOR_TTS_ROOT"),
+                self.tts_root.as_os_str().to_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("TRANSLATOR_TTS_PYTHON"),
+                self.tts_python.as_os_str().to_os_string(),
+            ),
+        ];
+        if let Some(dir) = &self.voice_clone_dir {
+            env.push((
+                std::ffi::OsString::from("TRANSLATOR_VOICE_CLONE_DIR"),
+                dir.as_os_str().to_os_string(),
+            ));
+        }
+        if let Some(dir) = &self.tts_cache_dir {
+            env.push((
+                std::ffi::OsString::from("TRANSLATOR_TTS_CACHE_DIR"),
+                dir.as_os_str().to_os_string(),
+            ));
+        }
+        env
+    }
+}
+
+fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_env_path_value(
+    value: Option<std::ffi::OsString>,
+    cwd: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let path = value
+        .filter(|raw| !raw.is_empty())
+        .map(std::path::PathBuf::from)?;
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        cwd.map(|base| base.join(&path)).unwrap_or(path)
+    };
+    Some(normalize_lexical_path(&joined))
+}
+
+fn non_empty_env_path(name: &str) -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    resolve_env_path_value(std::env::var_os(name), cwd.as_deref())
+}
+
+fn resolve_local_tts_paths() -> LocalTtsPaths {
+    let tts_root = non_empty_env_path("TRANSLATOR_TTS_ROOT")
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tts"));
+    let tts_python =
+        non_empty_env_path("TRANSLATOR_TTS_PYTHON").unwrap_or_else(|| tts_root.join(".venv/bin/python"));
+    let state_base = user_state_parent().map(|parent| parent.join("translator"));
+    let voice_clone_dir = non_empty_env_path("TRANSLATOR_VOICE_CLONE_DIR")
+        .or_else(|| state_base.as_ref().map(|base| base.join(VOICE_CLONE_SUBDIR)));
+    let tts_cache_dir = non_empty_env_path("TRANSLATOR_TTS_CACHE_DIR").or_else(|| {
+        state_base
+            .as_ref()
+            .map(|base| base.join("qwen3-tts").join("hf_cache"))
+    });
+    LocalTtsPaths {
+        tts_root,
+        tts_python,
+        voice_clone_dir,
+        tts_cache_dir,
+    }
+}
+
+fn build_duplex_config(
+    token_path: &std::path::Path,
+    local_tts_paths: &LocalTtsPaths,
+) -> Option<ProcessDuplexConfig> {
     let sidecar_root = std::env::var_os("TRANSLATOR_SIDECAR_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sidecar"));
@@ -894,7 +1021,7 @@ fn build_duplex_config(token_path: &std::path::Path) -> Option<ProcessDuplexConf
         .parent()?
         .join(translator_ipc::SIDECAR_SOCKET_NAME);
     match ProcessDuplexConfig::from_runtime(python, sidecar_root, socket_path) {
-        Ok(config) => Some(config),
+        Ok(config) => Some(config.with_sidecar_env(local_tts_paths.sidecar_env())),
         Err(error) => {
             tracing::error!(
                 event = "duplex_controller_initialization_failed",
@@ -1502,5 +1629,62 @@ mod tests {
                 ("target.object".to_owned(), target.to_owned()),
             ]),
         }
+    }
+
+    #[test]
+    fn local_tts_paths_sidecar_env_preserves_non_utf8_os_strings() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let raw_vc_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/vc-\xff/voice-clone"));
+        let raw_cache_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/cache-\xfe"));
+        let paths = super::LocalTtsPaths {
+            tts_root: PathBuf::from("/tmp/tts"),
+            tts_python: PathBuf::from("/tmp/tts/.venv/bin/python"),
+            voice_clone_dir: Some(raw_vc_dir.clone()),
+            tts_cache_dir: Some(raw_cache_dir.clone()),
+        };
+        let env = paths.sidecar_env();
+        let vc_val = env
+            .iter()
+            .find(|(k, _)| k == OsStr::new("TRANSLATOR_VOICE_CLONE_DIR"))
+            .map(|(_, v)| v.as_bytes());
+        let cache_val = env
+            .iter()
+            .find(|(k, _)| k == OsStr::new("TRANSLATOR_TTS_CACHE_DIR"))
+            .map(|(_, v)| v.as_bytes());
+        assert_eq!(vc_val, Some(b"/tmp/vc-\xff/voice-clone".as_slice()));
+        assert_eq!(cache_val, Some(b"/tmp/cache-\xfe".as_slice()));
+
+        // Empty env values fall back to None; relative paths resolve against daemon CWD without canonicalize.
+        assert_eq!(
+            super::resolve_env_path_value(
+                Some(std::ffi::OsString::from("")),
+                Some(std::path::Path::new("/work/daemon")),
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_env_path_value(
+                Some(std::ffi::OsString::from("relative/vc")),
+                Some(std::path::Path::new("/work/daemon")),
+            ),
+            Some(PathBuf::from("/work/daemon/relative/vc"))
+        );
+        assert_eq!(
+            super::resolve_env_path_value(
+                Some(std::ffi::OsString::from("../state/vc")),
+                Some(std::path::Path::new("/work/daemon")),
+            ),
+            Some(PathBuf::from("/work/state/vc"))
+        );
+        assert_eq!(
+            super::resolve_env_path_value(
+                Some(std::ffi::OsString::from("/abs/vc")),
+                Some(std::path::Path::new("/work/daemon")),
+            ),
+            Some(PathBuf::from("/abs/vc"))
+        );
     }
 }

@@ -474,12 +474,15 @@ def test_voice_clone_go_away_preserves_flushed_tts_across_reconnect() -> None:
                 yield _ConnectionSession(msgs, wait_event=keep_open_conn2)
 
         tts_calls: list[str] = []
+        tts_completed = 0
 
         async def fake_tts_stream(text: str, tts_model: str, voice_id: str, api_key: str):
+            nonlocal tts_completed
             tts_calls.append(text)
             await asyncio.sleep(0.06)
             yield b"\x55" * GEMINI_OUTPUT_FRAME_BYTES
-            if len(tts_calls) >= 2:
+            tts_completed += 1
+            if tts_completed >= 2:
                 second_tts_done.set()
 
         published: list[object] = []

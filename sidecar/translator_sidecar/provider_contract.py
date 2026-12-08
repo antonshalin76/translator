@@ -10,11 +10,35 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate"
 DEFAULT_VOICE_CLONE_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+LOCAL_QWEN3_TTS_1_7B_MODEL = "local-qwen3-tts-1.7b"
 SUPPORTED_VOICE_CLONE_TTS_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
+    LOCAL_QWEN3_TTS_1_7B_MODEL,
 )
-VoiceCloneTtsModel = Literal["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+VoiceCloneTtsModel = Literal[
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
+    "local-qwen3-tts-1.7b",
+]
+LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES: frozenset[str] = frozenset(
+    {
+        "en",
+        "ru",
+        "de",
+        "es",
+        "fr",
+        "it",
+        "pt-BR",
+        "ja",
+        "ko",
+        "zh-Hans",
+    }
+)
+
+
+def is_local_voice_clone_tts_model(model: str) -> bool:
+    return model == LOCAL_QWEN3_TTS_1_7B_MODEL
 
 SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "en",

@@ -16,12 +16,13 @@ mod sidecar_runtime;
 mod sidecar_supervisor;
 mod translation_runtime;
 mod video_ipc;
+mod voice_clone_ref;
 
 pub use api::{
     ApiControllers, ApiLimits, AudioMixController, ControlFailure, ListenAddressError,
     ManualRouteController, RoundTripController, TranslationController, VideoController,
-    build_router, build_router_with_controllers, build_router_with_manual_routes,
-    validate_listen_address,
+    VoiceCloneReferenceController, build_router, build_router_with_controllers,
+    build_router_with_manual_routes, validate_listen_address,
 };
 pub use audio_operation_gate::{
     AudioOperationAdmissionError, AudioOperationGate, AudioOperationLease, AudioOperationState,
@@ -58,7 +59,7 @@ pub(crate) use runtime_state::RuntimeEvent;
 pub use runtime_state::{
     AudioMixPatch, AudioMixState, DirectionPatch, DirectionState, OutgoingPcmChunk,
     RoundTripSelfTestState, RuntimeMutationError, RuntimeSnapshot, RuntimeStore, VideoPatch,
-    VideoState, VideoWorkerStatus,
+    VideoState, VideoWorkerStatus, VoiceCloneState,
 };
 pub use secure_state::{ControlToken, RuntimeLease, SecureRuntimeError, SecureRuntimeErrorCode};
 pub use sidecar_runtime::{
@@ -76,4 +77,10 @@ pub use translation_runtime::{
 pub use video_ipc::{
     MonitorSourceOption, VIDEO_SOCKET_NAME, VideoCameraOption, VideoFeedServer,
     VideoProcessSupervisor, VideoSourcesSnapshot, VideoSupervisorConfig, discover_video_sources,
+};
+pub use voice_clone_ref::{
+    MAX_UPLOAD_BODY_BYTES, MAX_UPLOAD_WAV_BYTES, ParecReferenceRecorder, RECORD_DURATION_SECS,
+    RECORD_PCM_BYTES, RECORD_SAMPLE_RATE_HZ, ReferenceRecorder, VOICE_CLONE_SUBDIR,
+    VoiceCloneReferenceError, VoiceCloneReferenceInfo, VoiceCloneReferenceManager,
+    VoiceCloneReferenceStore, encode_mono_s16le_wav, parse_and_normalize_wav,
 };

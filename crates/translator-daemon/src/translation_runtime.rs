@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     fs,
     num::NonZeroU32,
     os::unix::fs::MetadataExt,
@@ -187,6 +188,7 @@ pub struct ProcessDuplexConfig {
     pub sidecar_root: PathBuf,
     pub socket_path: PathBuf,
     pub expected_uid: u32,
+    pub sidecar_env: Vec<(OsString, OsString)>,
 }
 
 impl ProcessDuplexConfig {
@@ -206,7 +208,13 @@ impl ProcessDuplexConfig {
             sidecar_root,
             socket_path,
             expected_uid,
+            sidecar_env: Vec::new(),
         })
+    }
+
+    pub fn with_sidecar_env(mut self, sidecar_env: Vec<(OsString, OsString)>) -> Self {
+        self.sidecar_env = sidecar_env;
+        self
     }
 }
 
@@ -884,7 +892,7 @@ fn validate_launch_snapshot(snapshot: &RuntimeSnapshot) -> Result<(), DuplexRunt
         if direction == AudioDirection::Microphone
             && state.enabled
             && state.voice_clone_enabled
-            && !snapshot.voice_clone_available
+            && !snapshot.is_voice_clone_model_available(&state.voice_clone_tts_model)
         {
             return Err(DuplexRuntimeError::InvalidConfiguration);
         }
@@ -1198,7 +1206,8 @@ async fn run_process_duplex(
         config.socket_path.clone(),
         config.expected_uid,
     )
-    .map_err(|_| DuplexRuntimeError::StartFailed)?;
+    .map_err(|_| DuplexRuntimeError::StartFailed)?
+    .with_extra_env(config.sidecar_env.clone());
     let mut supervisor = SidecarSupervisor::new(runtime);
     if let Err(error) = supervisor.start().await {
         let _ = ack.send(Err(DuplexRuntimeError::StartFailed));

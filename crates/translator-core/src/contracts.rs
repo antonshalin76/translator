@@ -4,8 +4,19 @@ use uuid::Uuid;
 
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-live-translate";
 pub const DEFAULT_VOICE_CLONE_TTS_MODEL: &str = "gemini-3.8-flash-lite-tts";
-pub const SUPPORTED_VOICE_CLONE_TTS_MODELS: &[&str] =
-    &["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
+pub const LOCAL_QWEN3_TTS_1_7B_MODEL: &str = "local-qwen3-tts-1.7b";
+pub const SUPPORTED_VOICE_CLONE_TTS_MODELS: &[&str] = &[
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
+    LOCAL_QWEN3_TTS_1_7B_MODEL,
+];
+pub const LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
+    "en", "ru", "de", "es", "fr", "it", "pt-BR", "ja", "ko", "zh-Hans",
+];
+
+pub fn is_local_voice_clone_tts_model(model: &str) -> bool {
+    model == LOCAL_QWEN3_TTS_1_7B_MODEL
+}
 
 pub const SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
     "en", "ru", "de", "es", "fr", "it", "pt-BR", "pl", "uk", "tr", "zh-Hans", "ja", "ko", "ar",
@@ -89,6 +100,10 @@ impl VoiceCloneTtsModel {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn is_local(&self) -> bool {
+        is_local_voice_clone_tts_model(&self.0)
     }
 }
 

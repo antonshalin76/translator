@@ -90,6 +90,28 @@ pub struct OutgoingPcmChunk {
     pub pcm: Arc<[u8]>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceCloneState {
+    pub cloud_available: bool,
+    pub local_runtime_available: bool,
+    pub local_reference_present: bool,
+    #[serde(default)]
+    pub local_reference_deletable: bool,
+    pub local_reference_duration_ms: Option<u32>,
+    pub recording_active: bool,
+    pub last_error_code: Option<String>,
+}
+
+impl VoiceCloneState {
+    pub const fn local_ready(&self) -> bool {
+        self.local_runtime_available && self.local_reference_present
+    }
+
+    pub const fn any_available(&self) -> bool {
+        self.cloud_available || self.local_ready()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSnapshot {
     pub translation_running: bool,
@@ -100,6 +122,8 @@ pub struct RuntimeSnapshot {
     pub provider_id: ProviderId,
     pub provider_ready: bool,
     pub voice_clone_available: bool,
+    #[serde(default)]
+    pub voice_clone: VoiceCloneState,
     pub model_id: String,
     pub audio_leaves_machine: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +143,15 @@ impl RuntimeSnapshot {
             .iter()
             .find(|direction| direction.direction_id == direction_id)
             .is_some_and(|direction| direction.enabled)
+    }
+
+    pub fn is_voice_clone_model_available(&self, model: &VoiceCloneTtsModel) -> bool {
+        if model.is_local() {
+            self.voice_clone.local_ready()
+        } else {
+            self.voice_clone.cloud_available
+                || (self.voice_clone_available && !self.voice_clone.local_ready())
+        }
     }
 
     pub fn effective_audio_mix(&self) -> AudioMixState {
@@ -177,6 +210,7 @@ impl Default for RuntimeSnapshot {
             provider_id: ProviderId::Gemini,
             provider_ready: false,
             voice_clone_available: false,
+            voice_clone: VoiceCloneState::default(),
             model_id: DEFAULT_GEMINI_MODEL_ID.to_owned(),
             audio_leaves_machine: true,
             audio_graph: None,
@@ -687,17 +721,109 @@ impl RuntimeStore {
 
     pub fn set_voice_clone_available(&self, available: bool) {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
-        if snapshot.voice_clone_available == available {
+        if snapshot.voice_clone.cloud_available == available {
             return;
         }
-        snapshot.voice_clone_available = available;
+        snapshot.voice_clone.cloud_available = available;
+        snapshot.voice_clone_available = snapshot.voice_clone.any_available();
         if available {
-            direction_mut(&mut snapshot, AudioDirection::Microphone).voice_clone_enabled = true;
+            let mic = direction_mut(&mut snapshot, AudioDirection::Microphone);
+            if !mic.voice_clone_tts_model.is_local() {
+                mic.voice_clone_enabled = true;
+            }
         } else {
             for direction in &mut snapshot.directions {
-                direction.voice_clone_enabled = false;
+                if !direction.voice_clone_tts_model.is_local() {
+                    direction.voice_clone_enabled = false;
+                }
             }
         }
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
+    pub fn set_local_voice_clone_state(
+        &self,
+        local_runtime_available: bool,
+        local_reference_present: bool,
+        local_reference_duration_ms: Option<u32>,
+        last_error_code: Option<String>,
+    ) {
+        self.set_local_voice_clone_state_with_deletable(
+            local_runtime_available,
+            local_reference_present,
+            local_reference_present,
+            local_reference_duration_ms,
+            last_error_code,
+        );
+    }
+
+    pub fn set_local_voice_clone_state_with_deletable(
+        &self,
+        local_runtime_available: bool,
+        local_reference_present: bool,
+        local_reference_deletable: bool,
+        local_reference_duration_ms: Option<u32>,
+        last_error_code: Option<String>,
+    ) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        snapshot.voice_clone.local_runtime_available = local_runtime_available;
+        snapshot.voice_clone.local_reference_present = local_reference_present;
+        snapshot.voice_clone.local_reference_deletable =
+            local_reference_present || local_reference_deletable;
+        snapshot.voice_clone.local_reference_duration_ms = local_reference_duration_ms;
+        snapshot.voice_clone.last_error_code = last_error_code;
+        snapshot.voice_clone_available = snapshot.voice_clone.any_available();
+        if !snapshot.voice_clone.local_ready() {
+            let mic = direction_mut(&mut snapshot, AudioDirection::Microphone);
+            if mic.voice_clone_enabled && mic.voice_clone_tts_model.is_local() {
+                mic.voice_clone_enabled = false;
+            }
+        }
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
+    pub fn set_local_reference_state(
+        &self,
+        local_reference_present: bool,
+        local_reference_deletable: bool,
+        local_reference_duration_ms: Option<u32>,
+        last_error_code: Option<String>,
+    ) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        snapshot.voice_clone.local_reference_present = local_reference_present;
+        snapshot.voice_clone.local_reference_deletable =
+            local_reference_present || local_reference_deletable;
+        snapshot.voice_clone.local_reference_duration_ms = local_reference_duration_ms;
+        snapshot.voice_clone.last_error_code = last_error_code;
+        snapshot.voice_clone_available = snapshot.voice_clone.any_available();
+        if !snapshot.voice_clone.local_ready() {
+            let mic = direction_mut(&mut snapshot, AudioDirection::Microphone);
+            if mic.voice_clone_enabled && mic.voice_clone_tts_model.is_local() {
+                mic.voice_clone_enabled = false;
+            }
+        }
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
+    pub fn set_voice_clone_recording_active(&self, recording_active: bool) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if snapshot.voice_clone.recording_active == recording_active {
+            return;
+        }
+        snapshot.voice_clone.recording_active = recording_active;
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
+    pub fn set_voice_clone_error(&self, last_error_code: Option<String>) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if snapshot.voice_clone.last_error_code == last_error_code {
+            return;
+        }
+        snapshot.voice_clone.last_error_code = last_error_code;
         drop(snapshot);
         self.publish_snapshot_changed();
     }
@@ -800,8 +926,21 @@ impl RuntimeStore {
             return Err(RuntimeMutationError::InvalidVoiceCloneDirection);
         }
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
-        if patch.voice_clone_enabled == Some(true) && !snapshot.voice_clone_available {
-            return Err(RuntimeMutationError::VoiceCloneUnavailable);
+        if patch.direction_id == AudioDirection::Microphone {
+            let current = snapshot
+                .directions
+                .iter()
+                .find(|direction| direction.direction_id == AudioDirection::Microphone)
+                .expect("microphone direction present");
+            let effective_enabled = patch
+                .voice_clone_enabled
+                .unwrap_or(current.voice_clone_enabled);
+            let effective_model = voice_clone_tts_model
+                .as_ref()
+                .unwrap_or(&current.voice_clone_tts_model);
+            if effective_enabled && !snapshot.is_voice_clone_model_available(effective_model) {
+                return Err(RuntimeMutationError::VoiceCloneUnavailable);
+            }
         }
         let direction = direction_mut(&mut snapshot, patch.direction_id);
         if let Some(target_language) = target_language {
@@ -1676,6 +1815,33 @@ mod tests {
         assert_eq!(chunk.sample_rate_hz, 24000);
         assert_eq!(chunk.mic_delay_ms, 2000);
         assert_eq!(&*chunk.pcm, &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn repeated_set_voice_clone_available_does_not_override_user_disable() {
+        let store = RuntimeStore::default();
+        let mut rx = store.subscribe().expect("event subscriber available");
+        store.set_voice_clone_available(true);
+        assert!(matches!(rx.try_recv(), Ok(RuntimeEvent::SnapshotChanged)));
+        assert!(store.snapshot().directions[0].voice_clone_enabled);
+
+        store
+            .set_direction(super::DirectionPatch {
+                direction_id: translator_core::AudioDirection::Microphone,
+                target_language: None,
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(false),
+                voice_clone_tts_model: None,
+            })
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RuntimeEvent::SnapshotChanged)));
+        assert!(!store.snapshot().directions[0].voice_clone_enabled);
+
+        // Repeating unchanged availability must neither re-enable voice clone nor publish.
+        store.set_voice_clone_available(true);
+        assert!(!store.snapshot().directions[0].voice_clone_enabled);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
     fn assert_single_change_then_no_duplicate(

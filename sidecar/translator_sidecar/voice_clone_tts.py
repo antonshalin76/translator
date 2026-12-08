@@ -20,9 +20,13 @@ from .provider_contract import SafeErrorCode
 
 _SENTENCE_ENDINGS = frozenset(".!?。！？")
 _CLOSING_PUNCTUATION = frozenset(".!?。！？\"')]}»”’")
-_CLAUSE_SEPARATORS = (",", ";", ":", "—", "–", " ")
+_CLAUSE_BREAK_CHARS = frozenset(",;:—–")
+_CJK_CLAUSE_BREAK_CHARS = frozenset("、，；：")
+_CLAUSE_SEPARATORS = (",", ";", ":", "—", "–", "、", "，", "；", "：", " ")
 DEFAULT_TTS_HTTP_TIMEOUT_MS = 15_000
 DEFAULT_SEGMENT_MIN_CHARS = 16
+LOCAL_CLAUSE_MIN_CHARS = 36
+CLOUD_CLAUSE_MIN_CHARS = 56
 COALESCED_SEGMENT_MIN_CHARS = 80
 DEFAULT_SEGMENT_MAX_CHARS = 480
 DEFAULT_TTS_RPM_LIMIT = 9
@@ -261,7 +265,13 @@ class TranslationSegmenter:
         self._buffer = ""
         self._pending_space = False
 
-    def push(self, delta: str, *, min_chars: int | None = None) -> list[str]:
+    def push(
+        self,
+        delta: str,
+        *,
+        min_chars: int | None = None,
+        clause_min_chars: int | None = None,
+    ) -> list[str]:
         if not delta:
             return []
         if self._pending_space:
@@ -276,7 +286,10 @@ class TranslationSegmenter:
         self._buffer += delta
         segments: list[str] = []
         while True:
-            split_idx = self._find_split_index(min_chars=min_chars)
+            split_idx = self._find_split_index(
+                min_chars=min_chars,
+                clause_min_chars=clause_min_chars,
+            )
             if split_idx is None:
                 break
             chunk = self._buffer[:split_idx].strip()
@@ -291,11 +304,20 @@ class TranslationSegmenter:
         self._pending_space = False
         return chunk if _has_speakable_text(chunk) else None
 
-    def _find_split_index(self, min_chars: int | None = None) -> int | None:
+    def _find_split_index(
+        self,
+        min_chars: int | None = None,
+        clause_min_chars: int | None = None,
+    ) -> int | None:
         effective_min = (
             self._min_chars
             if min_chars is None
             else max(0, min(min_chars, self._max_chars))
+        )
+        effective_clause_min = (
+            None
+            if clause_min_chars is None or clause_min_chars <= 0
+            else min(clause_min_chars, self._max_chars)
         )
         buf = self._buffer
         length = len(buf)
@@ -318,6 +340,29 @@ class TranslationSegmenter:
                 and (effective_min == 0 or end >= effective_min)
             ):
                 return end
+        if effective_clause_min is not None:
+            for idx in range(scan_limit):
+                ch = buf[idx]
+                is_cjk_clause = ch in _CJK_CLAUSE_BREAK_CHARS
+                if not is_cjk_clause and ch not in _CLAUSE_BREAK_CHARS:
+                    continue
+                if (
+                    ch in {",", ":", "，", "："}
+                    and idx > 0
+                    and buf[idx - 1].isdigit()
+                    and (idx + 1 >= length or buf[idx + 1].isdigit())
+                ):
+                    continue
+                # Require trailing whitespace for ASCII/dash clause breaks so mid-token
+                # punctuation (e.g. 1,000 or 12:30) or incomplete tokens never split early.
+                # CJK clause punctuation (、，；：) naturally has no following space.
+                if not is_cjk_clause and (idx + 1 >= length or not buf[idx + 1].isspace()):
+                    continue
+                end = idx + 1
+                while end < length and buf[end] in _CLOSING_PUNCTUATION:
+                    end += 1
+                if end <= self._max_chars and end >= effective_clause_min:
+                    return end
         if length >= self._max_chars:
             window = buf[: self._max_chars]
             min_clause = max(1, self._max_chars // 3)

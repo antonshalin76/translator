@@ -874,4 +874,331 @@ describe("DOM control stability across status polls", () => {
     expect(monitorToggle.checked).toBe(true);
     expect(speakerPanel.textContent).toContain("Translator Monitor");
   });
+
+  test("local Qwen3-TTS 1.7B controls work without VOICE_ID and lock while translation or recording is active", async () => {
+    currentSnapshot = makeSnapshot({
+      voice_clone_available: false,
+      voice_clone: {
+        cloud_available: false,
+        local_runtime_available: true,
+        local_reference_present: false,
+        local_reference_duration_ms: null,
+        recording_active: false,
+      },
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: true,
+          voice_clone_enabled: false,
+          voice_clone_tts_model: "local-qwen3-tts-1.7b",
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: false,
+          enabled: true,
+        },
+      ],
+    });
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const toggle = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-enabled",
+    );
+    const modelSelect = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-tts-model",
+    );
+    const recordBtn = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-record",
+    );
+    const uploadBtn = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-upload",
+    );
+    const deleteBtn = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-delete",
+    );
+
+    // Local runtime present without reference: model select enabled, toggle disabled, record/upload enabled, delete hidden.
+    expect(modelSelect.disabled).toBe(false);
+    expect(toggle.disabled).toBe(true);
+    expect(recordBtn.disabled).toBe(false);
+    expect(uploadBtn.disabled).toBe(false);
+    expect(deleteBtn.hidden).toBe(true);
+
+    // Quarantined reference (not usable for translation, but stored/backup files remain): toggle stays disabled while Delete is exposed!
+    currentSnapshot = makeSnapshot({
+      voice_clone_available: false,
+      voice_clone: {
+        cloud_available: false,
+        local_runtime_available: true,
+        local_reference_present: false,
+        local_reference_deletable: true,
+        local_reference_duration_ms: null,
+        recording_active: false,
+      },
+      directions: currentSnapshot.directions,
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(toggle.disabled).toBe(true);
+    expect(deleteBtn.hidden).toBe(false);
+    expect(deleteBtn.disabled).toBe(false);
+
+    // After reference exists: toggle and delete become available!
+    currentSnapshot = makeSnapshot({
+      voice_clone_available: true,
+      voice_clone: {
+        cloud_available: false,
+        local_runtime_available: true,
+        local_reference_present: true,
+        local_reference_duration_ms: 6000,
+        recording_active: false,
+      },
+      directions: currentSnapshot.directions,
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(toggle.disabled).toBe(false);
+    expect(deleteBtn.hidden).toBe(false);
+    expect(deleteBtn.disabled).toBe(false);
+
+    // While translation is running: record/upload/delete are all disabled.
+    currentSnapshot = makeSnapshot({
+      translation_running: true,
+      voice_clone_available: true,
+      voice_clone: currentSnapshot.voice_clone,
+      directions: currentSnapshot.directions,
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(recordBtn.disabled).toBe(true);
+    expect(uploadBtn.disabled).toBe(true);
+    expect(deleteBtn.disabled).toBe(true);
+    expect(recordBtn.detachCount).toBe(0);
+
+    // Runtime disappears while a stored/quarantined reference remains AND cloud TTS is available:
+    // Delete must stay visible (parent container unhidden, record/upload hidden), and model selector
+    // must remain enabled while idle so the user can switch back to an available cloud model!
+    const refControls = deleteBtn.parentNode!;
+    currentSnapshot = makeSnapshot({
+      translation_running: false,
+      voice_clone_available: true,
+      voice_clone: {
+        cloud_available: true,
+        local_runtime_available: false,
+        local_reference_present: false,
+        local_reference_deletable: true,
+        local_reference_duration_ms: null,
+        recording_active: false,
+      },
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: true,
+          voice_clone_enabled: false,
+          voice_clone_tts_model: "local-qwen3-tts-1.7b",
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: false,
+          enabled: true,
+        },
+      ],
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(refControls.hidden).toBe(false);
+    expect(recordBtn.hidden).toBe(true);
+    expect(uploadBtn.hidden).toBe(true);
+    expect(deleteBtn.hidden).toBe(false);
+    expect(deleteBtn.disabled).toBe(false);
+    expect(modelSelect.disabled).toBe(false);
+
+    // Locks still apply during translation or recording even when local runtime is unavailable.
+    currentSnapshot = makeSnapshot({
+      ...currentSnapshot,
+      translation_running: true,
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(refControls.hidden).toBe(false);
+    expect(deleteBtn.hidden).toBe(false);
+    expect(deleteBtn.disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(true);
+    expect(deleteBtn.getAttribute("aria-label")).toBe("Удалить локальный образец");
+    expect(deleteBtn.textContent).toBe("Удалить локальный образец ×");
+
+    // recording_active: true locks toggle, model selector, and ref controls and shows recording copy.
+    currentSnapshot = makeSnapshot({
+      translation_running: false,
+      voice_clone_available: true,
+      voice_clone: {
+        cloud_available: true,
+        local_runtime_available: true,
+        local_reference_present: true,
+        local_reference_deletable: true,
+        local_reference_duration_ms: 6000,
+        recording_active: true,
+      },
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: true,
+          voice_clone_enabled: false,
+          voice_clone_tts_model: "local-qwen3-tts-1.7b",
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: false,
+          enabled: true,
+        },
+      ],
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(toggle.disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(true);
+    expect(recordBtn.disabled).toBe(true);
+    expect(uploadBtn.disabled).toBe(true);
+    expect(deleteBtn.disabled).toBe(true);
+    expect(recordBtn.textContent).toBe("Запись (6 с)...");
+    expect(micPanel.textContent).toContain("говорите обычным голосом");
+
+    // Cloud model hides Delete when local runtime is installed (so cloud view doesn't expose local delete).
+    currentSnapshot = makeSnapshot({
+      translation_running: false,
+      voice_clone_available: true,
+      voice_clone: {
+        cloud_available: true,
+        local_runtime_available: true,
+        local_reference_present: true,
+        local_reference_deletable: true,
+        local_reference_duration_ms: 6000,
+        recording_active: false,
+      },
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: true,
+          voice_clone_enabled: true,
+          voice_clone_tts_model: "gemini-3.8-flash-lite-tts",
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: false,
+          enabled: true,
+        },
+      ],
+    });
+    intervalCallback?.();
+    await flushAsync();
+    expect(refControls.hidden).toBe(true);
+    expect(deleteBtn.hidden).toBe(true);
+  });
+
+  test("switching from active cloud Voice Clone to Qwen without reference disables clone and WAV upload enforces size/busy lock", async () => {
+    currentSnapshot = makeSnapshot({
+      voice_clone_available: true,
+      voice_clone: {
+        cloud_available: true,
+        local_runtime_available: true,
+        local_reference_present: false,
+        local_reference_duration_ms: null,
+        recording_active: false,
+      },
+      directions: [
+        {
+          direction_id: "microphone",
+          target_language: "en",
+          echo_target_language: false,
+          enabled: true,
+          voice_clone_enabled: true,
+          voice_clone_tts_model: "gemini-3.8-flash-lite-tts",
+        },
+        {
+          direction_id: "speaker",
+          target_language: "ru",
+          echo_target_language: false,
+          enabled: true,
+        },
+      ],
+    });
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const modelSelect = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-tts-model",
+    );
+    const uploadInput = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-upload-input",
+    );
+    const recordBtn = micPanel.findOne(
+      (el) => el.getAttribute("data-control") === "voice-clone-record",
+    );
+
+    // Switching from active cloud Voice Clone to Qwen without a reference MUST pass voiceCloneEnabled: false.
+    invokeCalls.length = 0;
+    modelSelect.value = "local-qwen3-tts-1.7b";
+    modelSelect.dispatchEvent("change");
+    await flushAsync();
+    expect(invokeCalls).toContainEqual({
+      command: "translator_set_direction",
+      args: {
+        directionId: "microphone",
+        voiceCloneTtsModel: "local-qwen3-tts-1.7b",
+        voiceCloneEnabled: false,
+      },
+    });
+
+    // Oversized WAV (> 5 MiB) is rejected client-side without invoking the daemon.
+    invokeCalls.length = 0;
+    (uploadInput as unknown as { files: unknown[] }).files = [
+      {
+        size: 5 * 1024 * 1024 + 1,
+        arrayBuffer: async () => new ArrayBuffer(0),
+      },
+    ];
+    uploadInput.dispatchEvent("change");
+    await flushAsync();
+    expect(invokeCalls).toEqual([]);
+    expect(rootEl.textContent).toContain("максимум 5 МБ");
+
+    // Valid WAV acquires busy lock before arrayBuffer() resolves and uploads base64 to daemon.
+    let resolveBuf: ((buf: ArrayBuffer) => void) | null = null;
+    (uploadInput as unknown as { files: unknown[] }).files = [
+      {
+        size: 4,
+        arrayBuffer: () =>
+          new Promise<ArrayBuffer>((resolve) => {
+            resolveBuf = resolve;
+          }),
+      },
+    ];
+    uploadInput.dispatchEvent("change");
+    await flushAsync();
+    // Controls must already be locked while file.arrayBuffer() is pending!
+    expect(recordBtn.disabled).toBe(true);
+    expect(invokeCalls).toEqual([]);
+    resolveBuf!(new Uint8Array([0x52, 0x49, 0x46, 0x46]).buffer);
+    await flushAsync();
+    expect(invokeCalls).toContainEqual({
+      command: "translator_upload_voice_reference",
+      args: { wavBase64: "UklGRg==" },
+    });
+    expect(recordBtn.disabled).toBe(false);
+  });
 });
