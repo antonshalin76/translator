@@ -13,6 +13,7 @@ const CAPTURE_LATENCY_MS: u16 = 20;
 const CAPTURE_PROCESS_TIME_MS: u16 = 10;
 const PLAYBACK_LATENCY_MS: u16 = 160;
 const PLAYBACK_PROCESS_TIME_MS: u16 = 20;
+pub const PLAYBACK_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_SPEECH_CONFIRMATION_FRAMES: usize = 10;
 const MIN_SPEECH_CONFIRMATION_FRAMES: usize = 3;
 const MAX_SPEECH_CONFIRMATION_FRAMES: usize = 25;
@@ -826,17 +827,32 @@ impl PulsePcmPlayback {
     }
 
     pub async fn write_frame(&mut self, frame: &PcmFrame) -> Result<(), PulsePcmError> {
-        self.input
-            .write_all(frame.pcm())
+        self.write_frame_timeout(frame, PLAYBACK_WRITE_TIMEOUT)
             .await
-            .map_err(|_| PulsePcmError::Playback)
+    }
+
+    pub async fn write_frame_timeout(
+        &mut self,
+        frame: &PcmFrame,
+        timeout: Duration,
+    ) -> Result<(), PulsePcmError> {
+        match tokio::time::timeout(timeout, self.input.write_all(frame.pcm())).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => {
+                let _ = stop_child(&mut self.child).await;
+                Err(PulsePcmError::Playback)
+            }
+        }
     }
 
     pub async fn flush(&mut self) -> Result<(), PulsePcmError> {
-        self.input
-            .flush()
-            .await
-            .map_err(|_| PulsePcmError::Playback)
+        match tokio::time::timeout(PLAYBACK_WRITE_TIMEOUT, self.input.flush()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => {
+                let _ = stop_child(&mut self.child).await;
+                Err(PulsePcmError::Playback)
+            }
+        }
     }
 
     pub fn process_identity(&self) -> Option<crate::ProcessIdentity> {
@@ -922,6 +938,30 @@ mod tests {
             PulsePcmError::Stop
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn playback_write_frame_bounds_stalled_pipe_and_kills_child() {
+        let mut playback = shell_playback("exec sleep 30");
+        let format = StreamPcmFormat::provider_output_default();
+        let frame = PcmFrame::try_new(0, 0, format, vec![0x5a_u8; format.frame_bytes()]).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..256 {
+                playback.write_frame(&frame).await?;
+            }
+            Ok::<(), PulsePcmError>(())
+        })
+        .await;
+
+        let write_err = result
+            .expect("write_frame must time out internally instead of hanging forever on stalled pipe")
+            .unwrap_err();
+        assert!(matches!(write_err, PulsePcmError::Playback));
+        assert!(
+            playback.child.try_wait().unwrap().is_some(),
+            "stalled playback child must be killed and reaped after write timeout"
+        );
     }
 
     #[tokio::test]

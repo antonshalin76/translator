@@ -142,6 +142,18 @@ impl PulseResources {
         }
     }
 
+    fn reset_speaker_original_loopback(&self, store: &RuntimeStore) {
+        if let Err(error) = self
+            .original_loopbacks
+            .recycle_speaker(&store.snapshot())
+        {
+            tracing::warn!(
+                event = "speaker_original_loopback_reset_failed",
+                code = ?error.code()
+            );
+        }
+    }
+
     fn cleanup_graph(&mut self) {
         if let Err(error) = self.original_loopbacks.cleanup_all() {
             tracing::warn!(event = "original_loopback_cleanup_failed", code = ?error.code());
@@ -271,6 +283,11 @@ impl ManualRouteController for PulseManualRoutes {
             .with_active(|resources| resources.ensure_original_loopbacks(store));
     }
 
+    fn reset_speaker_original_loopback(&self, store: &RuntimeStore) {
+        self.resources
+            .with_active(|resources| resources.reset_speaker_original_loopback(store));
+    }
+
     fn reconcile(
         &self,
         stream_id: u32,
@@ -394,13 +411,29 @@ where
         Self { runner }
     }
 
-    fn ensure(&self, snapshot: &RuntimeSnapshot) -> Result<(), OriginalLoopbackError> {
-        let requests = original_loopback_requests(snapshot);
+    fn discover_all(
+        &self,
+    ) -> Result<HashMap<String, DiscoveredOriginalLoopback>, OriginalLoopbackError> {
         let sink_inputs: Vec<RawPulseStream> =
             self.run_json(&["--format=json", "list", "sink-inputs"])?;
         let source_outputs: Vec<RawPulseStream> =
             self.run_json(&["--format=json", "list", "source-outputs"])?;
-        let discovered = discover_original_loopbacks(&sink_inputs, &source_outputs);
+        let modules_output = self.run_pactl(
+            &["list", "short", "modules"],
+            OriginalLoopbackErrorCode::Discovery,
+        )?;
+        let modules_text = std::str::from_utf8(modules_output.stdout())
+            .map_err(|_| OriginalLoopbackError::new(OriginalLoopbackErrorCode::Discovery))?;
+        Ok(discover_original_loopbacks_with_modules(
+            &sink_inputs,
+            &source_outputs,
+            modules_text,
+        ))
+    }
+
+    fn ensure(&self, snapshot: &RuntimeSnapshot) -> Result<(), OriginalLoopbackError> {
+        let requests = original_loopback_requests(snapshot);
+        let discovered = self.discover_all()?;
         let mut keep_module_ids = HashSet::new();
         let mut missing_requests = Vec::new();
 
@@ -431,12 +464,23 @@ where
         Ok(())
     }
 
+    fn recycle_speaker(&self, snapshot: &RuntimeSnapshot) -> Result<(), OriginalLoopbackError> {
+        let discovered = self.discover_all()?;
+        let mut speaker_module_ids: Vec<_> = discovered
+            .iter()
+            .filter_map(|(module_id, loopback)| {
+                (loopback.media_name == SPEAKER_ORIGINAL_LOOPBACK).then_some(module_id.clone())
+            })
+            .collect();
+        speaker_module_ids.sort();
+        for module_id in speaker_module_ids {
+            self.unload_module(&module_id)?;
+        }
+        self.ensure(snapshot)
+    }
+
     fn cleanup_all(&self) -> Result<Vec<String>, OriginalLoopbackError> {
-        let sink_inputs: Vec<RawPulseStream> =
-            self.run_json(&["--format=json", "list", "sink-inputs"])?;
-        let source_outputs: Vec<RawPulseStream> =
-            self.run_json(&["--format=json", "list", "source-outputs"])?;
-        let discovered = discover_original_loopbacks(&sink_inputs, &source_outputs);
+        let discovered = self.discover_all()?;
         let mut module_ids: Vec<_> = discovered.keys().cloned().collect();
         module_ids.sort();
         for module_id in &module_ids {
@@ -494,6 +538,12 @@ where
     }
 }
 
+fn speaker_original_route_active(snapshot: &RuntimeSnapshot) -> bool {
+    snapshot.routes.as_ref().is_some_and(|routes| {
+        routes.active_route.is_some() || !routes.conflicting_stream_ids.is_empty()
+    })
+}
+
 fn original_loopback_requests(snapshot: &RuntimeSnapshot) -> Vec<OriginalLoopbackRequest> {
     let Some(devices) = snapshot.devices.as_ref() else {
         return Vec::new();
@@ -502,6 +552,7 @@ fn original_loopback_requests(snapshot: &RuntimeSnapshot) -> Vec<OriginalLoopbac
 
     let mut requests = Vec::new();
     if effective_mix.speaker_original_percent > 0
+        && speaker_original_route_active(snapshot)
         && let Some(sink) = devices.sink.selected.as_ref()
     {
         requests.push(OriginalLoopbackRequest {
@@ -546,9 +597,18 @@ fn original_loopback_load_args(request: &OriginalLoopbackRequest) -> Vec<String>
     ]
 }
 
+#[cfg(test)]
 fn discover_original_loopbacks(
     sink_inputs: &[RawPulseStream],
     source_outputs: &[RawPulseStream],
+) -> HashMap<String, DiscoveredOriginalLoopback> {
+    discover_original_loopbacks_with_modules(sink_inputs, source_outputs, "")
+}
+
+fn discover_original_loopbacks_with_modules(
+    sink_inputs: &[RawPulseStream],
+    source_outputs: &[RawPulseStream],
+    short_modules: &str,
 ) -> HashMap<String, DiscoveredOriginalLoopback> {
     let mut modules = HashMap::new();
     for input in sink_inputs {
@@ -572,6 +632,31 @@ fn discover_original_loopbacks(
         let module = discovered_loopback_entry(&mut modules, module_id, media_name);
         module.source_target_object =
             property(&output.properties, "target.object").map(str::to_owned);
+    }
+
+    for line in short_modules.lines() {
+        let mut fields = line.splitn(4, '\t');
+        let Some(module_id) = fields.next().map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(module_name) = fields.next() else {
+            continue;
+        };
+        if module_name != "module-loopback" {
+            continue;
+        }
+        let argument = fields.next().unwrap_or_default();
+        if !argument.contains("translator.owner=true") {
+            continue;
+        }
+        let media_name = if argument.contains(&format!("media.name={SPEAKER_ORIGINAL_LOOPBACK}")) {
+            SPEAKER_ORIGINAL_LOOPBACK
+        } else if argument.contains(&format!("media.name={MICROPHONE_ORIGINAL_LOOPBACK}")) {
+            MICROPHONE_ORIGINAL_LOOPBACK
+        } else {
+            continue;
+        };
+        let _ = discovered_loopback_entry(&mut modules, module_id, media_name);
     }
     modules
 }
@@ -1138,13 +1223,20 @@ async fn watcher_loop(
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut was_running = store.snapshot().translation_running;
     loop {
         interval.tick().await;
+        let is_running = store.snapshot().translation_running;
+        let just_stopped = was_running && !is_running;
+        was_running = is_running;
         let controller = controller.clone();
         let audio_mix = audio_mix.clone();
         let refresh_store = store.clone();
         if tokio::task::spawn_blocking(move || {
             controller.refresh(&refresh_store);
+            if just_stopped {
+                controller.reset_speaker_original_loopback(&refresh_store);
+            }
             let volumes = refresh_store.snapshot().effective_audio_mix();
             if let Err(error) = audio_mix.apply(volumes) {
                 tracing::warn!(event = "audio_mix_watchdog_apply_failed", code = error.code);
@@ -1185,11 +1277,19 @@ fn run_audio_graph_cleanup() -> ExitCode {
         Ok(path) => path,
         Err(error) => return print_graph_error(&error),
     };
+    let loopback_ids: Vec<u32> = match PulseOriginalLoopbacks::new(SystemCommandRunner).cleanup_all()
+    {
+        Ok(ids) => ids.into_iter().filter_map(|id| id.parse().ok()).collect(),
+        Err(_) => Vec::new(),
+    };
     let mut graph = PulseAudioGraph::new(SystemCommandRunner, journal_path);
     match graph.cleanup_owned() {
-        Ok(module_ids) => print_json(&serde_json::json!({
-            "unloaded_module_ids": module_ids
-        })),
+        Ok(mut module_ids) => {
+            module_ids.extend(loopback_ids);
+            print_json(&serde_json::json!({
+                "unloaded_module_ids": module_ids
+            }))
+        }
         Err(error) => print_graph_error(&error),
     }
 }
@@ -1240,14 +1340,17 @@ mod tests {
 
     use super::{
         DiscoveredOriginalLoopback, LifecycleProtected, MICROPHONE_ORIGINAL_LOOPBACK,
-        ManualRouteAdmission, OriginalLoopbackRequest, RawPulseStream, SPEAKER_ORIGINAL_LOOPBACK,
-        discover_original_loopbacks, maintain_audio_graph, manual_route_admission,
+        ManualRouteAdmission, OriginalLoopbackRequest, PulseOriginalLoopbacks, RawPulseStream,
+        SPEAKER_ORIGINAL_LOOPBACK, discover_original_loopbacks,
+        discover_original_loopbacks_with_modules, maintain_audio_graph, manual_route_admission,
         matching_original_loopbacks, original_loopback_load_args, original_loopback_requests,
     };
     use translator_audio::{
-        AcousticSafety, AecCapability, AudioEndpointState, AudioGraph, AudioGraphError,
-        AudioGraphState, DeviceHealth, DeviceSelectionState, DeviceState, EndpointRole,
-        GraphHealth, MIC_OUT_SINK, OutputMode, PhysicalDevice, REMOTE_IN_SINK,
+        AcousticSafety, AecCapability, AllowedApplication, AudioEndpointState, AudioGraph,
+        AudioGraphError, AudioGraphState, CommandResult, CommandRunError, CommandRunner,
+        DeviceHealth, DeviceSelectionState, DeviceState, EndpointRole, GraphHealth, IncomingRoute,
+        MIC_OUT_SINK, OutputMode, PhysicalDevice, REMOTE_IN_SINK, RouteMethod, RouteResolution,
+        RoutingState,
     };
     use translator_daemon::{AudioMixState, AudioOperationState, RuntimeSnapshot};
     use uuid::Uuid;
@@ -1317,6 +1420,25 @@ mod tests {
         assert!(manual_route_admission(AudioOperationState::Stopping).is_err());
     }
 
+    fn active_routing_state() -> RoutingState {
+        RoutingState {
+            candidates: Vec::new(),
+            source_outputs: Vec::new(),
+            conflicting_stream_ids: Vec::new(),
+            active_route: Some(IncomingRoute {
+                stream_id: 77,
+                application: AllowedApplication::Chrome,
+                stable_app_key: "chrome:google-chrome".to_owned(),
+                original_sink_id: 2,
+                original_sink_name: "alsa_output.headphones".to_owned(),
+                target_sink_name: REMOTE_IN_SINK.to_owned(),
+                route_method: RouteMethod::PulseMove,
+                pipewire_node_name: None,
+            }),
+            resolution: RouteResolution::Routed,
+        }
+    }
+
     #[test]
     fn original_loopback_requests_follow_original_mix_and_devices() {
         let mut snapshot = RuntimeSnapshot {
@@ -1328,6 +1450,7 @@ mod tests {
                 speaker_translation_percent: 100,
             },
             devices: Some(selected_devices()),
+            routes: Some(active_routing_state()),
             ..RuntimeSnapshot::default()
         };
         snapshot.directions[0].enabled = true;
@@ -1402,6 +1525,174 @@ mod tests {
                     sink: MIC_OUT_SINK.to_owned(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn speaker_original_loopback_is_omitted_when_no_incoming_route_is_active() {
+        let snapshot = RuntimeSnapshot {
+            translation_running: false,
+            devices: Some(selected_devices()),
+            routes: Some(translator_audio::RoutingState {
+                candidates: Vec::new(),
+                source_outputs: Vec::new(),
+                conflicting_stream_ids: Vec::new(),
+                active_route: None,
+                resolution: translator_audio::RouteResolution::NoCandidate,
+            }),
+            ..RuntimeSnapshot::default()
+        };
+
+        let requests = original_loopback_requests(&snapshot);
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.media_name == SPEAKER_ORIGINAL_LOOPBACK),
+            "idle daemon without an active incoming route must not keep speaker loopback attached to headphones"
+        );
+        assert!(
+            !original_loopback_requests(&RuntimeSnapshot {
+                routes: None,
+                ..snapshot
+            })
+            .iter()
+            .any(|request| request.media_name == SPEAKER_ORIGINAL_LOOPBACK),
+            "unknown route state must not attach speaker loopback to headphones"
+        );
+    }
+
+    #[test]
+    fn orphaned_streamless_loopback_modules_are_discovered_and_recycled_cleanly() {
+        let modules = "\
+536870917\tmodule-loopback\tsource=translator_remote_in.monitor sink=alsa_output.headphones source_output_properties=media.name=loopback-speaker-original translator.owner=true sink_input_properties=media.name=loopback-speaker-original translator.owner=true\t
+536870999\tmodule-loopback\tsource=other sink=other\t
+";
+        let discovered = discover_original_loopbacks_with_modules(&[], &[], modules);
+        assert_eq!(
+            discovered.get("536870917"),
+            Some(&DiscoveredOriginalLoopback {
+                media_name: SPEAKER_ORIGINAL_LOOPBACK,
+                source_target_object: None,
+                sink_target_object: None,
+            })
+        );
+        assert!(!discovered.contains_key("536870999"));
+
+        struct RecordingRunner {
+            calls: std::sync::Mutex<Vec<Vec<String>>>,
+            unloaded: std::sync::Mutex<bool>,
+        }
+        impl CommandRunner for RecordingRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[String],
+            ) -> Result<CommandResult, CommandRunError> {
+                self.calls.lock().unwrap().push(args.to_vec());
+                let is_unloaded = *self.unloaded.lock().unwrap();
+                match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                    ["--format=json", "list", "sink-inputs"] => {
+                        let body = if is_unloaded {
+                            "[]".to_owned()
+                        } else {
+                            serde_json::json!([{
+                                "properties": {
+                                    "media.name": SPEAKER_ORIGINAL_LOOPBACK,
+                                    "pulse.module.id": "536870917",
+                                    "target.object": "alsa_output.headphones"
+                                }
+                            }])
+                            .to_string()
+                        };
+                        Ok(CommandResult::success(body.into_bytes()))
+                    }
+                    ["--format=json", "list", "source-outputs"] => {
+                        let body = if is_unloaded {
+                            "[]".to_owned()
+                        } else {
+                            serde_json::json!([{
+                                "properties": {
+                                    "media.name": SPEAKER_ORIGINAL_LOOPBACK,
+                                    "pulse.module.id": "536870917",
+                                    "target.object": REMOTE_IN_SINK
+                                }
+                            }])
+                            .to_string()
+                        };
+                        Ok(CommandResult::success(body.into_bytes()))
+                    }
+                    ["list", "short", "modules"] => {
+                        let text = if is_unloaded {
+                            ""
+                        } else {
+                            "536870917\tmodule-loopback\tmedia.name=loopback-speaker-original translator.owner=true\n"
+                        };
+                        Ok(CommandResult::success(text.as_bytes().to_vec()))
+                    }
+                    ["unload-module", "536870917"] => {
+                        *self.unloaded.lock().unwrap() = true;
+                        Ok(CommandResult::success(Vec::new()))
+                    }
+                    ["load-module", "module-loopback", ..] => {
+                        Ok(CommandResult::success(b"536870918\n".to_vec()))
+                    }
+                    _ => Err(CommandRunError::SpawnFailed),
+                }
+            }
+        }
+
+        // 1. Recycle while routed: unloads stale speaker loopback and reloads a fresh one.
+        let routed_runner = RecordingRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+            unloaded: std::sync::Mutex::new(false),
+        };
+        let loopbacks = PulseOriginalLoopbacks::new(routed_runner);
+        let routed_snapshot = RuntimeSnapshot {
+            translation_running: false,
+            devices: Some(selected_devices()),
+            routes: Some(active_routing_state()),
+            ..RuntimeSnapshot::default()
+        };
+        loopbacks.recycle_speaker(&routed_snapshot).unwrap();
+        let calls = loopbacks.runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|args| args == &["unload-module", "536870917"]));
+        assert!(calls.iter().any(|args| {
+            args.first().map(String::as_str) == Some("load-module")
+                && args.iter().any(|arg| arg.contains(SPEAKER_ORIGINAL_LOOPBACK))
+        }));
+        drop(calls);
+
+        // 2. Recycle while idle (no active route): unloads speaker loopback and does NOT reload it.
+        let idle_runner = RecordingRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+            unloaded: std::sync::Mutex::new(false),
+        };
+        let idle_loopbacks = PulseOriginalLoopbacks::new(idle_runner);
+        let idle_snapshot = RuntimeSnapshot {
+            translation_running: false,
+            devices: Some(selected_devices()),
+            routes: Some(RoutingState {
+                candidates: Vec::new(),
+                source_outputs: Vec::new(),
+                conflicting_stream_ids: Vec::new(),
+                active_route: None,
+                resolution: RouteResolution::NoCandidate,
+            }),
+            ..RuntimeSnapshot::default()
+        };
+        idle_loopbacks.recycle_speaker(&idle_snapshot).unwrap();
+        let idle_calls = idle_loopbacks.runner.calls.lock().unwrap();
+        assert!(
+            idle_calls
+                .iter()
+                .any(|args| args == &["unload-module", "536870917"])
+        );
+        assert!(
+            !idle_calls.iter().any(|args| {
+                args.first().map(String::as_str) == Some("load-module")
+                    && args.iter().any(|arg| arg.contains(SPEAKER_ORIGINAL_LOOPBACK))
+            }),
+            "recycling when idle must never reload speaker loopback"
         );
     }
 

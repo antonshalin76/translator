@@ -149,8 +149,8 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn probe_requires_matching_generation_at_exact_one_second_deadline() {
-    assert_eq!(PROBE_TIMEOUT, Duration::from_secs(1));
+async fn probe_requires_matching_generation_at_exact_probe_deadline() {
+    assert_eq!(PROBE_TIMEOUT, Duration::from_secs(5));
     let probe_started = Arc::new(AtomicBool::new(false));
     let pending_runtime = FakeRuntime {
         probes: vec![
@@ -166,7 +166,7 @@ async fn probe_requires_matching_generation_at_exact_one_second_deadline() {
         (supervisor, result)
     });
     wait_until(|| probe_started.load(Ordering::Acquire)).await;
-    tokio::time::advance(Duration::from_millis(999)).await;
+    tokio::time::advance(PROBE_TIMEOUT - Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
     assert!(!pending.is_finished());
     tokio::time::advance(Duration::from_millis(1)).await;

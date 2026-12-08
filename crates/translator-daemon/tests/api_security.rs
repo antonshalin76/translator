@@ -3027,3 +3027,145 @@ async fn voice_clone_record_upload_delete_and_gate_invariants() {
         "local-qwen3-tts-1.7b"
     );
 }
+
+#[tokio::test]
+async fn stop_translation_resets_speaker_loopback_and_manual_route_syncs_loopbacks() {
+    struct TrackingManualRoutes {
+        refreshes: AtomicUsize,
+        speaker_resets: AtomicUsize,
+    }
+
+    impl ManualRouteController for TrackingManualRoutes {
+        fn reconcile(&self, _stream_id: u32) -> Result<RoutingState, RoutingSafeError> {
+            Ok(RoutingState {
+                candidates: Vec::new(),
+                source_outputs: Vec::new(),
+                conflicting_stream_ids: Vec::new(),
+                active_route: None,
+                resolution: RouteResolution::Routed,
+            })
+        }
+
+        fn refresh_original_loopbacks(&self, _store: &RuntimeStore) {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn reset_speaker_original_loopback(&self, _store: &RuntimeStore) {
+            self.speaker_resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingAudioMix {
+        applies: AtomicUsize,
+    }
+
+    impl AudioMixController for CountingAudioMix {
+        fn apply(&self, _volumes: AudioMixState) -> Result<(), ControlFailure> {
+            self.applies.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct StatefulTranslationController {
+        store: RuntimeStore,
+    }
+
+    impl TranslationController for StatefulTranslationController {
+        fn start(&self, _snapshot: RuntimeSnapshot) -> Result<(), ControlFailure> {
+            self.store.set_translation_running(true);
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), ControlFailure> {
+            if !self.store.snapshot().translation_running {
+                return Err(ControlFailure {
+                    status: StatusCode::CONFLICT,
+                    code: "translation_not_running",
+                });
+            }
+            self.store.set_translation_running(false);
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.store.snapshot().translation_running
+        }
+    }
+
+    let store = RuntimeStore::default();
+    let manual_routes = Arc::new(TrackingManualRoutes {
+        refreshes: AtomicUsize::new(0),
+        speaker_resets: AtomicUsize::new(0),
+    });
+    let audio_mix = Arc::new(CountingAudioMix {
+        applies: AtomicUsize::new(0),
+    });
+    let controller = Arc::new(StatefulTranslationController {
+        store: store.clone(),
+    });
+    let router = build_router_with_controllers(
+        store,
+        ControlToken::parse(TOKEN).unwrap(),
+        ApiLimits::default(),
+        ApiControllers {
+            manual_routes: Some(manual_routes.clone()),
+            audio_mix: Some(audio_mix.clone()),
+            translation: Some(controller),
+            ..ApiControllers::default()
+        },
+    );
+
+    // Manual route override must immediately refresh loopbacks and apply audio mix.
+    let routed = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/routes/manual-override",
+            Some(TOKEN),
+            Body::from(r#"{"stream_id":42}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(routed.status(), StatusCode::OK);
+    assert_eq!(manual_routes.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(audio_mix.applies.load(Ordering::SeqCst), 1);
+
+    // Start then stop: stop must recycle/reset speaker loopback.
+    let started = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/start",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+
+    let stopped = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/stop",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), StatusCode::OK);
+    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 1);
+
+    // Calling stop again while already stopped still resets any stale speaker loopback.
+    let stopped_again = router
+        .oneshot(request(
+            Method::POST,
+            "/v1/translation/stop",
+            Some(TOKEN),
+            Body::from("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stopped_again.status(), StatusCode::CONFLICT);
+    assert_eq!(manual_routes.speaker_resets.load(Ordering::SeqCst), 2);
+}

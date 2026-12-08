@@ -41,6 +41,8 @@ const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const PROVIDER_HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const START_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const PLAYBACK_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const DIRECTION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAYBACK_QUEUE_CAPACITY_MS: u32 = 10_000;
 const PLAYBACK_PREROLL_FRAMES: usize = 4;
@@ -328,14 +330,18 @@ impl ProcessDuplexRunner {
                 lifecycle.abort_start();
                 let _ = stop_sender.send(true);
                 drop(ack_receiver);
-                let _ = thread.join();
+                if done_receiver.recv_timeout(STOP_TIMEOUT).is_ok() {
+                    let _ = thread.join();
+                }
                 Err(error)
             }
             Err(_) => {
                 lifecycle.abort_start();
                 let _ = stop_sender.send(true);
                 drop(ack_receiver);
-                let _ = thread.join();
+                if done_receiver.recv_timeout(STOP_TIMEOUT).is_ok() {
+                    let _ = thread.join();
+                }
                 Err(DuplexRuntimeError::StartFailed)
             }
         }
@@ -1037,6 +1043,21 @@ async fn wait_slot(
     }
 }
 
+async fn join_direction_task_bounded(
+    mut task: tokio::task::JoinHandle<Result<DirectionExit, DuplexRuntimeError>>,
+) -> Option<Result<DirectionExit, DuplexRuntimeError>> {
+    match tokio::time::timeout(DIRECTION_STOP_TIMEOUT, &mut task).await {
+        Ok(Ok(result)) => Some(result),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            tracing::warn!(event = "direction_stop_timed_out_aborting");
+            task.abort();
+            let _ = task.await;
+            None
+        }
+    }
+}
+
 async fn stop_all_for_shutdown(
     mic_slot: &mut Option<RunningDirection>,
     speaker_slot: &mut Option<RunningDirection>,
@@ -1051,13 +1072,16 @@ async fn stop_all_for_shutdown(
     }
     match (mic, speaker) {
         (Some(m), Some(s)) => {
-            let _ = tokio::join!(m.task, s.task);
+            let _ = tokio::join!(
+                join_direction_task_bounded(m.task),
+                join_direction_task_bounded(s.task),
+            );
         }
         (Some(m), None) => {
-            let _ = m.task.await;
+            let _ = join_direction_task_bounded(m.task).await;
         }
         (None, Some(s)) => {
-            let _ = s.task.await;
+            let _ = join_direction_task_bounded(s.task).await;
         }
         (None, None) => {}
     }
@@ -1072,8 +1096,8 @@ async fn stop_direction_slot(
     };
     let _ = running.stop_sender.send(true);
     let exited_cleanly = matches!(
-        running.task.await,
-        Ok(Ok(DirectionExit::Stopped | DirectionExit::RestartRequired))
+        join_direction_task_bounded(running.task).await,
+        Some(Ok(DirectionExit::Stopped | DirectionExit::RestartRequired))
     );
     if !exited_cleanly {
         return false;
@@ -1209,7 +1233,15 @@ async fn run_process_duplex(
     .map_err(|_| DuplexRuntimeError::StartFailed)?
     .with_extra_env(config.sidecar_env.clone());
     let mut supervisor = SidecarSupervisor::new(runtime);
-    if let Err(error) = supervisor.start().await {
+    let start_result = tokio::select! {
+        biased;
+        _ = wait_for_stop(&mut stop) => {
+            let _ = supervisor.shutdown().await;
+            return Ok(());
+        }
+        result = supervisor.start() => result,
+    };
+    if let Err(error) = start_result {
         let _ = ack.send(Err(DuplexRuntimeError::StartFailed));
         tracing::error!(event = "provider_start_failed", code = ?error);
         return Err(DuplexRuntimeError::StartFailed);
@@ -1663,6 +1695,7 @@ struct PlaybackBufferState {
 struct PlaybackBuffer {
     state: Arc<Mutex<PlaybackBufferState>>,
     notify: Arc<Notify>,
+    closed_tx: watch::Sender<bool>,
 }
 
 enum PlaybackPop {
@@ -1673,6 +1706,7 @@ enum PlaybackPop {
 
 impl PlaybackBuffer {
     fn new(capacity_ms: u32) -> Self {
+        let (closed_tx, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(PlaybackBufferState {
                 queue: BoundedPcmQueue::with_capacity_ms(capacity_ms),
@@ -1680,6 +1714,7 @@ impl PlaybackBuffer {
                 closed: false,
             })),
             notify: Arc::new(Notify::new()),
+            closed_tx,
         }
     }
 
@@ -1705,7 +1740,13 @@ impl PlaybackBuffer {
         state.queue.clear();
         state.metadata.clear();
         drop(state);
-        self.notify.notify_one();
+        let _ = self.closed_tx.send(true);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_closed(&self) {
+        let mut rx = self.closed_tx.subscribe();
+        wait_for_stop(&mut rx).await;
     }
 
     fn try_pop(&self) -> PlaybackPop {
@@ -1958,6 +1999,20 @@ async fn drive_playback_smoothing_with_tap<W: PlaybackSink>(
     observer: &dyn DuplexRuntimeObserver,
     video_tap: Option<PlaybackVideoTap>,
 ) -> Result<(), &'static str> {
+    tokio::select! {
+        biased;
+        _ = buffer.wait_closed() => Ok(()),
+        result = drive_playback_smoothing_inner(direction_id, buffer, sink, observer, video_tap) => result,
+    }
+}
+
+async fn drive_playback_smoothing_inner<W: PlaybackSink>(
+    direction_id: AudioDirection,
+    buffer: &PlaybackBuffer,
+    sink: &mut W,
+    observer: &dyn DuplexRuntimeObserver,
+    video_tap: Option<PlaybackVideoTap>,
+) -> Result<(), &'static str> {
     let mut streaming = false;
     let mut onset_pending = false;
     let mut silent_frames: usize = 0;
@@ -2156,16 +2211,29 @@ where
     }
 }
 
+async fn stop_playback_worker(
+    playback_buffer: &PlaybackBuffer,
+    playback_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    playback_buffer.close();
+    if let Some(mut task) = playback_task.take()
+        && tokio::time::timeout(PLAYBACK_TASK_STOP_TIMEOUT, &mut task)
+            .await
+            .is_err()
+    {
+        tracing::warn!(event = "playback_worker_stop_timed_out_aborting");
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 async fn teardown_direction_stop(
     playback_buffer: &PlaybackBuffer,
     playback_task: &mut Option<tokio::task::JoinHandle<()>>,
     direction: &mut PreparedDirection,
     generation_only: bool,
 ) -> Result<DirectionExit, DuplexRuntimeError> {
-    playback_buffer.close();
-    if let Some(task) = playback_task.take() {
-        let _ = task.await;
-    }
+    stop_playback_worker(playback_buffer, playback_task).await;
     if generation_only {
         close_direction(direction, CloseRequestReason::ProviderSwitch)
             .await
@@ -2492,10 +2560,7 @@ async fn run_direction(
             }
         }
     };
-    playback_buffer.close();
-    if let Some(task) = playback_task.take() {
-        let _ = task.await;
-    }
+    stop_playback_worker(&playback_buffer, &mut playback_task).await;
     let _ = direction.capture.stop().await;
     if let Some(playback) = direction.playback.as_mut() {
         let _ = playback.stop().await;
@@ -3625,5 +3690,75 @@ mod tests {
 
         buffer.close();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn playback_smoothing_unblocks_immediately_when_buffer_closes_during_stalled_write() {
+        struct StalledSink {
+            started: Arc<Notify>,
+        }
+        impl PlaybackSink for StalledSink {
+            async fn write_frame(&mut self, _frame: &PcmFrame) -> Result<(), &'static str> {
+                self.started.notify_one();
+                std::future::pending::<Result<(), &'static str>>().await
+            }
+        }
+
+        let buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
+        let observer = Arc::new(RecordingObserver::default());
+        let started = Arc::new(Notify::new());
+        let mut sink = StalledSink {
+            started: Arc::clone(&started),
+        };
+        let worker_buffer = buffer.clone();
+        let worker_observer = Arc::clone(&observer);
+        let task = tokio::spawn(async move {
+            drive_playback_smoothing_with_tap(
+                AudioDirection::Speaker,
+                &worker_buffer,
+                &mut sink,
+                worker_observer.as_ref(),
+                None,
+            )
+            .await
+        });
+
+        let uid = uuid::Uuid::new_v4();
+        for seq in 0..PLAYBACK_PREROLL_FRAMES as u64 {
+            buffer.push_frame(
+                pcm_frame_with_sample(seq, 5_000),
+                QueuedPlaybackMetadata {
+                    utterance_id: uid,
+                    sequence: seq,
+                    provider_monotonic_ns: seq * 20_000_000,
+                    enqueued_monotonic_ns: seq * 20_000_000,
+                },
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("stalled sink must be entered");
+
+        buffer.close();
+        let finished = tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .expect("closing playback buffer must cancel an in-flight stalled write immediately");
+        finished.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_playback_worker_and_direction_join_abort_wedged_tasks_at_deadline() {
+        let buffer = PlaybackBuffer::new(PLAYBACK_QUEUE_CAPACITY_MS);
+        let mut wedged_playback = Some(tokio::spawn(async {
+            std::future::pending::<()>().await;
+        }));
+        stop_playback_worker(&buffer, &mut wedged_playback).await;
+        assert!(wedged_playback.is_none());
+
+        let wedged_direction = tokio::spawn(async {
+            std::future::pending::<Result<DirectionExit, DuplexRuntimeError>>().await
+        });
+        let joined = join_direction_task_bounded(wedged_direction).await;
+        assert!(joined.is_none());
     }
 }

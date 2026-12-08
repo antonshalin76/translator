@@ -119,6 +119,8 @@ pub trait ManualRouteController: Send + Sync {
 
     fn refresh_original_loopbacks(&self, _store: &RuntimeStore) {}
 
+    fn reset_speaker_original_loopback(&self, _store: &RuntimeStore) {}
+
     fn restore(&self) -> Result<(), RoutingSafeError> {
         Ok(())
     }
@@ -419,6 +421,7 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
             if tokio::task::spawn_blocking(move || {
                 if let Some(manual_routes) = manual_routes {
                     manual_routes.refresh_audio_state(&store);
+                    manual_routes.reset_speaker_original_loopback(&store);
                 }
                 if let Some(audio_mix) = audio_mix
                     && let Err(error) = audio_mix.apply(store.snapshot().effective_audio_mix())
@@ -439,8 +442,31 @@ async fn stop_translation(State(state): State<ApiState>) -> axum::response::Resp
         }
         Ok(Err(error)) => {
             if error.code == "translation_not_running" {
-                sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
+                let manual_routes = state.manual_routes;
+                let audio_mix = state.audio_mix;
+                let store = state.store.clone();
+                if manual_routes.is_some() || audio_mix.is_some() {
+                    let result = tokio::task::spawn_blocking(move || {
+                        if let Some(routes) = manual_routes {
+                            routes.refresh_audio_state(&store);
+                            routes.reset_speaker_original_loopback(&store);
+                            routes.refresh_original_loopbacks(&store);
+                        }
+                        if let Some(audio_mix) = audio_mix
+                            && let Err(error) =
+                                audio_mix.apply(store.snapshot().effective_audio_mix())
+                        {
+                            tracing::warn!(event = "audio_mix_sync_failed", code = error.code);
+                        }
+                    })
                     .await;
+                    if result.is_err() {
+                        tracing::warn!(
+                            event = "audio_mix_sync_failed",
+                            code = "audio_mix_sync_join_failed"
+                        );
+                    }
+                }
             }
             ProblemDetails::new(error.status, error.code).into_response()
         }
@@ -812,7 +838,7 @@ async fn manual_route_override(
     State(state): State<ApiState>,
     Json(patch): Json<ManualRoutePatch>,
 ) -> axum::response::Response {
-    let Some(controller) = state.manual_routes else {
+    let Some(controller) = state.manual_routes.clone() else {
         return ProblemDetails::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "routing_controller_unavailable",
@@ -823,6 +849,8 @@ async fn manual_route_override(
     match result {
         Ok(Ok(routes)) => {
             state.store.set_routes(routes);
+            sync_effective_audio_mix(state.manual_routes, state.audio_mix, state.store.clone())
+                .await;
             Json(state.store.snapshot()).into_response()
         }
         Ok(Err(error)) => {

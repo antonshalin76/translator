@@ -12,7 +12,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const CLOSE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_START_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
