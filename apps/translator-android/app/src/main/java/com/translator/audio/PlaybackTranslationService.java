@@ -297,11 +297,7 @@ public final class PlaybackTranslationService extends Service {
         mintRequest = broker.mint(session, language, echo, mode, (call, code, token) -> {
             mintRequest = null;
             if (code != 200 || token == null || !token.startsWith("auth_tokens/")) {
-                finish(switch (code) {
-                    case 401 -> R.string.error_sign_in_again;
-                    case 429 -> R.string.error_broker_quota;
-                    default -> R.string.error_broker;
-                });
+                finish(BrokerClient.translationError(code, R.string.error_broker));
                 return;
             }
             replaceSession(() -> {

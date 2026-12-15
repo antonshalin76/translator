@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -22,7 +21,6 @@ import (
 
 const (
 	challengeTTL         = 2 * time.Minute
-	sessionTTL           = 8 * time.Hour
 	maxPendingChallenges = 64
 	maxSessions          = 64
 	credentialBytes      = 32
@@ -84,7 +82,9 @@ type broker struct {
 	challenges          map[string]pendingChallenge
 	authClients         map[netip.Addr]*authClient
 	activeVerifications int
-	sessions            map[[sha256.Size]byte]time.Time
+	sessions            map[string]time.Time
+	sessionFile         string
+	sessionScope        string
 }
 
 func newBroker(owner owner, verify func(context.Context, string) (identity, error),
@@ -96,7 +96,7 @@ func newBroker(owner owner, verify func(context.Context, string) (identity, erro
 		voiceSlots:  make(chan struct{}, 2),
 		challenges:  make(map[string]pendingChallenge),
 		authClients: make(map[netip.Addr]*authClient),
-		sessions:    make(map[[sha256.Size]byte]time.Time),
+		sessions:    make(map[string]time.Time),
 	}
 }
 
@@ -180,24 +180,33 @@ func (b *broker) createSession(nonce string) (string, int) {
 	if !now.Before(b.challenges[nonce].expires) {
 		return "", http.StatusUnauthorized
 	}
-	removeExpired(b.sessions, now)
 	if len(b.sessions) >= maxSessions {
 		return "", http.StatusTooManyRequests
 	}
 	delete(b.challenges, nonce)
 	token := randomCredential()
-	b.sessions[sha256.Sum256([]byte(token))] = now.Add(sessionTTL)
+	key := digest(token)
+	b.sessions[key] = now.UTC()
+	if err := b.saveSessions(); err != nil {
+		delete(b.sessions, key)
+		return "", http.StatusServiceUnavailable
+	}
 	return token, http.StatusOK
 }
 
 func (b *broker) signOut(w http.ResponseWriter, r *http.Request) {
 	token := sessionKey(r)
 	b.mu.Lock()
-	valid := b.now().Before(b.sessions[token])
-	delete(b.sessions, token)
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	created, valid := b.sessions[token]
 	if !valid {
 		http.Error(w, "sign-in required", http.StatusUnauthorized)
+		return
+	}
+	delete(b.sessions, token)
+	if err := b.saveSessions(); err != nil {
+		b.sessions[token] = created
+		http.Error(w, "could not save sign-out", http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -239,10 +248,11 @@ func (b *broker) liveToken(w http.ResponseWriter, r *http.Request) {
 	respond(w, "token", live)
 }
 
-func (b *broker) validSession(token [sha256.Size]byte) bool {
+func (b *broker) validSession(token string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.now().Before(b.sessions[token])
+	_, valid := b.sessions[token]
+	return valid
 }
 
 func randomCredential() string {
@@ -251,20 +261,12 @@ func randomCredential() string {
 	return base64.RawURLEncoding.EncodeToString(bytes[:])
 }
 
-func sessionKey(r *http.Request) [sha256.Size]byte {
+func sessionKey(r *http.Request) string {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || len(token) != base64.RawURLEncoding.EncodedLen(credentialBytes) {
-		return [sha256.Size]byte{}
+		return ""
 	}
-	return sha256.Sum256([]byte(token))
-}
-
-func removeExpired[K comparable](items map[K]time.Time, now time.Time) {
-	for key, until := range items {
-		if !now.Before(until) {
-			delete(items, key)
-		}
-	}
+	return digest(token)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {

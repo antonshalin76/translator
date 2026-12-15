@@ -368,6 +368,24 @@ public final class LiveTranslationTest {
     }
 
     @Test
+    public void clonedVoiceDistinguishesExpiredSessionFromVoiceAndQuotaErrors() throws Exception {
+        BrokerClient broker = new BrokerClient(endpoint.newBuilder().encodedPath("/").build(), client);
+        for (int[] outcome : new int[][]{{401, R.string.error_sign_in_again},
+                {409, R.string.error_voice}, {429, R.string.error_broker_quota}, {502, R.string.error_voice}}) {
+            server.enqueue(new MockResponse().setResponseCode(outcome[0]));
+            VoiceClone voice = new VoiceClone(broker, "test-session");
+            try {
+                JSONObject transcript = new JSONObject().put("text", "Hello").put("finished", true);
+                voice.accept(new JSONObject().put("outputTranscription", transcript),
+                        (generation, pcm) -> true, results::add);
+                assertEquals(Integer.valueOf(outcome[1]), results.poll(5, TimeUnit.SECONDS));
+            } finally {
+                voice.close();
+            }
+        }
+    }
+
+    @Test
     public void clonedVoiceSpeaksCompletedTranslationsAndCancelsInterruptedRequests() throws Exception {
         acceptWebSocket();
         server.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));

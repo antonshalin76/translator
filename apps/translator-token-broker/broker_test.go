@@ -341,7 +341,7 @@ func TestMintRateBudget(t *testing.T) {
 	}
 }
 
-func TestExpiredSessionAndProviderFailures(t *testing.T) {
+func TestPersistentSessionAndProviderFailures(t *testing.T) {
 	now := time.Now()
 	issueErr := errQuota
 	b := newBroker(owner{}, nil, func(context.Context, liveTokenRequest, time.Time) (string, error) {
@@ -358,7 +358,9 @@ func TestExpiredSessionAndProviderFailures(t *testing.T) {
 	if strings.Contains(got.Body.String(), "private upstream details") {
 		t.Fatal("upstream error was disclosed")
 	}
-	now = now.Add(sessionTTL)
+	now = now.AddDate(10, 0, 0)
+	requireStatus(t, do(h, "POST", "/v1/live-token", session, settings), http.StatusBadGateway)
+	requireStatus(t, do(h, "DELETE", "/v1/session", session, ""), http.StatusNoContent)
 	requireStatus(t, do(h, "POST", "/v1/live-token", session, settings), http.StatusUnauthorized)
 }
 

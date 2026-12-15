@@ -58,6 +58,15 @@ final class BrokerClient {
         void cancel();
     }
 
+    static int translationError(int status, int defaultError) {
+        return switch (status) {
+            case 401 -> R.string.error_sign_in_again;
+            case 409 -> R.string.error_voice;
+            case 429 -> R.string.error_broker_quota;
+            default -> defaultError;
+        };
+    }
+
     PendingMint mint(String session, String language, boolean echo, VoiceMode voiceMode, Result result) {
         JSONObject body = json("targetLanguageCode", language);
         try {
@@ -97,7 +106,13 @@ final class BrokerClient {
     }
 
     void signOut(String session) {
-        send("DELETE", "v1/session", session, null, null, (call, status, value) -> {});
+        signOut(session, () -> {});
+    }
+
+    void signOut(String session, Runnable confirmed) {
+        send("DELETE", "v1/session", session, null, null, (call, status, value) -> {
+            if (status == 204 || status == 401) confirmed.run();
+        });
     }
 
     Call voiceCall(String session, String text) {

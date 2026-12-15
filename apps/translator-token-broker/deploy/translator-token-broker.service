@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 DynamicUser=yes
+StateDirectory=translator-token-broker
+StateDirectoryMode=0700
 EnvironmentFile=/etc/translator-token-broker/broker.env
 LoadCredential=gemini-api-key:/etc/translator-token-broker/gemini-api-key
 LoadCredential=gemini-voice-id:/etc/translator-token-broker/gemini-voice-id

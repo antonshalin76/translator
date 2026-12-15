@@ -15,7 +15,11 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.ProviderException;
+import java.util.UUID;
+import java.util.function.BiConsumer;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -43,6 +47,58 @@ final class SavedBrokerSession {
         this.file = file;
         this.alias = alias;
         brokerIdentity = (brokerUrl + '\0' + clientId).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private SavedBrokerSession(File pending, SavedBrokerSession owner) {
+        file = pending;
+        alias = owner.alias;
+        brokerIdentity = (new String(owner.brokerIdentity, StandardCharsets.UTF_8) + '\0' + pending.getName())
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    static String fingerprint(String token) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.US_ASCII));
+            StringBuilder prefix = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                prefix.append(Character.forDigit((hash[i] & 255) >>> 4, 16));
+                prefix.append(Character.forDigit(hash[i] & 15, 16));
+            }
+            return prefix.toString();
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    // Save the old grant for revocation before committing a switch or local sign-out.
+    // If interrupted before commit, the saved login still wins.
+    boolean replace(String previous, String next) {
+        synchronized (LOCK) {
+            if (previous == null) return save(next);
+            if (previous.equals(next)) return true;
+            var pending = new SavedBrokerSession(new File(file.getPath() + ".revoke-" + UUID.randomUUID()), this);
+            if (!pending.save(previous)) return false;
+            if (next == null ? clear() : save(next)) return true;
+            pending.clear();
+            return false;
+        }
+    }
+
+    void revokePrevious(BiConsumer<String, Runnable> revoke) {
+        synchronized (LOCK) {
+            File[] files = file.getParentFile().listFiles((dir, name) ->
+                    name.startsWith(file.getName() + ".revoke-") && !name.endsWith(".new"));
+            if (files == null || files.length == 0) return;
+            String current = load();
+            if (current == null && file.exists()) return;
+            for (File entry : files) {
+                var pending = new SavedBrokerSession(entry, this);
+                String token = pending.load();
+                if (token == null) continue;
+                if (token.equals(current)) pending.clear();
+                else revoke.accept(token, pending::clear);
+            }
+        }
     }
 
     String load() {

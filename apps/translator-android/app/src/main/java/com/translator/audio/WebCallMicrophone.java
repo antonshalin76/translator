@@ -311,12 +311,7 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
     static int sessionError(Context context, int code, String token) {
         if (code == 200 && token != null && token.startsWith("auth_tokens/")) return 0;
         if (code == 401) new SavedBrokerSession(context).clear();
-        return switch (code) {
-            case 401 -> R.string.error_sign_in_again;
-            case 409 -> R.string.error_voice;
-            case 429 -> R.string.error_broker_quota;
-            default -> R.string.error_broker;
-        };
+        return BrokerClient.translationError(code, R.string.error_broker);
     }
 
     private void resetPlayout() {
@@ -354,6 +349,7 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
     public void onClosed(int message) {
         live = null;
         main.removeCallbacks(checkRenderer);
+        if (message == R.string.error_sign_in_again) new SavedBrokerSession(context).clear();
         if (stopping) {
             stopping = false;
             Runnable next = replacement;

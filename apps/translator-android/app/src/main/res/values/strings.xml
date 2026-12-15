@@ -111,7 +111,8 @@
     <string name="error_setup">Google sign-in is unavailable in this build.</string>
     <string name="error_google_login">Could not sign in with Google. Try again.</string>
     <string name="error_google_account">This Google account is unauthorized for Translator.</string>
-    <string name="error_sign_in_again">Your session has expired. Sign in again.</string>
+    <string name="login_fingerprint">Google account · Login ID\n%1$s</string>
+    <string name="error_sign_in_again">This sign-in is no longer valid. Sign in again.</string>
     <string name="error_save_account">Could not save your sign-in. Try again.</string>
     <string name="error_clear_account">Could not remove the saved sign-in. Try signing out again.</string>
     <string name="error_broker">The Translator server is unavailable. Try again.</string>

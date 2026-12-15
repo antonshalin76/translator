@@ -1090,7 +1090,8 @@ function updateDirectionPanel(
     const cloudAvailable = Boolean(
       vc ? vc.cloud_available : state.snapshot.voice_clone_available,
     );
-    const canChooseModel = localRuntimeAvailable || cloudAvailable;
+    const canChooseModel = cloudAvailable ||
+      (localRuntimeAvailable && (!state.snapshot.translation_running || localRefPresent));
     const modelDisabled = controlsLocked || recordingActive || !canChooseModel;
     if (panel.voiceCloneModelSelect.disabled !== modelDisabled) {
       panel.voiceCloneModelSelect.disabled = modelDisabled;

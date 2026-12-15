@@ -5,8 +5,11 @@ The app translates its own microphone input and plays the result on the device.
 Use headphones to reduce feedback. You can change the target language and
 outgoing voice during translation.
 
-The app restores its saved broker session after a restart. Open **Google account**
-to switch accounts or sign out. Sign in again if the broker session has expired.
+Sign-in persists across app and server restarts until you sign out or switch
+accounts under **Google account**. Canceling a switch keeps the previous login.
+The Android Keystore protects the saved login. Offline sign-out takes effect
+locally immediately. Translator retries server revocation the next time it
+opens. A server-side revocation or clearing app data requires a fresh sign-in.
 
 ## Calls inside Translator
 

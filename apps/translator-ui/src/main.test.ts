@@ -955,6 +955,11 @@ describe("DOM control stability across status polls", () => {
     expect(uploadBtn.disabled).toBe(false);
     expect(deleteBtn.hidden).toBe(true);
 
+    currentSnapshot = { ...currentSnapshot, translation_running: true };
+    intervalCallback?.();
+    await flushAsync();
+    expect(modelSelect.disabled).toBe(true);
+
     // Quarantined reference (not usable for translation, but stored/backup files remain): toggle stays disabled while Delete is exposed!
     currentSnapshot = makeSnapshot({
       voice_clone_available: false,

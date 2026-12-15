@@ -190,10 +190,8 @@ final class VoiceClone {
         }
         int error = 0;
         try (Response response = request.execute()) {
-            if (response.code() == 429) {
-                error = R.string.error_broker_quota;
-            } else if (!response.isSuccessful()) {
-                error = R.string.error_voice;
+            if (!response.isSuccessful()) {
+                error = BrokerClient.translationError(response.code(), R.string.error_voice);
             } else {
                 playWav(readWav(response.body()), turn, playback);
             }

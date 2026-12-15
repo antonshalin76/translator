@@ -70,6 +70,18 @@ public final class BrokerClientTest {
             server.enqueue(new MockResponse().setResponseCode(401).setBody("{\"token\":\"invalid\"}"));
             broker.mint("expired-session", "en", false, VoiceMode.NATIVE, capture);
             assertEquals(new Receipt(401, null), replies.poll(5, TimeUnit.SECONDS));
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
+            var confirmed = new ArrayBlockingQueue<Integer>(3);
+            for (int code : new int[]{503, 204, 401}) {
+                server.enqueue(new MockResponse().setResponseCode(code));
+                broker.signOut("old-session", () -> confirmed.add(code));
+                var logout = server.takeRequest(5, TimeUnit.SECONDS);
+                assertNotNull(logout);
+                assertEquals("DELETE", logout.getMethod());
+                assertEquals("/v1/session", logout.getPath());
+                assertEquals("Bearer old-session", logout.getHeader("Authorization"));
+                if (code != 503) assertEquals(Integer.valueOf(code), confirmed.poll(5, TimeUnit.SECONDS));
+            }
         }
     }
 }

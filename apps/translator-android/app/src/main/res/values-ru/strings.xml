@@ -111,7 +111,8 @@
     <string name="error_setup">В этой сборке вход через Google не настроен.</string>
     <string name="error_google_login">Не удалось войти через Google. Попробуйте снова.</string>
     <string name="error_google_account">У этого аккаунта Google нет доступа к Translator.</string>
-    <string name="error_sign_in_again">Сеанс истёк. Войдите снова.</string>
+    <string name="login_fingerprint">Аккаунт Google · ID входа\n%1$s</string>
+    <string name="error_sign_in_again">Сохранённый вход больше не действует. Войдите снова.</string>
     <string name="error_save_account">Не удалось сохранить вход. Попробуйте ещё раз.</string>
     <string name="error_clear_account">Не удалось удалить сохранённый вход. Попробуйте выйти ещё раз.</string>
     <string name="error_broker">Сервер Translator недоступен. Попробуйте снова.</string>

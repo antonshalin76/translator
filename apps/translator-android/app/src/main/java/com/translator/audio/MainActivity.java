@@ -187,6 +187,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     protected void onStart() {
         super.onStart();
         visible = true;
+        if (broker != null) savedSession.revokePrevious(broker::signOut);
         language = preferences.getInt("language", 0);
         incomingLanguage = preferences.getInt("incoming_language", 1);
         target.setText(LANGUAGES[language]);
@@ -457,17 +458,10 @@ public final class MainActivity extends Activity implements LiveTranslation.List
                     session.stop(0);
                 }
             } else {
-                if (code == 401) {
-                    forgetExpiredSession();
-                }
-                int failure = switch (code) {
-                    case 401 -> R.string.error_sign_in_again;
-                    case 409 -> R.string.error_voice;
-                    case 429 -> R.string.error_broker_quota;
-                    default -> R.string.error_broker;
-                };
+                int failure = BrokerClient.translationError(code, R.string.error_broker);
                 if (session != null) stopMicrophone(failure);
                 else {
+                    if (code == 401) forgetExpiredSession();
                     showStatus(R.string.status_ready);
                     showMicrophoneFailure(failure);
                 }
@@ -532,6 +526,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         Runnable next = nextMicrophone;
         nextMicrophone = null;
         showStatus(R.string.status_ready);
+        if (message == R.string.error_sign_in_again) forgetExpiredSession();
         if (message != 0) incomingSelected = false;
         errorMessage = message;
         if (next != null && visible && message == 0) next.run();
@@ -595,7 +590,8 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             signIn(false);
             return;
         }
-        new AlertDialog.Builder(ui).setTitle(R.string.manage_google_account)
+        new AlertDialog.Builder(ui).setTitle(ui.getString(R.string.login_fingerprint,
+                        SavedBrokerSession.fingerprint(brokerSession)))
                 .setItems(new String[]{ui.getString(R.string.switch_account), ui.getString(R.string.sign_out)},
                         (dialog, choice) -> {
                             if (choice == 0) {
@@ -614,12 +610,9 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             login = null;
             accountError = message;
             if (token != null) {
-                if (savedSession.save(token)) {
-                    String previous = brokerSession;
+                if (savedSession.replace(brokerSession, token)) {
                     brokerSession = token;
-                    if (previous != null && !previous.equals(token)) {
-                        broker.signOut(previous);
-                    }
+                    savedSession.revokePrevious(broker::signOut);
                 } else {
                     broker.signOut(token);
                     accountError = R.string.error_save_account;
@@ -633,9 +626,9 @@ public final class MainActivity extends Activity implements LiveTranslation.List
 
     private void signOut() {
         accountError = 0;
-        if (savedSession.clear()) {
-            broker.signOut(brokerSession);
+        if (savedSession.replace(brokerSession, null)) {
             brokerSession = null;
+            savedSession.revokePrevious(broker::signOut);
             clearingCredentialState = true;
             GoogleLogin.clearCredentialState(this, null, () -> {
                 clearingCredentialState = false;

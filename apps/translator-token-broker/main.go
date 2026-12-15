@@ -141,6 +141,9 @@ func main() {
 	jwks := oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), upstream), googleJWKS)
 	verifier := oidc.NewVerifier(googleIssuer, jwks, &oidc.Config{ClientID: cfg.audience})
 	broker := newBroker(cfg.owner, googleVerifier(verifier), geminiIssuer(upstream, apiKey, geminiTokenURL), time.Now)
+	if err := broker.openSessions(os.Getenv("STATE_DIRECTORY"), cfg.audience); err != nil {
+		log.Fatal("could not initialize the private login registry: ", err)
+	}
 	if voiceID != "" {
 		broker.synthesize = geminiVoice(upstreamClient(voiceTimeout), apiKey, voiceID, geminiVoiceURL)
 	}

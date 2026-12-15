@@ -53,8 +53,27 @@ public final class SavedBrokerSessionTest {
 
             assertTrue(restored.save("replacement-token"));
             assertEquals("replacement-token", first.load());
-            assertTrue(first.clear());
+            assertEquals("d4c83ca2e3ecd535cebfcbb60f0f609c", SavedBrokerSession.fingerprint(first.load()));
+            assertFalse(first.replace(first.load(), "invalid token"));
+            assertEquals("replacement-token", restored.load());
+            assertTrue(first.replace(first.load(), "new-owner-token"));
+            assertEquals("new-owner-token", restored.load());
+            var attempts = new java.util.ArrayList<String>();
+            restored.revokePrevious((old, confirmed) -> attempts.add(old)); // offline
+            assertEquals(java.util.List.of("replacement-token"), attempts);
+            first.revokePrevious((old, confirmed) -> {
+                assertEquals("replacement-token", old);
+                confirmed.run();
+            });
+            assertEquals("new-owner-token", first.load());
+            assertTrue(first.replace(first.load(), null));
             assertNull(restored.load());
+            restored.revokePrevious((old, confirmed) -> {
+                attempts.add(old);
+                confirmed.run();
+            });
+            restored.revokePrevious((old, confirmed) -> attempts.add(old));
+            assertEquals(java.util.List.of("replacement-token", "new-owner-token"), attempts);
         } finally {
             first.clear();
             Files.deleteIfExists(directory.resolve("session.new"));
