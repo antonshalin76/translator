@@ -351,7 +351,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             }
             capture.clearError();
             if (state.error() == R.string.error_sign_in_again) {
-                forgetExpiredSession();
+                brokerSession = null;
             }
         }
         if (visible) {
@@ -590,8 +590,12 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             signIn(false);
             return;
         }
-        new AlertDialog.Builder(ui).setTitle(ui.getString(R.string.login_fingerprint,
-                        SavedBrokerSession.fingerprint(brokerSession)))
+        TextView title = new TextView(ui);
+        title.setText(ui.getString(R.string.login_fingerprint, SavedBrokerSession.fingerprint(brokerSession)));
+        title.setTextSize(16);
+        title.setPadding(dp(24), dp(20), dp(24), dp(8));
+        title.setTextIsSelectable(true);
+        new AlertDialog.Builder(ui).setCustomTitle(title)
                 .setItems(new String[]{ui.getString(R.string.switch_account), ui.getString(R.string.sign_out)},
                         (dialog, choice) -> {
                             if (choice == 0) {

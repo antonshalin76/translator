@@ -387,6 +387,10 @@ public final class PlaybackTranslationService extends Service {
 
     private void finish(int error) {
         releaseCapture();
+        // The activity may have unbound while the broker request was in flight.
+        if (error == R.string.error_sign_in_again) {
+            new SavedBrokerSession(this).clear();
+        }
         update(new State(R.string.status_ready, error, false, false));
         stopSelf();
     }
