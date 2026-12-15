@@ -1,0 +1,21 @@
+{
+	admin off
+	auto_https disable_redirects
+	default_sni {$TRANSLATOR_PUBLIC_HOST}
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$TRANSLATOR_PUBLIC_HOST} {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_http_challenge
+		}
+	}
+	reverse_proxy 127.0.0.1:8766 {
+		header_up X-Translator-Client-IP {remote_host}
+	}
+}

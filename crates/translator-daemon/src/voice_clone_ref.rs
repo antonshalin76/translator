@@ -98,20 +98,14 @@ impl VoiceCloneReferenceError {
 }
 
 pub trait ReferenceRecorder: Send + Sync {
-    fn record_24k_mono_6s(
-        &self,
-        source_name: &str,
-    ) -> Result<Vec<u8>, VoiceCloneReferenceError>;
+    fn record_24k_mono_6s(&self, source_name: &str) -> Result<Vec<u8>, VoiceCloneReferenceError>;
 }
 
 #[derive(Debug, Default)]
 pub struct ParecReferenceRecorder;
 
 impl ReferenceRecorder for ParecReferenceRecorder {
-    fn record_24k_mono_6s(
-        &self,
-        source_name: &str,
-    ) -> Result<Vec<u8>, VoiceCloneReferenceError> {
+    fn record_24k_mono_6s(&self, source_name: &str) -> Result<Vec<u8>, VoiceCloneReferenceError> {
         let mut child = Command::new("parec")
             .args([
                 "--raw",
@@ -226,7 +220,11 @@ impl VoiceCloneReferenceStore {
                         deletable: false,
                         duration_ms: None,
                     },
-                    Some(VoiceCloneReferenceError::StorageFailed.as_control_failure().code),
+                    Some(
+                        VoiceCloneReferenceError::StorageFailed
+                            .as_control_failure()
+                            .code,
+                    ),
                 );
             }
         };
@@ -240,7 +238,11 @@ impl VoiceCloneReferenceStore {
                     deletable: false,
                     duration_ms: None,
                 },
-                Some(VoiceCloneReferenceError::StorageFailed.as_control_failure().code),
+                Some(
+                    VoiceCloneReferenceError::StorageFailed
+                        .as_control_failure()
+                        .code,
+                ),
             );
         };
         // If a prior commit left an unrecovered `.bak-wav-*` or `.commit-pending-*` marker,
@@ -410,8 +412,8 @@ impl VoiceCloneReferenceStore {
         FRollbackWav: FnOnce(&File, &str) -> Result<(), VoiceCloneReferenceError>,
         FSync: FnMut(&File) -> Result<(), VoiceCloneReferenceError>,
     {
-        let dir_fd = open_verified_dir(&self.dir, true)?
-            .ok_or(VoiceCloneReferenceError::StorageFailed)?;
+        let dir_fd =
+            open_verified_dir(&self.dir, true)?.ok_or(VoiceCloneReferenceError::StorageFailed)?;
         lock_dir_exclusive(&dir_fd)?;
         validate_managed_entries_at(&dir_fd)?;
         let wav_existed = ensure_regular_or_absent_at(&dir_fd, REFERENCE_WAV_FILENAME)?;
@@ -434,7 +436,15 @@ impl VoiceCloneReferenceStore {
         // cannot expose a half-committed reference on restart.
         let (wav_bak, commit_pending) = if wav_existed {
             let bak = format!(".bak-wav-{}.part", Uuid::new_v4());
-            if linkat(&dir_fd, REFERENCE_WAV_FILENAME, &dir_fd, &bak, AtFlags::empty()).is_err() {
+            if linkat(
+                &dir_fd,
+                REFERENCE_WAV_FILENAME,
+                &dir_fd,
+                &bak,
+                AtFlags::empty(),
+            )
+            .is_err()
+            {
                 let _ = unlink_if_exists_at(&dir_fd, &wav_tmp);
                 if let Some(tmp) = &txt_tmp {
                     let _ = unlink_if_exists_at(&dir_fd, tmp);
@@ -638,8 +648,12 @@ impl VoiceCloneReferenceManager {
             );
             return Err(failure);
         }
-        self.store
-            .set_local_reference_state(actual.present, actual.deletable, actual.duration_ms, None);
+        self.store.set_local_reference_state(
+            actual.present,
+            actual.deletable,
+            actual.duration_ms,
+            None,
+        );
         Ok(())
     }
 }
@@ -729,8 +743,12 @@ impl VoiceCloneReferenceController for VoiceCloneReferenceManager {
             return Err(failure);
         }
         let actual = self.ref_store.inspect();
-        self.store
-            .set_local_reference_state(actual.present, actual.deletable, actual.duration_ms, None);
+        self.store.set_local_reference_state(
+            actual.present,
+            actual.deletable,
+            actual.duration_ms,
+            None,
+        );
         Ok(())
     }
 }
@@ -1231,7 +1249,9 @@ mod tests {
         let store = VoiceCloneReferenceStore::new(tmp.path().join("voice-clone"));
         let wav = encode_mono_s16le_wav(24_000, &sine_pcm(24_000, 4, 2000));
 
-        let info = store.save_uploaded_wav(&wav, Some("  hello world  ")).unwrap();
+        let info = store
+            .save_uploaded_wav(&wav, Some("  hello world  "))
+            .unwrap();
         assert!(info.present);
         assert_eq!(info.duration_ms, Some(4_000));
         assert_eq!(store.inspect(), info);
@@ -1248,7 +1268,9 @@ mod tests {
         let tmp = tempdir().unwrap();
         let store = VoiceCloneReferenceStore::new(tmp.path().join("voice-clone"));
         let wav = encode_mono_s16le_wav(24_000, &sine_pcm(24_000, 3, 2000));
-        store.save_uploaded_wav(&wav, Some("old transcript")).unwrap();
+        store
+            .save_uploaded_wav(&wav, Some("old transcript"))
+            .unwrap();
         assert!(store.txt_path().exists());
 
         let silent = vec![0u8; RECORD_PCM_BYTES];
@@ -1340,11 +1362,8 @@ mod tests {
             })
             .unwrap();
         fs::remove_file(ref_store.wav_path()).unwrap();
-        let mgr = VoiceCloneReferenceManager::new(
-            rt_store.clone(),
-            ref_store,
-            AudioOperationGate::new(),
-        );
+        let mgr =
+            VoiceCloneReferenceManager::new(rt_store.clone(), ref_store, AudioOperationGate::new());
         assert!(mgr.delete().is_err());
         let snap = rt_store.snapshot();
         assert!(!snap.voice_clone.local_reference_present);
@@ -1691,7 +1710,10 @@ mod tests {
             |_, _| Err(VoiceCloneReferenceError::StorageFailed),
             |_, _| Ok(()),
             |dir_fd| {
-                barriers.push((store.wav_path().exists(), has_incomplete_commit_marker_at(dir_fd)?));
+                barriers.push((
+                    store.wav_path().exists(),
+                    has_incomplete_commit_marker_at(dir_fd)?,
+                ));
                 dir_fd
                     .sync_all()
                     .map_err(|_| VoiceCloneReferenceError::StorageFailed)

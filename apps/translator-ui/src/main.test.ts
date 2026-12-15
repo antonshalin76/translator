@@ -613,7 +613,7 @@ describe("DOM control stability across status polls", () => {
       ).length,
     ).toBe(0);
     expect(micVoiceCloneCheckbox.disabled).toBe(false);
-    expect(micVoiceCloneSelect.disabled).toBe(true);
+    expect(micVoiceCloneSelect.disabled).toBe(false);
 
     micSelect.value = "de";
     micSelect.dispatchEvent("change");
@@ -658,13 +658,26 @@ describe("DOM control stability across status polls", () => {
         .map((c) => c.args?.echoTargetLanguage),
     ).toEqual([true, false]);
 
-    // Running translation disables both selects and echo checkbox in place, then re-enables on stop
+    // The daemon can update a running direction without a Start/Stop round trip.
     currentSnapshot = makeSnapshot({ translation_running: true });
     intervalCallback?.();
     await flushAsync();
-    expect(micSelect.disabled).toBe(true);
-    expect(speakerSelect.disabled).toBe(true);
-    expect(micEchoCheckbox.disabled).toBe(true);
+    expect(micSelect.disabled).toBe(false);
+    expect(speakerSelect.disabled).toBe(false);
+    expect(micEchoCheckbox.disabled).toBe(false);
+    micSelect.value = "es";
+    micSelect.dispatchEvent("change");
+    await flushAsync();
+    speakerSelect.value = "fr";
+    speakerSelect.dispatchEvent("change");
+    await flushAsync();
+    micEchoCheckbox.checked = true;
+    micEchoCheckbox.dispatchEvent("change");
+    await flushAsync();
+    expect(currentSnapshot.directions?.map(d => d.target_language)).toEqual(["es", "fr"]);
+    expect(currentSnapshot.directions?.map(d => d.echo_target_language)).toEqual([true, false]);
+    expect(currentSnapshot.translation_running).toBe(true);
+    expect(invokeCalls.some(c => ["translator_stop", "translator_start"].includes(c.command))).toBe(false);
     expect(micSelect.detachCount).toBe(0);
     expect(speakerSelect.detachCount).toBe(0);
 
@@ -693,7 +706,7 @@ describe("DOM control stability across status polls", () => {
 
     expect(toggle.checked).toBe(false);
     expect(toggle.disabled).toBe(false);
-    expect(modelSelect.disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(false);
 
     toggle.checked = true;
     toggle.dispatchEvent("change");
@@ -707,7 +720,7 @@ describe("DOM control stability across status polls", () => {
     expect(modelSelect.value).toBe("gemini-3.8-flash-tts");
     expect(rootEl.textContent).toContain("Voice Clone (gemini-3.8-flash-tts)");
 
-    // 2s poll while running locks both controls in place without detaching
+    // A poll must keep the running mic's voice and model controls editable.
     currentSnapshot = makeSnapshot({
       translation_running: true,
       directions: [
@@ -730,8 +743,20 @@ describe("DOM control stability across status polls", () => {
     intervalCallback?.();
     await flushAsync();
 
-    expect(toggle.disabled).toBe(true);
-    expect(modelSelect.disabled).toBe(true);
+    expect(toggle.disabled).toBe(false);
+    expect(modelSelect.disabled).toBe(false);
+    const qwen = modelSelect.findOne(el => el.value === "local-qwen3-tts-1.7b");
+    expect(qwen.disabled).toBe(true);
+    modelSelect.value = "gemini-3.8-flash-lite-tts";
+    modelSelect.dispatchEvent("change");
+    await flushAsync();
+    expect(currentSnapshot.directions?.[0]?.voice_clone_tts_model).toBe(modelSelect.value);
+    toggle.checked = false;
+    toggle.dispatchEvent("change");
+    await flushAsync();
+    expect(currentSnapshot.directions?.[0]?.voice_clone_enabled).toBe(false);
+    expect(currentSnapshot.translation_running).toBe(true);
+    expect(invokeCalls.some(c => ["translator_stop", "translator_start"].includes(c.command))).toBe(false);
     expect(modelSelect.detachCount).toBe(0);
 
     // Unavailable VOICE_ID disables toggle and shows hint
@@ -740,6 +765,7 @@ describe("DOM control stability across status polls", () => {
     await flushAsync();
     expect(toggle.disabled).toBe(true);
     expect(modelSelect.disabled).toBe(true);
+    expect(qwen.disabled).toBe(false);
     expect(micPanel.textContent).toContain("VOICE_ID не задан");
     expect(modelSelect.detachCount).toBe(0);
   });
@@ -875,7 +901,7 @@ describe("DOM control stability across status polls", () => {
     expect(speakerPanel.textContent).toContain("Translator Monitor");
   });
 
-  test("local Qwen3-TTS 1.7B controls work without VOICE_ID and lock while translation or recording is active", async () => {
+  test("local Qwen3-TTS controls work during translation while sample management stays exclusive", async () => {
     currentSnapshot = makeSnapshot({
       voice_clone_available: false,
       voice_clone: {
@@ -1021,7 +1047,7 @@ describe("DOM control stability across status polls", () => {
     expect(deleteBtn.disabled).toBe(false);
     expect(modelSelect.disabled).toBe(false);
 
-    // Locks still apply during translation or recording even when local runtime is unavailable.
+    // Reference maintenance stays exclusive, but a cloud model can still be selected.
     currentSnapshot = makeSnapshot({
       ...currentSnapshot,
       translation_running: true,
@@ -1031,7 +1057,7 @@ describe("DOM control stability across status polls", () => {
     expect(refControls.hidden).toBe(false);
     expect(deleteBtn.hidden).toBe(false);
     expect(deleteBtn.disabled).toBe(true);
-    expect(modelSelect.disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(false);
     expect(deleteBtn.getAttribute("aria-label")).toBe("Удалить локальный образец");
     expect(deleteBtn.textContent).toBe("Удалить локальный образец ×");
 

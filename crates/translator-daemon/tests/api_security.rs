@@ -2614,8 +2614,8 @@ fn synthetic_voice_pcm_24k(seconds: usize, amplitude: i16) -> Vec<u8> {
     let mut pcm = Vec::with_capacity(total * 2);
     for idx in 0..total {
         let t = idx as f64 / 24_000.0;
-        let s = (f64::from(amplitude) * (2.0 * std::f64::consts::PI * 210.0 * t).sin()).round()
-            as i16;
+        let s =
+            (f64::from(amplitude) * (2.0 * std::f64::consts::PI * 210.0 * t).sin()).round() as i16;
         pcm.extend_from_slice(&s.to_le_bytes());
     }
     pcm
@@ -2666,12 +2666,14 @@ async fn voice_clone_record_upload_delete_and_gate_invariants() {
     let recorder = Arc::new(FakeVoiceRecorder {
         result: Mutex::new(Ok(synthetic_voice_pcm_24k(6, 1800))),
     });
-    let controller = Arc::new(translator_daemon::VoiceCloneReferenceManager::with_recorder(
-        store.clone(),
-        ref_store.clone(),
-        gate.clone(),
-        recorder.clone(),
-    ));
+    let controller = Arc::new(
+        translator_daemon::VoiceCloneReferenceManager::with_recorder(
+            store.clone(),
+            ref_store.clone(),
+            gate.clone(),
+            recorder.clone(),
+        ),
+    );
     let router = build_router_with_controllers(
         store.clone(),
         ControlToken::parse(TOKEN).unwrap(),
@@ -2779,13 +2781,16 @@ async fn voice_clone_record_upload_delete_and_gate_invariants() {
     assert_eq!(enable_local.status(), StatusCode::OK);
     assert!(store.snapshot().directions[0].voice_clone_enabled);
     assert_eq!(
-        store.snapshot().directions[0].voice_clone_tts_model.as_str(),
+        store.snapshot().directions[0]
+            .voice_clone_tts_model
+            .as_str(),
         "local-qwen3-tts-1.7b"
     );
 
     // Scenario 2: while AudioOperationGate is held (e.g. translation running), record/upload/delete all fail 409
     let lease = gate.acquire_production().unwrap();
-    let wav_large = translator_daemon::encode_mono_s16le_wav(24_000, &synthetic_voice_pcm_24k(4, 1500));
+    let wav_large =
+        translator_daemon::encode_mono_s16le_wav(24_000, &synthetic_voice_pcm_24k(4, 1500));
     let upload_json = serde_json::json!({
         "wav_base64": BASE64.encode(&wav_large),
         "ref_text": "sample text",
@@ -2873,7 +2878,11 @@ async fn voice_clone_record_upload_delete_and_gate_invariants() {
     // Valid WAV exceeding Axum's 2 MiB DefaultBodyLimit (~2.75 MiB WAV / ~3.66 MiB JSON) must succeed 200 OK.
     let pcm_48k_30s: Vec<u8> = (0..(48_000 * 30))
         .flat_map(|idx| {
-            let sample = if (idx / 24) % 2 == 0 { 1500_i16 } else { -1500_i16 };
+            let sample = if (idx / 24) % 2 == 0 {
+                1500_i16
+            } else {
+                -1500_i16
+            };
             sample.to_le_bytes()
         })
         .collect();

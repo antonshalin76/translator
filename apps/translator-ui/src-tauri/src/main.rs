@@ -80,6 +80,14 @@ impl UiError {
 }
 
 fn main() {
+    // WebKitGTK 2.52 ThreadedCompositor SIGSEGVs in NVIDIA libnvidia-eglcore on the
+    // DMA-BUF path and leaves this window dark. Shared-memory presentation avoids it.
+    // An explicit WEBKIT_DISABLE_DMABUF_RENDERER in the environment still wins.
+    if env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: called before Tauri starts any thread.
+        unsafe { env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+
     tauri::Builder::default()
         .setup(setup_tray)
         .on_window_event(|window, event| {

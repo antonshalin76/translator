@@ -1,0 +1,36 @@
+appId: com.translator.audio
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: unset
+- assertVisible: "Translator"
+- tapOn: "Interface language, EN"
+- tapOn: "Русский"
+- assertVisible: "Войти через Google"
+- stopApp
+- launchApp
+- tapOn: "Язык интерфейса, RU"
+- tapOn: "English"
+- assertVisible: "Sign in with Google"
+- assertVisible:
+    text: "Start translation"
+    enabled: false
+- assertNotVisible: "Gemini API key"
+- tapOn: "English"
+- tapOn: "Русский"
+- assertVisible: "Русский"
+- tapOn: "No saved clone"
+- tapOn: "Gemini voice clone"
+- assertVisible: "Translated text goes through the Translator server.*"
+- tapOn: "Gemini voice clone"
+- tapOn: "On-device voice clone"
+- assertVisible: "Download models .*"
+- assertVisible: "Record a sample.*"
+- assertVisible: "Choose a WAV voice sample"
+- assertNotVisible: "Translated text goes through the Translator server.*"
+- stopApp
+- launchApp
+- assertVisible: "Русский"
+- assertVisible: "No saved clone"
+- assertVisible: "Sign in with Google"

@@ -403,7 +403,13 @@ describe("direction controls", () => {
         voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL,
       },
     );
-    expect(runningNoRefHint).toContain("Остановите перевод");
+    expect(runningNoRefHint).toContain("нужен образец голоса");
+    expect(formatVoiceCloneHint(
+      { ...localOnlySnap, translation_running: true },
+      { direction_id: "microphone", target_language: "en", enabled: true,
+        echo_target_language: false, voice_clone_enabled: false,
+        voice_clone_tts_model: LOCAL_QWEN3_TTS_1_7B_MODEL },
+    )).toContain("можно включить Voice Clone");
 
     // Quarantined sample surfaces explicit damage/cleanup guidance.
     const quarantinedHint = formatVoiceCloneHint(

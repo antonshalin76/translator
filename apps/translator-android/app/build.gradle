@@ -1,0 +1,98 @@
+plugins {
+    id 'com.android.application' version '8.13.1'
+}
+
+def brokerUrl = providers.environmentVariable('TRANSLATOR_BROKER_URL').orElse('')
+def googleClientId = providers.environmentVariable('TRANSLATOR_GOOGLE_WEB_CLIENT_ID').orElse('')
+def qwenSource = providers.environmentVariable('TRANSLATOR_QWEN_SOURCE')
+def systemSdk = providers.environmentVariable('TRANSLATOR_ANDROID_SYSTEM_JAR')
+
+android {
+    namespace 'com.translator.audio'
+    compileSdk 36
+    ndkVersion '27.1.12297006'
+
+    defaultConfig {
+        applicationId 'com.translator.audio'
+        minSdk 26
+        targetSdk 36
+        versionCode 3
+        versionName '0.3.0'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        buildConfigField 'String', 'BROKER_URL', groovy.json.JsonOutput.toJson(brokerUrl.get())
+        buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', groovy.json.JsonOutput.toJson(googleClientId.get())
+        buildConfigField 'boolean', 'SYSTEM_MICROPHONE', 'false'
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+        externalNativeBuild {
+            cmake {
+                targets 'translator_device_voice'
+                arguments '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                if (qwenSource.isPresent()) {
+                    arguments "-DFETCHCONTENT_SOURCE_DIR_QWEN3_ANDROID=${qwenSource.get()}"
+                }
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    sourceSets.main.assets.srcDir 'src/main/cpp/licenses'
+    if (systemSdk.isPresent()) {
+        flavorDimensions 'audioRouting'
+        productFlavors {
+            system {
+                dimension 'audioRouting'
+                minSdk 36
+                buildConfigField 'boolean', 'SYSTEM_MICROPHONE', 'true'
+            }
+        }
+        sourceSets.system.java.setSrcDirs([])
+    } else {
+        sourceSets.main.java.srcDir 'src/standard/java'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    installation {
+        installOptions.add('-g')
+    }
+}
+
+if (systemSdk.isPresent()) {
+    def compileRoute = tasks.register('compileSystemMicrophone', JavaCompile) {
+        source fileTree('src/system/java')
+        classpath = files(systemSdk.get())
+        destinationDirectory = layout.buildDirectory.dir('system-microphone/classes')
+        options.release.set(17)
+    }
+    def routeJar = tasks.register('systemMicrophoneJar', Jar) {
+        from(compileRoute.flatMap { it.destinationDirectory })
+        archiveFileName.set('system-microphone.jar')
+    }
+    dependencies.add('systemImplementation', files(routeJar.flatMap { it.archiveFile }).builtBy(routeJar))
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'androidx.credentials:credentials:1.5.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    androidTestImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+}

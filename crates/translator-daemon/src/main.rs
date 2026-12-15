@@ -511,9 +511,7 @@ where
     }
 
     fn cleanup_all(&self) -> Result<Vec<String>, (Vec<String>, OriginalLoopbackError)> {
-        let discovered = self
-            .discover_all()
-            .map_err(|error| (Vec::new(), error))?;
+        let discovered = self.discover_all().map_err(|error| (Vec::new(), error))?;
         let mut module_ids: Vec<_> = discovered.keys().cloned().collect();
         module_ids.sort();
         let (unloaded, first_error) = self.unload_modules_best_effort(&module_ids);
@@ -1148,11 +1146,14 @@ fn non_empty_env_path(name: &str) -> Option<std::path::PathBuf> {
 fn resolve_local_tts_paths() -> LocalTtsPaths {
     let tts_root = non_empty_env_path("TRANSLATOR_TTS_ROOT")
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tts"));
-    let tts_python =
-        non_empty_env_path("TRANSLATOR_TTS_PYTHON").unwrap_or_else(|| tts_root.join(".venv/bin/python"));
+    let tts_python = non_empty_env_path("TRANSLATOR_TTS_PYTHON")
+        .unwrap_or_else(|| tts_root.join(".venv/bin/python"));
     let state_base = user_state_parent().map(|parent| parent.join("translator"));
-    let voice_clone_dir = non_empty_env_path("TRANSLATOR_VOICE_CLONE_DIR")
-        .or_else(|| state_base.as_ref().map(|base| base.join(VOICE_CLONE_SUBDIR)));
+    let voice_clone_dir = non_empty_env_path("TRANSLATOR_VOICE_CLONE_DIR").or_else(|| {
+        state_base
+            .as_ref()
+            .map(|base| base.join(VOICE_CLONE_SUBDIR))
+    });
     let tts_cache_dir = non_empty_env_path("TRANSLATOR_TTS_CACHE_DIR").or_else(|| {
         state_base
             .as_ref()
@@ -1447,8 +1448,8 @@ mod tests {
     use super::{
         AudioGraphCleanupError, DiscoveredOriginalLoopback, LifecycleProtected,
         MICROPHONE_ORIGINAL_LOOPBACK, ManualRouteAdmission, OriginalLoopbackErrorCode,
-        OriginalLoopbackRequest, PulseOriginalLoopbacks, RawPulseStream,
-        SPEAKER_ORIGINAL_LOOPBACK, cleanup_audio_graph_and_loopbacks, discover_original_loopbacks,
+        OriginalLoopbackRequest, PulseOriginalLoopbacks, RawPulseStream, SPEAKER_ORIGINAL_LOOPBACK,
+        cleanup_audio_graph_and_loopbacks, discover_original_loopbacks,
         discover_original_loopbacks_with_modules, maintain_audio_graph, manual_route_admission,
         matching_original_loopbacks, original_loopback_load_args, original_loopback_requests,
         reconcile_original_loopbacks_for_runner,
@@ -1698,7 +1699,12 @@ mod tests {
             ) -> Result<CommandResult, CommandRunError> {
                 self.calls.lock().unwrap().push(args.to_vec());
                 let is_unloaded = *self.unloaded.lock().unwrap();
-                match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                match args
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
                     ["--format=json", "list", "sink-inputs"] => {
                         let body = if is_unloaded {
                             "[]".to_owned()
@@ -1763,10 +1769,16 @@ mod tests {
         };
         loopbacks.recycle_speaker(&routed_snapshot).unwrap();
         let calls = loopbacks.runner.calls.lock().unwrap();
-        assert!(calls.iter().any(|args| args == &["unload-module", "536870917"]));
+        assert!(
+            calls
+                .iter()
+                .any(|args| args == &["unload-module", "536870917"])
+        );
         assert!(calls.iter().any(|args| {
             args.first().map(String::as_str) == Some("load-module")
-                && args.iter().any(|arg| arg.contains(SPEAKER_ORIGINAL_LOOPBACK))
+                && args
+                    .iter()
+                    .any(|arg| arg.contains(SPEAKER_ORIGINAL_LOOPBACK))
         }));
         drop(calls);
 
@@ -1798,7 +1810,9 @@ mod tests {
         assert!(
             !idle_calls.iter().any(|args| {
                 args.first().map(String::as_str) == Some("load-module")
-                    && args.iter().any(|arg| arg.contains(SPEAKER_ORIGINAL_LOOPBACK))
+                    && args
+                        .iter()
+                        .any(|arg| arg.contains(SPEAKER_ORIGINAL_LOOPBACK))
             }),
             "recycling when idle must never reload speaker loopback"
         );
@@ -1879,24 +1893,28 @@ mod tests {
 
         let mut was_active = false;
         // 1. Active speaker arms tracker without recycling.
-        assert!(!reconcile_original_loopbacks_for_runner(
-            &loopbacks,
-            &mut was_active,
-            &active_snapshot,
-            false,
-        )
-        .unwrap());
+        assert!(
+            !reconcile_original_loopbacks_for_runner(
+                &loopbacks,
+                &mut was_active,
+                &active_snapshot,
+                false,
+            )
+            .unwrap()
+        );
         assert!(was_active);
 
         // 2. Explicit stop recycles once and disarms tracker.
         loopbacks.runner.calls.lock().unwrap().clear();
-        assert!(reconcile_original_loopbacks_for_runner(
-            &loopbacks,
-            &mut was_active,
-            &stopped_snapshot,
-            true,
-        )
-        .unwrap());
+        assert!(
+            reconcile_original_loopbacks_for_runner(
+                &loopbacks,
+                &mut was_active,
+                &stopped_snapshot,
+                true,
+            )
+            .unwrap()
+        );
         assert!(!was_active);
         assert_eq!(
             loopbacks
@@ -1912,13 +1930,15 @@ mod tests {
 
         // 3. Subsequent watcher tick must NOT recycle a second time.
         loopbacks.runner.calls.lock().unwrap().clear();
-        assert!(!reconcile_original_loopbacks_for_runner(
-            &loopbacks,
-            &mut was_active,
-            &stopped_snapshot,
-            false,
-        )
-        .unwrap());
+        assert!(
+            !reconcile_original_loopbacks_for_runner(
+                &loopbacks,
+                &mut was_active,
+                &stopped_snapshot,
+                false,
+            )
+            .unwrap()
+        );
         assert_eq!(
             loopbacks
                 .runner
@@ -1934,13 +1954,15 @@ mod tests {
 
         // 4. Re-arm and simulate background stop with transient unload failure:
         //    must keep was_active=true so the next tick retries and succeeds.
-        assert!(!reconcile_original_loopbacks_for_runner(
-            &loopbacks,
-            &mut was_active,
-            &active_snapshot,
-            false,
-        )
-        .unwrap());
+        assert!(
+            !reconcile_original_loopbacks_for_runner(
+                &loopbacks,
+                &mut was_active,
+                &active_snapshot,
+                false,
+            )
+            .unwrap()
+        );
         assert!(was_active);
         *loopbacks.runner.fail_unload_once.lock().unwrap() = true;
         let err = reconcile_original_loopbacks_for_runner(
@@ -1955,13 +1977,15 @@ mod tests {
             was_active,
             "failed recycle must stay armed so watcher retries on next tick"
         );
-        assert!(reconcile_original_loopbacks_for_runner(
-            &loopbacks,
-            &mut was_active,
-            &stopped_snapshot,
-            false,
-        )
-        .unwrap());
+        assert!(
+            reconcile_original_loopbacks_for_runner(
+                &loopbacks,
+                &mut was_active,
+                &stopped_snapshot,
+                false,
+            )
+            .unwrap()
+        );
         assert!(!was_active);
     }
 
@@ -2064,8 +2088,8 @@ mod tests {
             cleaned: Vec::new(),
             cleanup_calls: 0,
         };
-        let err = cleanup_audio_graph_and_loopbacks(&failing_loopbacks, &mut empty_graph)
-            .unwrap_err();
+        let err =
+            cleanup_audio_graph_and_loopbacks(&failing_loopbacks, &mut empty_graph).unwrap_err();
         assert_eq!(empty_graph.cleanup_calls, 1);
         match err {
             AudioGraphCleanupError::Loopbacks {

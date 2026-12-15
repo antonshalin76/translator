@@ -1,0 +1,9 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="TranslatorTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">true</item>
+        <item name="android:windowBackground">#F6F4EE</item>
+        <item name="android:colorAccent">#145344</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

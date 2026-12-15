@@ -675,11 +675,9 @@ impl PulsePcmCommand {
     ) -> Self {
         let (mode, latency_ms, process_time_ms) = match operation {
             PulsePcmOperation::Capture => ("--record", CAPTURE_LATENCY_MS, CAPTURE_PROCESS_TIME_MS),
-            PulsePcmOperation::Playback => (
-                "--playback",
-                PLAYBACK_LATENCY_MS,
-                PLAYBACK_PROCESS_TIME_MS,
-            ),
+            PulsePcmOperation::Playback => {
+                ("--playback", PLAYBACK_LATENCY_MS, PLAYBACK_PROCESS_TIME_MS)
+            }
         };
         Self {
             operation,
@@ -947,7 +945,9 @@ mod tests {
         .await;
 
         let write_err = result
-            .expect("write_frame must time out internally instead of hanging forever on stalled pipe")
+            .expect(
+                "write_frame must time out internally instead of hanging forever on stalled pipe",
+            )
             .unwrap_err();
         assert!(matches!(write_err, PulsePcmError::Playback));
         assert!(

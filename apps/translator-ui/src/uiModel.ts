@@ -592,10 +592,10 @@ export function formatVoiceCloneHint(
     if (!vc?.local_runtime_available) {
       return "Локальная среда Qwen3-TTS не установлена (tts/.venv)";
     }
-    if (snapshot.translation_running && !enabled) {
-      return "Остановите перевод, чтобы изменить образец голоса";
-    }
     if (!vc.local_reference_present) {
+      if (snapshot.translation_running) {
+        return "Для Qwen3-TTS нужен образец голоса. Запись и загрузка доступны после остановки.";
+      }
       if (vc.local_reference_deletable) {
         return vc.last_error_code
           ? `Образец голоса повреждён (${vc.last_error_code}) — удалите или запишите заново`
@@ -620,7 +620,7 @@ export function formatVoiceCloneHint(
         ? "Язык не поддерживается Qwen3-TTS — при включении автопереход на Flash Lite TTS"
         : "Язык не поддерживается Qwen3-TTS — при включении будет голос Gemini Live";
     }
-    if (snapshot.translation_running) {
+    if (snapshot.translation_running && enabled && direction.enabled) {
       return `Локальный Qwen3-TTS 1.7B активен (${durSec})`;
     }
     return enabled

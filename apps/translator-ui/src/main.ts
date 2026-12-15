@@ -1020,8 +1020,7 @@ function updateDirectionPanel(
   );
   setTextIfChanged(panel.stateBadge, directionStateText);
 
-  const controlsLocked =
-    state.busy !== null || !state.connected || state.snapshot.translation_running;
+  const controlsLocked = state.busy !== null || !state.connected;
   updateQuickTargetButton(panel.quickEn, direction, "en", controlsLocked);
   updateQuickTargetButton(panel.quickRu, direction, "ru", controlsLocked);
 
@@ -1039,9 +1038,8 @@ function updateDirectionPanel(
   if (panel.enabledInput.checked !== enabled) {
     panel.enabledInput.checked = enabled;
   }
-  const enabledDisabled = state.busy !== null || !state.connected;
-  if (panel.enabledInput.disabled !== enabledDisabled) {
-    panel.enabledInput.disabled = enabledDisabled;
+  if (panel.enabledInput.disabled !== controlsLocked) {
+    panel.enabledInput.disabled = controlsLocked;
   }
 
   if (panel.echoInput.checked !== direction.echo_target_language) {
@@ -1082,16 +1080,17 @@ function updateDirectionPanel(
     if (panel.voiceCloneModelSelect.value !== voiceCloneModel) {
       panel.voiceCloneModelSelect.value = voiceCloneModel;
     }
+    // Selecting a model for setup disables the previous clone. Only offer ready voices live.
+    for (const child of Array.from(panel.voiceCloneModelSelect.children)) {
+      const option = child as HTMLOptionElement;
+      const unavailable = state.snapshot.translation_running &&
+        !isVoiceCloneModelAvailable(state.snapshot, option.value as VoiceCloneTtsModel);
+      if (option.disabled !== unavailable) option.disabled = unavailable;
+    }
     const cloudAvailable = Boolean(
       vc ? vc.cloud_available : state.snapshot.voice_clone_available,
     );
-    // Allow selecting a TTS model when Voice Clone is active, when local runtime is installed
-    // (to pick Qwen before enabling Voice Clone), or when Qwen is selected while its runtime is
-    // unavailable and cloud TTS is available (so the user is never trapped on Qwen).
-    const canChooseModel =
-      voiceCloneEnabled ||
-      localRuntimeAvailable ||
-      (localSelected && cloudAvailable);
+    const canChooseModel = localRuntimeAvailable || cloudAvailable;
     const modelDisabled = controlsLocked || recordingActive || !canChooseModel;
     if (panel.voiceCloneModelSelect.disabled !== modelDisabled) {
       panel.voiceCloneModelSelect.disabled = modelDisabled;
@@ -1110,7 +1109,8 @@ function updateDirectionPanel(
         localRefDeletable && (localSelected || !localRuntimeAvailable);
       const showRefControls = showRecordAndUpload || showDelete;
       panel.voiceCloneRefControls.hidden = !showRefControls;
-      const refButtonsDisabled = controlsLocked || recordingActive;
+      // Changing reference files requires an exclusive audio operation in the daemon.
+      const refButtonsDisabled = controlsLocked || recordingActive || state.snapshot.translation_running;
       panel.voiceCloneRecordButton.hidden = !showRecordAndUpload;
       panel.voiceCloneRecordButton.disabled = refButtonsDisabled;
       setTextIfChanged(
@@ -1145,7 +1145,7 @@ function updateDirectionPanel(
   }
 
   const videoState = state.snapshot.video ?? DEFAULT_VIDEO_STATE;
-  const videoDisabled = state.busy !== null || !state.connected;
+  const videoDisabled = controlsLocked;
 
   if (
     panel.videoCameraInput &&

@@ -2,6 +2,8 @@
 
 Linux desktop service for full-duplex speech-to-speech translation in live calls using PipeWire/PulseAudio, a Rust control daemon, a Python Gemini Live sidecar, and a Tauri desktop UI.
 
+An [audio-only Android app](apps/translator-android/README.md) also supports live translation of speech picked up by the phone's microphone.
+
 ## How It Works
 
 Translator translates both directions concurrently via Google Gemini Live Translate (`gemini-4-live-translate` through `google-genai>=3.6.1`, `v1beta`):

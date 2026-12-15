@@ -1,0 +1,674 @@
+package com.translator.audio;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.AudioFormat;
+import android.os.ParcelFileDescriptor;
+import android.util.Base64;
+import android.view.View;
+import android.widget.Switch;
+
+import androidx.test.platform.app.InstrumentationRegistry;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
+
+import okhttp3.OkHttpClient;
+import okhttp3.HttpUrl;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.SocketPolicy;
+import okhttp3.tls.HandshakeCertificates;
+import okhttp3.tls.HeldCertificate;
+import okio.Buffer;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
+
+public final class LiveTranslationTest {
+    private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+    private final BlockingQueue<Integer> statuses = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Integer> results = new LinkedBlockingQueue<>();
+    private final BlockingQueue<WebSocket> connections = new LinkedBlockingQueue<>();
+    private final BlockingQueue<String> requests = new LinkedBlockingQueue<>();
+    private MockWebServer server;
+    private HttpUrl endpoint;
+    private OkHttpClient client;
+    private LiveTranslation session;
+    private Activity activity;
+
+    @Before
+    public void setUp() throws Exception {
+        activity = instrumentation.startActivitySync(new Intent(instrumentation.getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        HeldCertificate certificate = new HeldCertificate.Builder().addSubjectAlternativeName("127.0.0.1").build();
+        HandshakeCertificates serverTls = new HandshakeCertificates.Builder().heldCertificate(certificate).build();
+        HandshakeCertificates clientTls = new HandshakeCertificates.Builder()
+                .addTrustedCertificate(certificate.certificate()).build();
+        server = new MockWebServer();
+        server.useHttps(serverTls.sslSocketFactory(), false);
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        endpoint = HttpUrl.get("https://127.0.0.1:" + server.getPort() + "/live");
+        client = LiveTranslation.HTTP.newBuilder()
+                .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager()).build();
+    }
+
+    @After
+    public void tearDown() throws Exception {
+        if (session != null) {
+            instrumentation.runOnMainSync(() -> session.stop(0));
+        }
+        try {
+            if (server != null) {
+                server.shutdown();
+            }
+        } finally {
+            if (activity != null) {
+                instrumentation.runOnMainSync(activity::finish);
+            }
+        }
+    }
+
+    @Test
+    public void streamsMicrophoneOnlyAfterSetupAndPlaysReceivedPcm() throws Exception {
+        acceptWebSocket();
+        start("es", true);
+        var upgrade = server.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(upgrade);
+        assertEquals("Token auth_tokens/test-live-token", upgrade.getHeader("Authorization"));
+        assertNull(upgrade.getHeader("x-goog-api-key"));
+        WebSocket connection = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(connection);
+
+        JSONObject setup = request().getJSONObject("setup");
+        assertEquals("models/gemini-4-live-translate", setup.getString("model"));
+        assertFalse(setup.has("inputAudioTranscription"));
+        assertFalse(setup.has("outputAudioTranscription"));
+        JSONObject generation = setup.getJSONObject("generationConfig");
+        assertEquals("AUDIO", generation.getJSONArray("responseModalities").getString(0));
+        JSONObject translation = generation.getJSONObject("translationConfig");
+        assertEquals("es", translation.getString("targetLanguageCode"));
+        assertTrue(translation.getBoolean("echoTargetLanguage"));
+        assertNull(requests.poll(250, TimeUnit.MILLISECONDS));
+
+        assertTrue(connection.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+        JSONObject audio = request().getJSONObject("realtimeInput").getJSONObject("audio");
+        assertEquals("audio/pcm;rate=16000", audio.getString("mimeType"));
+        assertEquals(640, Base64.decode(audio.getString("data"), Base64.DEFAULT).length);
+
+        JSONObject event = new JSONObject().put("serverContent", new JSONObject().put("modelTurn", nativeAudio()));
+        assertTrue(connection.send(okio.ByteString.encodeUtf8(event.toString())));
+        assertStatus(R.string.status_playing);
+
+        assertTrue(connection.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertTrue(connection.send(event.toString()));
+        assertStatus(R.string.status_listening);
+        assertStatus(R.string.status_playing);
+
+        instrumentation.runOnMainSync(() -> session.stop(0));
+        assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+        assertNull(results.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void callSpeakerUsesOnlySuppliedPcmAndPlaysLocally() throws Exception {
+        acceptWebSocket();
+        byte[] frame = new byte[LiveTranslation.REMOTE_FRAME_BYTES];
+        new java.util.Random(42).nextBytes(frame);
+        instrumentation.runOnMainSync(() -> {
+            session = LiveTranslation.forCallSpeaker(listener(), () -> 0);
+            session.start("auth_tokens/test-speaker", "ru", false, client, endpoint, null);
+            session.submitRemoteAudio(frame);
+        });
+        WebSocket peer = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(peer);
+        JSONObject setup = request().getJSONObject("setup");
+        assertFalse(setup.has("outputAudioTranscription"));
+        JSONObject direction = setup.getJSONObject("generationConfig").getJSONObject("translationConfig");
+        assertEquals("ru", direction.getString("targetLanguageCode"));
+        assertFalse(direction.getBoolean("echoTargetLanguage"));
+        assertTrue(peer.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+        instrumentation.runOnMainSync(() -> session.submitRemoteAudio(new byte[frame.length + 2]));
+        assertNull(requests.poll(250, TimeUnit.MILLISECONDS));
+        instrumentation.runOnMainSync(() -> session.submitRemoteAudio(frame));
+        JSONObject input = request().getJSONObject("realtimeInput").getJSONObject("audio");
+        assertEquals("audio/pcm;rate=16000", input.getString("mimeType"));
+        assertArrayEquals(frame, Base64.decode(input.getString("data"), Base64.DEFAULT));
+        JSONObject event = new JSONObject().put("serverContent", new JSONObject().put("modelTurn", nativeAudio()));
+        assertTrue(peer.send(event.toString()));
+        assertStatus(R.string.status_playing);
+        assertNull(session.pollCallAudio());
+        assertNull(requests.poll(100, TimeUnit.MILLISECONDS));
+        assertTrue(peer.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertStatus(R.string.status_listening);
+        instrumentation.runOnMainSync(() -> {
+            session.stop(0);
+            session.submitRemoteAudio(frame);
+        });
+        assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+        assertNull(requests.poll(100, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void duplexSessionsKeepLanguagesAndAudioSeparateWhenMicStops() throws Exception {
+        acceptWebSocket();
+        acceptWebSocket();
+        instrumentation.runOnMainSync(() -> {
+            session = LiveTranslation.forCallSpeaker(listener(), () -> 0);
+            session.start("auth_tokens/speaker", "ru", false, client, endpoint, null);
+        });
+        WebSocket speaker = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(speaker);
+        assertEquals("ru", request().getJSONObject("setup").getJSONObject("generationConfig")
+                .getJSONObject("translationConfig").getString("targetLanguageCode"));
+        assertTrue(speaker.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+        LiveTranslation mic = LiveTranslation.forCall(listener(), () -> {});
+        try {
+            instrumentation.runOnMainSync(() -> mic.start("auth_tokens/mic", "en", false, client, endpoint, null));
+            WebSocket outgoing = connections.poll(5, TimeUnit.SECONDS);
+            assertNotNull(outgoing);
+            assertEquals("en", request().getJSONObject("setup").getJSONObject("generationConfig")
+                    .getJSONObject("translationConfig").getString("targetLanguageCode"));
+            assertTrue(outgoing.send("{\"setupComplete\":{}}"));
+            assertStatus(R.string.status_listening);
+            assertTrue(request().has("realtimeInput"));
+            String audio = new JSONObject().put("serverContent",
+                    new JSONObject().put("modelTurn", nativeAudio())).toString();
+            assertTrue(speaker.send(audio));
+            assertStatus(R.string.status_playing);
+            assertNull(mic.pollCallAudio());
+            assertTrue(outgoing.send(audio));
+            byte[] frame = null;
+            for (int i = 0; i < 100 && frame == null; i++) {
+                Thread.sleep(10);
+                frame = mic.pollCallAudio();
+            }
+            assertArrayEquals(java.util.Arrays.copyOf(pcmTone(), LiveTranslation.OUTPUT_CHUNK), frame);
+            instrumentation.runOnMainSync(() -> mic.stop(0));
+            assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+            statuses.clear();
+            assertTrue(speaker.send("{\"serverContent\":{\"interrupted\":true}}"));
+            assertStatus(R.string.status_listening);
+            assertTrue(speaker.send(audio));
+            assertStatus(R.string.status_playing);
+        } finally {
+            instrumentation.runOnMainSync(() -> mic.stop(0));
+        }
+    }
+
+    @Test
+    public void callMixHonorsIndependentGainsAndSaturatesWithoutWrapping() {
+        var random = new java.util.Random(402);
+        byte[] translated = new byte[960];
+        byte[] original = new byte[640];
+        random.nextBytes(translated);
+        random.nextBytes(original);
+        byte[] unchanged = translated.clone();
+        LiveTranslation.mixCallFrame(unchanged, original, 0, 100);
+        assertArrayEquals(translated, unchanged);
+        for (int level = 0; level <= 100; level++) {
+            int other = random.nextInt(101);
+            short a = (short) random.nextInt();
+            short b = (short) random.nextInt();
+            var input = ByteBuffer.wrap(original).order(ByteOrder.LITTLE_ENDIAN);
+            var output = ByteBuffer.wrap(translated).order(ByteOrder.LITTLE_ENDIAN);
+            while (input.hasRemaining()) input.putShort(a);
+            while (output.hasRemaining()) output.putShort(b);
+            LiveTranslation.mixCallFrame(translated, original, level, other);
+            int expected = Math.max(-32768, Math.min(32767, (a * level + b * other) / 100));
+            output.rewind();
+            while (output.hasRemaining()) assertEquals(expected, output.getShort());
+        }
+        LiveTranslation.mixCallFrame(translated, original, 0, 0);
+        assertArrayEquals(new byte[960], translated);
+    }
+
+    @Test
+    public void callDeliversOnlyProviderPcmAndDropsInterruptedAudio() throws Exception {
+        acceptWebSocket();
+        BlockingQueue<Boolean> cleared = new LinkedBlockingQueue<>();
+        var allowFlush = new java.util.concurrent.CountDownLatch(1);
+        instrumentation.runOnMainSync(() -> {
+            session = LiveTranslation.forCall(listener(), () -> {
+                cleared.add(true);
+                try {
+                    allowFlush.await(2, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            session.start("auth_tokens/test-live-token", "en", false, client, endpoint, null);
+        });
+        WebSocket remote = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(remote);
+        assertTrue(request().has("setup"));
+        assertTrue(remote.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+        assertTrue(request().has("realtimeInput"));
+        assertNull(session.pollCallAudio());
+        JSONObject audio = new JSONObject().put("serverContent", new JSONObject().put("modelTurn", nativeAudio()));
+        assertTrue(remote.send(audio.toString()));
+        byte[] first = null;
+        for (int i = 0; first == null && i < 100; i++) {
+            Thread.sleep(20);
+            first = session.pollCallAudio();
+        }
+        assertArrayEquals(java.util.Arrays.copyOf(pcmTone(), LiveTranslation.OUTPUT_CHUNK), first);
+        assertTrue(remote.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertEquals(Boolean.TRUE, cleared.poll(5, TimeUnit.SECONDS));
+        try {
+            assertTrue(remote.send(audio.toString()));
+            Thread.sleep(150);
+            assertNull(session.pollCallAudio());
+        } finally {
+            allowFlush.countDown();
+        }
+        instrumentation.waitForIdleSync();
+        assertArrayEquals(first, session.pollCallAudio());
+        // Six 20 ms mic frames leave half a provider chunk pending across the gain change.
+        session.setCallLevels(30, 80);
+        int mixed = 0;
+        for (int i = 0; i < 100 && mixed < 6; i++) {
+            byte[] frame = session.pollCallAudio();
+            if (frame == null) Thread.sleep(10);
+            else {
+                assertEquals(960, frame.length);
+                mixed++;
+            }
+        }
+        assertEquals(6, mixed);
+        session.setCallLevels(0, 0);
+        assertArrayEquals(new byte[960], session.pollCallAudio());
+        assertTrue(remote.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertEquals(Boolean.TRUE, cleared.poll(2, TimeUnit.SECONDS));
+        instrumentation.waitForIdleSync();
+        session.setCallLevels(0, 100);
+        // Four half-second responses fill more than 24 chunks before the renderer starts pulling.
+        for (int i = 0; i < 4; i++) assertTrue(remote.send(audio.toString()));
+        Thread.sleep(250);
+        int received = 0;
+        for (int i = 0; i < 100 && received < 4 * 24_000; i++) {
+            byte[] pcm = session.pollCallAudio();
+            if (pcm == null) Thread.sleep(10);
+            else received += pcm.length;
+        }
+        assertEquals(4 * 24_000, received);
+        // The WebSocket reader must still handle interruptions while playout is stalled.
+        for (int i = 0; i < 12; i++) assertTrue(remote.send(audio.toString()));
+        assertTrue(remote.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertEquals(Boolean.TRUE, cleared.poll(2, TimeUnit.SECONDS));
+        assertNull(session.pollCallAudio());
+        instrumentation.runOnMainSync(() -> session.stop(0));
+        assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+        assertNull(session.pollCallAudio());
+    }
+
+    @Test
+    public void routesOnlyDuringSystemMicrophoneSession() throws Exception {
+        String targetUid = InstrumentationRegistry.getArguments().getString("systemMicrophoneTargetUid");
+        assumeTrue(BuildConfig.SYSTEM_MICROPHONE && targetUid != null);
+        assertFalse(hasSystemMicrophoneRoute(targetUid));
+        acceptWebSocket();
+        instrumentation.runOnMainSync(() -> {
+            session = new LiveTranslation(listener(), instrumentation.getTargetContext(), Integer.parseInt(targetUid));
+            session.start("auth_tokens/test-live-token", "es", true, client, endpoint, null);
+        });
+        WebSocket connection = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(connection);
+        assertTrue(request().has("setup"));
+        assertFalse(hasSystemMicrophoneRoute(targetUid));
+
+        assertTrue(connection.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+        assertTrue(request().has("realtimeInput"));
+        assertTrue(hasSystemMicrophoneRoute(targetUid));
+
+        JSONObject event = new JSONObject().put("serverContent", new JSONObject().put("modelTurn", nativeAudio()));
+        assertTrue(connection.send(event.toString()));
+        assertStatus(R.string.status_playing);
+        instrumentation.runOnMainSync(() -> session.stop(0));
+        assertEquals(Integer.valueOf(0), results.poll(8, TimeUnit.SECONDS));
+        assertFalse(hasSystemMicrophoneRoute(targetUid));
+    }
+
+    private boolean hasSystemMicrophoneRoute(String uid) throws Exception {
+        var output = instrumentation.getUiAutomation().executeShellCommand("dumpsys media.audio_policy");
+        try (var reader = new BufferedReader(new InputStreamReader(
+                new ParcelFileDescriptor.AutoCloseInputStream(output), StandardCharsets.UTF_8))) {
+            return reader.lines().anyMatch(line -> line.trim().endsWith("RULE_MATCH_UID " + uid));
+        }
+    }
+
+    @Test
+    public void clonedVoiceSpeaksCompletedTranslationsAndCancelsInterruptedRequests() throws Exception {
+        acceptWebSocket();
+        server.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));
+        server.enqueue(new MockResponse().setHeader("Content-Type", "audio/wav").setBody(new Buffer().write(wavTone())));
+        BrokerClient broker = new BrokerClient(endpoint.newBuilder().encodedPath("/").build(), client);
+        start("es", false, new VoiceClone(broker, "test-broker-session"));
+        assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
+        WebSocket connection = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(connection);
+        JSONObject setup = request().getJSONObject("setup");
+        assertTrue(setup.has("outputAudioTranscription"));
+        assertFalse(setup.has("inputAudioTranscription"));
+        assertTrue(connection.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+
+        JSONObject partial = new JSONObject().put("modelTurn", nativeAudio())
+                .put("inputTranscription", new JSONObject().put("text", "original speech"))
+                .put("outputTranscription", new JSONObject().put("text", "Primera "));
+        assertTrue(connection.send(new JSONObject().put("serverContent", partial).toString()));
+        assertNull(statuses.poll(250, TimeUnit.MILLISECONDS));
+        assertNull(server.takeRequest(250, TimeUnit.MILLISECONDS));
+
+        assertTrue(connection.send("{\"serverContent\":{\"outputTranscription\":{\"text\":\"frase\",\"finished\":true}}}"));
+        assertSynthesis("Primera frase");
+
+        assertTrue(connection.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertTrue(connection.send("{\"serverContent\":{\"outputTranscription\":{\"text\":\"Segunda frase\"}}}"));
+        assertSynthesis("Segunda frase");
+        assertTrue(connection.send("{\"serverContent\":{\"turnComplete\":true}}"));
+        assertStatus(R.string.status_listening);
+        assertStatus(R.string.status_playing);
+        assertNull(server.takeRequest(300, TimeUnit.MILLISECONDS));
+
+        instrumentation.runOnMainSync(() -> session.stop(0));
+        assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void liveSettingsReopenOnlyLatestMicChoiceAndStopCancelsTheHandoff() throws Exception {
+        MainActivity screen = (MainActivity) activity;
+        var prefs = activity.getSharedPreferences("audio_preferences", Activity.MODE_PRIVATE);
+        boolean repeat = prefs.getBoolean("echo", false);
+        boolean incoming = prefs.getBoolean("incoming_selected", false);
+        Switch echo = (Switch) control("echo");
+        View action = control("action");
+        View microphone = control("microphoneTab");
+        View speaker = control("incomingTab");
+        // Keep the production Activity and audio callbacks. Only the transports and
+        // the in-memory session are test fixtures, with no Google or Gemini traffic.
+        field("broker").set(activity, new BrokerClient(endpoint.newBuilder().encodedPath("/").build(), client));
+        field("brokerSession").set(activity, "fixture");
+        try {
+            for (boolean stopImmediately : new boolean[]{false, true}) {
+                acceptWebSocket();
+                session = new LiveTranslation(screen);
+                field("session").set(activity, session);
+                instrumentation.runOnMainSync(() -> {
+                    microphone.performClick();
+                    session.start("auth_tokens/local", "en", repeat, client, endpoint, null);
+                });
+                assertNotNull(server.takeRequest(3, TimeUnit.SECONDS));
+                WebSocket socket = connections.poll(3, TimeUnit.SECONDS);
+                assertNotNull(socket);
+                assertTrue(request().has("setup"));
+                assertTrue(socket.send("{\"setupComplete\":{}}"));
+                assertTrue(request().has("realtimeInput"));
+                if (!stopImmediately)
+                    server.enqueue(new MockResponse().setResponseCode(429).setBody("too many token requests\n"));
+                View target = control("target");
+                View voice = control("voiceChoice");
+                View source = control("incomingSource");
+                View incomingTarget = control("incomingTarget");
+                instrumentation.runOnMainSync(() -> {
+                    assertTrue(target.isEnabled() && voice.isEnabled() && echo.isEnabled());
+                    speaker.performClick();
+                    assertTrue(source.isEnabled() && incomingTarget.isEnabled() && action.isShown());
+                    microphone.performClick();
+                    for (int i = 0; i < 5; i++) echo.performClick();
+                    assertTrue(action.isEnabled());
+                    if (stopImmediately) action.performClick();
+                });
+                if (!stopImmediately) {
+                    var update = server.takeRequest(4, TimeUnit.SECONDS);
+                    assertNotNull(update);
+                    assertEquals("/v1/live-token", update.getPath());
+                    assertEquals(!repeat, new JSONObject(update.getBody().readUtf8()).getBoolean("echoTargetLanguage"));
+                    assertNull(server.takeRequest(350, TimeUnit.MILLISECONDS));
+                    requests.clear();
+                    assertTrue("keep sending during the broker refill", request().has("realtimeInput"));
+                    instrumentation.runOnMainSync(() -> {
+                        speaker.performClick();
+                        // Losing focus while a settings change drains the old mic
+                        // must be visible even if the other tab was open.
+                        session.stop(0);
+                        session.interrupt(R.string.error_focus);
+                    });
+                }
+                assertNull(server.takeRequest(350, TimeUnit.MILLISECONDS));
+                instrumentation.waitForIdleSync();
+                assertNull(field("session").get(activity));
+                assertNull(field("mintRequest").get(activity));
+                if (!stopImmediately) {
+                    var error = (android.widget.TextView) control("error");
+                    assertTrue(microphone.isSelected() && error.isShown());
+                    assertEquals(error.getContext().getString(R.string.error_focus), error.getText().toString());
+                }
+                instrumentation.runOnMainSync(() -> echo.setChecked(repeat));
+                requests.clear();
+            }
+        } finally {
+            prefs.edit().putBoolean("echo", repeat).putBoolean("incoming_selected", incoming).apply();
+        }
+    }
+
+    private static java.lang.reflect.Field field(String name) throws ReflectiveOperationException {
+        var field = MainActivity.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    private View control(String name) throws ReflectiveOperationException {
+        return (View) field(name).get(activity);
+    }
+
+    @Test
+    public void liveSettingsWaitOnlyForBrokerRefillAndCancelSupersededChanges() throws Exception {
+        BrokerClient broker = new BrokerClient(endpoint.newBuilder().encodedPath("/").build(), client);
+        BlockingQueue<Integer> replies = new LinkedBlockingQueue<>();
+        BrokerClient.Result capture = (call, code, token) -> replies.add(code);
+        server.enqueue(new MockResponse().setResponseCode(429).setBody("Gemini quota exhausted\n"));
+        instrumentation.runOnMainSync(() -> broker.mint("fixture", "en", false, VoiceMode.NATIVE, capture));
+        assertEquals(Integer.valueOf(429), replies.poll(3, TimeUnit.SECONDS));
+        assertNotNull(server.takeRequest(2, TimeUnit.SECONDS));
+
+        // All superseded requests must disappear, whether the broker has responded or not.
+        for (String code : new String[]{"es", "fr", "de"}) {
+            server.enqueue(new MockResponse().setResponseCode(429).setBody("too many token requests\n"));
+            var request = new java.util.concurrent.atomic.AtomicReference<BrokerClient.PendingMint>();
+            instrumentation.runOnMainSync(() -> request.set(broker.mint("fixture", code, true, VoiceMode.NATIVE, capture)));
+            assertNotNull(server.takeRequest(2, TimeUnit.SECONDS));
+            assertNull(replies.poll(150, TimeUnit.MILLISECONDS));
+            instrumentation.runOnMainSync(request.get()::cancel);
+        }
+        server.enqueue(new MockResponse().setResponseCode(429).setBody("too many token requests\n"));
+        server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/fixture\"}"));
+        instrumentation.runOnMainSync(() -> broker.mint("fixture", "ru", true, VoiceMode.GEMINI, capture));
+        assertEquals(Integer.valueOf(200), replies.poll(14, TimeUnit.SECONDS));
+        for (int i = 0; i < 2; ++i) {
+            var sent = server.takeRequest(2, TimeUnit.SECONDS);
+            assertNotNull(sent);
+            var body = new JSONObject(sent.getBody().readUtf8());
+            assertEquals("ru", body.getString("targetLanguageCode"));
+            assertEquals("gemini", body.getString("voiceMode"));
+            assertTrue(body.getBoolean("echoTargetLanguage"));
+        }
+        assertNull(server.takeRequest(250, TimeUnit.MILLISECONDS));
+        assertTrue(replies.isEmpty());
+    }
+
+    @Test
+    public void cancellationDuringSetupDoesNotStartAudioAndAllowsAnotherSession() throws Exception {
+        acceptWebSocket();
+        start("ru", false);
+        request();
+        instrumentation.runOnMainSync(() -> session.stop(0));
+        assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+        assertNull(statuses.poll(250, TimeUnit.MILLISECONDS));
+        assertNull(requests.poll(250, TimeUnit.MILLISECONDS));
+
+        server.enqueue(new MockResponse().setResponseCode(403));
+        start("en", false);
+        assertEquals(Integer.valueOf(R.string.error_auth), results.poll(5, TimeUnit.SECONDS));
+        assertNull(statuses.poll(250, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void opensPlaybackCaptureAfterSetupAndReportsCaptureFailure() throws Exception {
+        BlockingQueue<AudioFormat> formats = new LinkedBlockingQueue<>();
+        acceptWebSocket();
+        start("ru", false, null, (format, bufferBytes) -> {
+            formats.add(format);
+            throw new IllegalStateException("Test capture is unavailable");
+        }, () -> 90);
+        request();
+        WebSocket connection = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(connection);
+        assertNull(formats.poll(250, TimeUnit.MILLISECONDS));
+
+        assertTrue(connection.send("{\"setupComplete\":{}}"));
+        AudioFormat format = formats.poll(5, TimeUnit.SECONDS);
+        assertNotNull(format);
+        assertEquals(16_000, format.getSampleRate());
+        assertEquals(AudioFormat.CHANNEL_IN_MONO, format.getChannelMask());
+        assertEquals(AudioFormat.ENCODING_PCM_16BIT, format.getEncoding());
+        assertEquals(Integer.valueOf(R.string.error_audio), results.poll(5, TimeUnit.SECONDS));
+        assertNull(statuses.poll(250, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void rejectsInvalidProviderAudioAndClosesTheSession() throws Exception {
+        acceptWebSocket();
+        start("en", false);
+        request();
+        WebSocket connection = connections.poll(5, TimeUnit.SECONDS);
+        assertNotNull(connection);
+        assertTrue(connection.send("{\"setupComplete\":{}}"));
+        assertStatus(R.string.status_listening);
+        assertTrue(connection.send("{\"serverContent\":{\"modelTurn\":{\"parts\":["
+                + "{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=8000\",\"data\":\"AAAA\"}}]}}}"));
+        assertEquals(Integer.valueOf(R.string.error_protocol), results.poll(5, TimeUnit.SECONDS));
+    }
+
+    private void acceptWebSocket() {
+        server.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {
+            @Override
+            public void onOpen(WebSocket webSocket, Response response) {
+                connections.add(webSocket);
+            }
+
+            @Override
+            public void onMessage(WebSocket webSocket, String text) {
+                requests.add(text);
+            }
+        }));
+    }
+
+    private JSONObject request() throws Exception {
+        String request = requests.poll(5, TimeUnit.SECONDS);
+        assertNotNull(request);
+        return new JSONObject(request);
+    }
+
+    private void assertStatus(int expected) throws InterruptedException {
+        assertEquals(Integer.valueOf(expected), statuses.poll(8, TimeUnit.SECONDS));
+    }
+
+    private void assertSynthesis(String text) throws Exception {
+        var request = server.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(request);
+        assertEquals("POST", request.getMethod());
+        assertEquals("/v1/voice", request.getPath());
+        assertEquals("Bearer test-broker-session", request.getHeader("Authorization"));
+        JSONObject body = new JSONObject(request.getBody().readUtf8());
+        assertEquals(1, body.length());
+        assertEquals(text, body.getString("text"));
+    }
+
+    private static JSONObject nativeAudio() throws Exception {
+        JSONObject inline = new JSONObject().put("mimeType", "audio/pcm;rate=24000")
+                .put("data", Base64.encodeToString(pcmTone(), Base64.NO_WRAP));
+        return new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("inlineData", inline)));
+    }
+
+    private static byte[] pcmTone() {
+        ByteBuffer samples = ByteBuffer.allocate(24_000).order(ByteOrder.LITTLE_ENDIAN);
+        while (samples.hasRemaining()) {
+            short sample = (short) (4_000 * Math.sin(2 * Math.PI * 440 * (samples.position() / 2) / 24_000));
+            samples.putShort(sample);
+        }
+        return samples.array();
+    }
+
+    private static byte[] wavTone() {
+        byte[] pcm = pcmTone();
+        ByteBuffer wav = ByteBuffer.allocate(44 + pcm.length).order(ByteOrder.LITTLE_ENDIAN);
+        wav.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + pcm.length);
+        wav.put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16).putShort((short) 1).putShort((short) 1);
+        wav.putInt(24_000).putInt(48_000).putShort((short) 2).putShort((short) 16);
+        wav.put("data".getBytes(StandardCharsets.US_ASCII)).putInt(pcm.length).put(pcm);
+        return wav.array();
+    }
+
+    private void start(String language, boolean echo) {
+        start(language, echo, null);
+    }
+
+    private void start(String language, boolean echo, VoiceClone voice) {
+        assertEquals("The test installation must grant microphone access", PackageManager.PERMISSION_GRANTED,
+                instrumentation.getTargetContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO));
+        start(language, echo, voice, null, null);
+    }
+
+    private void start(String language, boolean echo, VoiceClone voice,
+                       LiveTranslation.AudioInput input, IntSupplier playbackVolume) {
+        instrumentation.runOnMainSync(() -> {
+            session = input == null ? new LiveTranslation(listener()) : new LiveTranslation(listener(), input, playbackVolume);
+            session.start("auth_tokens/test-live-token", language, echo, client, endpoint, voice);
+        });
+    }
+
+    private LiveTranslation.Listener listener() {
+        return new LiveTranslation.Listener() {
+            @Override
+            public void onStatus(int message) {
+                statuses.add(message);
+            }
+
+            @Override
+            public void onClosed(int message) {
+                results.add(message);
+            }
+        };
+    }
+}

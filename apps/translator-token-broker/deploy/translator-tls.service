@@ -1,0 +1,23 @@
+[Unit]
+Description=Translator HTTPS ingress
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=translator-tls
+Environment=XDG_DATA_HOME=/var/lib/translator-tls
+Environment=XDG_CONFIG_HOME=/var/lib/translator-tls
+EnvironmentFile=/etc/translator-token-broker/tls.env
+ExecStart=/opt/translator-token-broker/caddy run --config /etc/translator-token-broker/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=3s
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

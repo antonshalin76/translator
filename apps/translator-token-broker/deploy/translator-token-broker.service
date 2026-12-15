@@ -1,0 +1,20 @@
+[Unit]
+Description=Translator Google sign-in and Gemini token service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/translator-token-broker/broker.env
+LoadCredential=gemini-api-key:/etc/translator-token-broker/gemini-api-key
+LoadCredential=gemini-voice-id:/etc/translator-token-broker/gemini-voice-id
+ExecStart=/opt/translator-token-broker/translator-token-broker
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

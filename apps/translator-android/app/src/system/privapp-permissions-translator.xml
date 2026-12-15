@@ -1,0 +1,6 @@
+<permissions>
+    <privapp-permissions package="com.translator.audio">
+        <permission name="android.permission.MODIFY_AUDIO_ROUTING" />
+        <permission name="android.permission.CAPTURE_AUDIO_OUTPUT" />
+    </privapp-permissions>
+</permissions>
