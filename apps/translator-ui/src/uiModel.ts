@@ -75,6 +75,7 @@ export interface DebugTextSnapshot {
 
 export interface DirectionState {
   direction_id: AudioDirection;
+  source_language?: string;
   target_language: TargetLanguageCode;
   echo_target_language: boolean;
   enabled: boolean;
@@ -699,6 +700,14 @@ export function lifecycleEventClearsDebugText(
   event: DebugLifecycleEvent,
 ): boolean {
   return ["session_stop", "daemon_restart", "ui_close"].includes(event);
+}
+
+const sourceLanguages = new Intl.DisplayNames("ru", { type: "language", fallback: "none" });
+
+export function labelSourceLanguage(code: string | undefined): string {
+  if (!code || !/^[a-z]{2,3}$/.test(code)) return "Авто";
+  const name = sourceLanguages.of(code);
+  return name ? name.charAt(0).toUpperCase() + name.slice(1) : "Авто";
 }
 
 export function labelLanguage(language: string | undefined): string {

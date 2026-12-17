@@ -248,6 +248,8 @@ impl Default for AudioMixState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DirectionState {
     pub direction_id: AudioDirection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_language: Option<String>,
     pub target_language: TargetLanguageCode,
     pub echo_target_language: bool,
     pub enabled: bool,
@@ -260,6 +262,7 @@ impl DirectionState {
         let is_speaker = direction_id == AudioDirection::Speaker;
         Self {
             direction_id,
+            source_language: None,
             target_language,
             echo_target_language: false,
             enabled: is_speaker,
@@ -955,6 +958,9 @@ impl RuntimeStore {
         }
         if let Some(enabled) = patch.enabled {
             direction.enabled = enabled;
+            if !enabled {
+                direction.source_language = None;
+            }
         }
         if let Some(voice_clone_enabled) = patch.voice_clone_enabled {
             direction.voice_clone_enabled =
@@ -1031,10 +1037,34 @@ impl RuntimeStore {
         self.events.subscribe()
     }
 
+    pub(crate) fn set_source_language(&self, id: AudioDirection, language: Option<String>) {
+        if let Some(code) = &language
+            && (!(2..=3).contains(&code.len())
+                || !code.bytes().all(|c| c.is_ascii_lowercase())
+                || matches!(code.as_str(), "und" | "zxx" | "mul"))
+        {
+            return;
+        }
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if !snapshot.translation_running {
+            return;
+        }
+        let direction = direction_mut(&mut snapshot, id);
+        if !direction.enabled || direction.source_language == language {
+            return;
+        }
+        direction.source_language = language;
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
     pub fn set_translation_running(&self, running: bool) {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.translation_running = running;
         if !running {
+            for direction in &mut snapshot.directions {
+                direction.source_language = None;
+            }
             snapshot.self_test.status.debug_text = None;
             self.clear_live_debug_partials();
             self.debug_text
@@ -1394,6 +1424,50 @@ mod tests {
     use crate::{DebugCaptureLimits, DebugCaptureStore, RuntimeMutationError};
 
     use super::{RuntimeEvent, RuntimeStore};
+
+    #[test]
+    fn detected_language_belongs_to_one_running_direction() {
+        use translator_core::AudioDirection::{Microphone, Speaker};
+        for (first, second) in [(Microphone, Speaker), (Speaker, Microphone)] {
+            let store = RuntimeStore::default();
+            let enable = |direction_id, enabled| super::DirectionPatch {
+                direction_id,
+                enabled: Some(enabled),
+                target_language: None,
+                echo_target_language: None,
+                voice_clone_enabled: None,
+                voice_clone_tts_model: None,
+            };
+            store.set_direction(enable(Microphone, true)).unwrap();
+            store.set_translation_running(true);
+            let code = |id| {
+                super::direction_mut(&mut store.snapshot(), id)
+                    .source_language
+                    .clone()
+            };
+            let mut events = store.subscribe().unwrap();
+            let detect = || store.set_source_language(first, Some("fr".into()));
+            assert_single_change_then_no_duplicate(&mut events, detect, detect);
+            for language in ["es", "yue", "de"] {
+                store.set_source_language(second, Some(language.into()));
+                assert_eq!(code(second).as_deref(), Some(language));
+                assert_eq!(code(first).as_deref(), Some("fr"));
+            }
+            for invalid in ["", "und", "zxx", "mul", "x1", "words"] {
+                store.set_source_language(first, Some(invalid.into()));
+                assert_eq!(code(first).as_deref(), Some("fr"));
+            }
+            store.set_source_language(second, None);
+            assert_eq!(code(second), None);
+            store.set_direction(enable(first, false)).unwrap();
+            detect();
+            assert_eq!(code(first), None);
+            store.set_source_language(second, Some("it".into()));
+            store.set_translation_running(false);
+            store.set_source_language(second, Some("fr".into()));
+            assert_eq!(code(second), None);
+        }
+    }
 
     #[test]
     fn graph_route_and_device_watch_updates_publish_only_on_change() {

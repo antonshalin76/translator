@@ -54,6 +54,7 @@ pub enum TerminalOutcome {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum DirectionEffect {
+    SourceLanguage(Option<String>),
     Playback {
         stream_id: Uuid,
         utterance_id: Uuid,
@@ -122,6 +123,7 @@ impl fmt::Debug for DirectionEffect {
                 .field("text", &"[REDACTED]")
                 .field("is_final", is_final)
                 .finish(),
+            Self::SourceLanguage(_) => formatter.write_str("SourceLanguage"),
             Self::Latency {
                 utterance_id,
                 tts_first_audio_ms,
@@ -386,7 +388,9 @@ impl DirectionSession {
                 ])
             }
             provider_event::Event::SessionClosed(_) => Ok(vec![DirectionEffect::SessionClosed]),
-            provider_event::Event::Health(_) => Ok(Vec::new()),
+            provider_event::Event::Health(health) => Ok(vec![DirectionEffect::SourceLanguage(
+                health.source_language.clone(),
+            )]),
         }
     }
 

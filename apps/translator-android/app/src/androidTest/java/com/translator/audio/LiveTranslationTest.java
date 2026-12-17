@@ -29,6 +29,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 import okhttp3.OkHttpClient;
 import okhttp3.HttpUrl;
@@ -53,6 +54,7 @@ import static org.junit.Assume.assumeTrue;
 public final class LiveTranslationTest {
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
     private final BlockingQueue<Integer> statuses = new LinkedBlockingQueue<>();
+    private final BlockingQueue<String> languages = new LinkedBlockingQueue<>();
     private final BlockingQueue<Integer> results = new LinkedBlockingQueue<>();
     private final BlockingQueue<WebSocket> connections = new LinkedBlockingQueue<>();
     private final BlockingQueue<String> requests = new LinkedBlockingQueue<>();
@@ -60,6 +62,7 @@ public final class LiveTranslationTest {
     private HttpUrl endpoint;
     private OkHttpClient client;
     private LiveTranslation session;
+    private LiveTranslation mic;
     private Activity activity;
 
     @Before
@@ -107,7 +110,7 @@ public final class LiveTranslationTest {
 
         JSONObject setup = request().getJSONObject("setup");
         assertEquals("models/gemini-4-live-translate", setup.getString("model"));
-        assertFalse(setup.has("inputAudioTranscription"));
+        assertEquals(0, setup.getJSONObject("inputAudioTranscription").length());
         assertFalse(setup.has("outputAudioTranscription"));
         JSONObject generation = setup.getJSONObject("generationConfig");
         assertEquals("AUDIO", generation.getJSONArray("responseModalities").getString(0));
@@ -153,8 +156,20 @@ public final class LiveTranslationTest {
         JSONObject direction = setup.getJSONObject("generationConfig").getJSONObject("translationConfig");
         assertEquals("ru", direction.getString("targetLanguageCode"));
         assertFalse(direction.getBoolean("echoTargetLanguage"));
+        assertEquals(0, setup.getJSONObject("inputAudioTranscription").length());
         assertTrue(peer.send("{\"setupComplete\":{}}"));
         assertStatus(R.string.status_listening);
+        assertTrue(peer.send("{\"serverContent\":{\"outputTranscription\":{\"languageCode\":\"ru\"}}}"));
+        for (String tag : new String[]{"en-US", "en-GB", "und", "mul", "zxx", "invalid", "zz", "luo", "fr"}) {
+            JSONObject input = new JSONObject().put("languageCode", tag).put("text", "private");
+            JSONObject content = new JSONObject().put("inputTranscription", input);
+            assertTrue(peer.send(new JSONObject().put("serverContent", content).toString()));
+        }
+        assertEquals("en", languages.poll(5, TimeUnit.SECONDS));
+        assertEquals("luo", languages.poll(5, TimeUnit.SECONDS));
+        assertEquals("fr", languages.poll(5, TimeUnit.SECONDS));
+        assertEquals("fr", session.sourceLanguage());
+        assertEquals(0, languages.size());
         instrumentation.runOnMainSync(() -> session.submitRemoteAudio(new byte[frame.length + 2]));
         assertNull(requests.poll(250, TimeUnit.MILLISECONDS));
         instrumentation.runOnMainSync(() -> session.submitRemoteAudio(frame));
@@ -170,6 +185,7 @@ public final class LiveTranslationTest {
         assertStatus(R.string.status_listening);
         instrumentation.runOnMainSync(() -> {
             session.stop(0);
+            assertEquals("", session.sourceLanguage());
             session.submitRemoteAudio(frame);
         });
         assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
@@ -190,7 +206,7 @@ public final class LiveTranslationTest {
                 .getJSONObject("translationConfig").getString("targetLanguageCode"));
         assertTrue(speaker.send("{\"setupComplete\":{}}"));
         assertStatus(R.string.status_listening);
-        LiveTranslation mic = LiveTranslation.forCall(listener(), () -> {});
+        mic = LiveTranslation.forCall(listener(() -> mic), () -> {});
         try {
             instrumentation.runOnMainSync(() -> mic.start("auth_tokens/mic", "en", false, client, endpoint, null));
             WebSocket outgoing = connections.poll(5, TimeUnit.SECONDS);
@@ -199,6 +215,12 @@ public final class LiveTranslationTest {
                     .getJSONObject("translationConfig").getString("targetLanguageCode"));
             assertTrue(outgoing.send("{\"setupComplete\":{}}"));
             assertStatus(R.string.status_listening);
+            assertTrue(speaker.send("{\"serverContent\":{\"inputTranscription\":{\"languageCode\":\"de\"}}}"));
+            assertEquals("de", languages.poll(5, TimeUnit.SECONDS));
+            assertTrue(outgoing.send("{\"serverContent\":{\"inputTranscription\":{\"languageCode\":\"ru\"}}}"));
+            assertEquals("ru", languages.poll(5, TimeUnit.SECONDS));
+            assertEquals("de", session.sourceLanguage());
+            assertEquals("ru", mic.sourceLanguage());
             assertTrue(request().has("realtimeInput"));
             String audio = new JSONObject().put("serverContent",
                     new JSONObject().put("modelTurn", nativeAudio())).toString();
@@ -214,6 +236,8 @@ public final class LiveTranslationTest {
             assertArrayEquals(java.util.Arrays.copyOf(pcmTone(), LiveTranslation.OUTPUT_CHUNK), frame);
             instrumentation.runOnMainSync(() -> mic.stop(0));
             assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
+            assertEquals("", mic.sourceLanguage());
+            assertEquals("de", session.sourceLanguage());
             statuses.clear();
             assertTrue(speaker.send("{\"serverContent\":{\"interrupted\":true}}"));
             assertStatus(R.string.status_listening);
@@ -397,7 +421,7 @@ public final class LiveTranslationTest {
         assertNotNull(connection);
         JSONObject setup = request().getJSONObject("setup");
         assertTrue(setup.has("outputAudioTranscription"));
-        assertFalse(setup.has("inputAudioTranscription"));
+        assertEquals(0, setup.getJSONObject("inputAudioTranscription").length());
         assertTrue(connection.send("{\"setupComplete\":{}}"));
         assertStatus(R.string.status_listening);
 
@@ -677,7 +701,16 @@ public final class LiveTranslationTest {
     }
 
     private LiveTranslation.Listener listener() {
+        return listener(() -> session);
+    }
+
+    private LiveTranslation.Listener listener(Supplier<LiveTranslation> stream) {
         return new LiveTranslation.Listener() {
+            @Override
+            public void onSourceLanguageChanged() {
+                languages.add(stream.get().sourceLanguage());
+            }
+
             @Override
             public void onStatus(int message) {
                 statuses.add(message);

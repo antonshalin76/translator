@@ -508,6 +508,11 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     }
 
     @Override
+    public void onSourceLanguageChanged() {
+        showStatus(statusMessage);
+    }
+
+    @Override
     public void onStatus(int message) {
         showStatus(nextMicrophone != null ? R.string.status_connecting : message);
         if (message == R.string.status_stopping) {
@@ -691,9 +696,11 @@ public final class MainActivity extends Activity implements LiveTranslation.List
                     : !busy && capture != null && brokerSession != null && source != null);
             incomingAction.setAlpha(incomingAction.isEnabled() ? 1f : 0.48f);
         }
-        status.setText(showIncoming ? (startingCapture ? R.string.status_authorizing
+        int message = showIncoming ? (startingCapture ? R.string.status_authorizing
                 : playback == null ? R.string.status_ready : playback.status())
-                : systemActive ? playback.status() : startingCapture ? R.string.status_authorizing : statusMessage);
+                : systemActive ? playback.status() : startingCapture ? R.string.status_authorizing : statusMessage;
+        String spoken = serviceActive ? capture.sourceLanguage() : session == null ? "" : session.sourceLanguage();
+        status.setText(LiveTranslation.formatStatus(ui, ui.getString(message), spoken));
         cloudNotice.setText(showIncoming ? R.string.capture_cloud_notice : R.string.cloud_notice);
         action.setVisibility(showIncoming ? View.GONE : View.VISIBLE);
         updateError(showIncoming);
@@ -754,7 +761,8 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     private void showStatus(int message) {
         statusMessage = message;
         if (!incomingSelected || mintRequest != null || session != null) {
-            status.setText(message);
+            status.setText(LiveTranslation.formatStatus(ui, ui.getString(message),
+                    session == null ? "" : session.sourceLanguage()));
         }
     }
 

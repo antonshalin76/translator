@@ -135,6 +135,10 @@ public final class PlaybackTranslationService extends Service {
         this.listener = listener;
     }
 
+    String sourceLanguage() {
+        return live == null ? "" : live.sourceLanguage();
+    }
+
     void setVolume(int volume) {
         this.volume = Math.max(0, Math.min(100, volume));
     }
@@ -350,6 +354,11 @@ public final class PlaybackTranslationService extends Service {
 
     private LiveTranslation.Listener translationListener() {
         return new LiveTranslation.Listener() {
+            @Override
+            public void onSourceLanguageChanged() {
+                if (listener != null) listener.run();
+            }
+
             @Override
             public void onStatus(int status) {
                 if (live != null) {

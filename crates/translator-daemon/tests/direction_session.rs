@@ -91,6 +91,36 @@ fn open_request_carries_gemini_identity_model_bcp47_and_asymmetric_formats() {
 }
 
 #[test]
+fn provider_health_updates_and_clears_language_without_debug_text() {
+    use translator_ipc::provider::{ProviderHealth, ProviderQueues};
+
+    let mut session = DirectionSession::new(config());
+    session.handle_provider_event(&opened(&session), 0).unwrap();
+    for (event_sequence, language) in [(2, Some("fr")), (3, None)] {
+        let health = ProviderHealth {
+            schema_version: "translator.provider.health.v1".into(),
+            session_id: session.session_id().to_string(),
+            direction_id: ProviderDirection::Microphone.into(),
+            provider_id: ProviderProviderId::Gemini.into(),
+            queues: Some(ProviderQueues::default()),
+            event_sequence,
+            source_language: language.map(str::to_owned),
+            ..Default::default()
+        };
+        let event = ProviderEvent {
+            event: Some(provider_event::Event::Health(health)),
+        };
+        let effects = session
+            .handle_provider_event(&event, event_sequence)
+            .unwrap();
+        assert!(matches!(
+            effects.as_slice(),
+            [DirectionEffect::SourceLanguage(code)] if code.as_deref() == language
+        ));
+    }
+}
+
+#[test]
 fn continuous_capture_frames_stream_with_monotonic_sequence_without_eou() {
     let mut session = DirectionSession::new(config());
     let stream_id = session.stream_id();

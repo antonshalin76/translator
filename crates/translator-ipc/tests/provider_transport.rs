@@ -174,6 +174,7 @@ fn health(session_id: Uuid, event_sequence: u64) -> ProviderEvent {
             }),
             retry: None,
             safe_error: None,
+            source_language: Some("en".into()),
         })),
     }
 }

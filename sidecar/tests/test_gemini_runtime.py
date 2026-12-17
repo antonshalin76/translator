@@ -150,10 +150,16 @@ def test_continuous_streaming_batches_input_and_chunks_large_output_bursts() -> 
                         model_turn=SimpleNamespace(
                             parts=[SimpleNamespace(inline_data=SimpleNamespace(data=burst_bytes))]
                         ),
-                        input_transcription=SimpleNamespace(text="should be hidden"),
-                        output_transcription=SimpleNamespace(text="should be hidden"),
+                        input_transcription=SimpleNamespace(text="should be hidden", language_code="en-US"),
+                        output_transcription=SimpleNamespace(text="should be hidden", language_code="es"),
                     )
-                )
+                ),
+                *[
+                    SimpleNamespace(server_content=SimpleNamespace(
+                        input_transcription=SimpleNamespace(language_code=code)
+                    ))
+                    for code in ("en-GB", None, "und", "bad code", "zz", "fr")
+                ],
             ]
         )
 
@@ -199,6 +205,7 @@ def test_continuous_streaming_batches_input_and_chunks_large_output_bursts() -> 
         audio_batches = [b for b in batches if any(isinstance(e, ProviderAudioDelta) for e in b)]
         assert sum(len(b) for b in audio_batches) == 40
         assert all(len(b) <= 16 for b in audio_batches)
+        assert [e.source_language for b in batches for e in b if isinstance(e, ProviderHealth)] == ["en", "fr"]
         assert not any(
             isinstance(e, (ProviderTranscriptDelta, ProviderTranslationDelta))
             for b in batches
@@ -249,7 +256,10 @@ def test_go_away_reconnects_with_resumption_handle_and_falls_back_cold() -> None
                 SimpleNamespace(
                     session_resumption_update=SimpleNamespace(
                         new_handle="resume-token-1", resumable=True
-                    )
+                    ),
+                    server_content=SimpleNamespace(
+                        input_transcription=SimpleNamespace(language_code="ja")
+                    ),
                 ),
                 SimpleNamespace(go_away=SimpleNamespace(time_left="1s")),
                 _STOP,
@@ -279,6 +289,9 @@ def test_go_away_reconnects_with_resumption_handle_and_falls_back_cold() -> None
             if len(connect_handles) == 1:
                 yield session1
             elif len(connect_handles) == 2:
+                # A pending voice job can publish fresh health while Live reconnects.
+                current = provider._require_session(req.session_id)
+                await provider._activate_tts_fallback(current, asyncio.Queue())
                 # Resumption connect fails -> must immediately fall back to cold handle=None
                 raise RuntimeError("stale resumption handle")
             else:
@@ -303,11 +316,11 @@ def test_go_away_reconnects_with_resumption_handle_and_falls_back_cold() -> None
             await asyncio.sleep(0.02)
 
         assert connect_handles == [None, "resume-token-1", None]
-        health_states = [
-            e.state for b in batches for e in b if isinstance(e, ProviderHealth)
-        ]
-        assert ProviderState.RESTARTING in health_states
-        assert ProviderState.READY in health_states
+        health = [e for b in batches for e in b if isinstance(e, ProviderHealth)]
+        assert health[0].source_language == "ja"
+        assert any(e.state is ProviderState.RESTARTING for e in health)
+        assert health[-1].state is ProviderState.READY
+        assert all(e.source_language is None for e in health[1:])
 
         session3.push(_STOP)
         await provider.close_session(

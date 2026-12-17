@@ -43,6 +43,8 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
     private Switch translate;
     private Switch incoming;
     private TextView speakerStatus;
+    private int micMessage;
+    private int speakerMessage;
     private AlertDialog prompt;
     private AlertDialog speakerPrompt;
     private WebCallMicrophone microphone;
@@ -72,7 +74,7 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
         microphone = new WebCallMicrophone(this, this, settings.mic.code(),
                 settings.echo, voice,
                 CallSite.valueOf(intent.getStringExtra("site")), intent.getStringExtra("url"));
-        speaker = new WebCallSpeaker(this, microphone, this::showSpeakerState);
+        speaker = new WebCallSpeaker(this, microphone, this::showSpeakerState, this::onSourceLanguageChanged);
         buildScreen();
         applySettings();
         loadCall();
@@ -202,9 +204,18 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
     private void showSpeakerState(int message) {
         incoming.setChecked(speaker.enabled());
         speakerStatus.setVisibility(message == 0 ? View.GONE : View.VISIBLE);
-        if (message != 0)
-            speakerStatus.setText(ui.getString(R.string.web_call_in_status, ui.getString(message)));
+        speakerMessage = message;
+        onSourceLanguageChanged();
         if (web != null) web.setKeepScreenOn(micActive || speaker.enabled());
+    }
+
+    @Override public void onSourceLanguageChanged() {
+        if (micMessage != 0)
+            status.setText(LiveTranslation.formatStatus(ui, ui.getString(micMessage, microphone.site.title),
+                    microphone.sourceLanguage()));
+        if (speakerMessage != 0)
+            speakerStatus.setText(LiveTranslation.formatStatus(ui,
+                    ui.getString(R.string.web_call_in_status, ui.getString(speakerMessage)), speaker.sourceLanguage()));
     }
 
     private void loadCall() {
@@ -343,7 +354,8 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
             if (prompt != null) prompt.dismiss();
             prompt = null;
         }
-        status.setText(ui.getString(message, microphone.site.title));
+        micMessage = message;
+        onSourceLanguageChanged();
         boolean active = connected && !microphone.canResume();
         micActive = active;
         incoming.setEnabled(microphone.ready());

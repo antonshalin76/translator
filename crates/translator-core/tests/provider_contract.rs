@@ -69,11 +69,13 @@ fn provider_health_matches_the_versioned_wire_shape() {
         },
         retry: None,
         safe_error: None,
+        source_language: Some("en".into()),
     };
 
     let value = serde_json::to_value(health).expect("health must serialize");
 
     assert_eq!(value["schema_version"], "translator.provider.health.v1");
+    assert_eq!(value["source_language"], "en");
     assert_eq!(value["provider_id"], "gemini");
     assert_eq!(value["direction_id"], "microphone");
     assert_eq!(value["event_sequence"], 7);

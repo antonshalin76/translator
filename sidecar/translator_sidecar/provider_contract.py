@@ -389,6 +389,7 @@ class ProviderHealth(ContractModel):
     queues: ProviderQueues
     retry: ProviderRetry | None = None
     safe_error: SafeErrorSummary | None = None
+    source_language: str | None = None
 
 
 class ProviderLatency(ContractModel):

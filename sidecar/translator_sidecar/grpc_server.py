@@ -1115,6 +1115,7 @@ def _health_to_proto(event: ProviderHealth) -> provider_pb2.ProviderEvent:
             ProviderId.GEMINI: provider_pb2.PROVIDER_ID_GEMINI,
         }[event.provider_id],
         provider_name=event.provider_name,
+        source_language=event.source_language,
         state={
             ProviderState.STARTING: provider_pb2.PROVIDER_STATE_STARTING,
             ProviderState.READY: provider_pb2.PROVIDER_STATE_READY,

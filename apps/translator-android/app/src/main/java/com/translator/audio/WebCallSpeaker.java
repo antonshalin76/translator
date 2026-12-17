@@ -12,6 +12,7 @@ final class WebCallSpeaker {
     private final Context context;
     private final WebCallMicrophone bridge;
     private final IntConsumer status;
+    private final Runnable languageChanged;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable watchdog = this::checkFrames;
     private boolean available;
@@ -24,14 +25,19 @@ final class WebCallSpeaker {
     private LiveTranslation live;
     private long lastFrame;
 
-    WebCallSpeaker(Context context, WebCallMicrophone bridge, IntConsumer status) {
+    WebCallSpeaker(Context context, WebCallMicrophone bridge, IntConsumer status, Runnable languageChanged) {
         this.context = context;
         this.bridge = bridge;
         this.status = status;
+        this.languageChanged = languageChanged;
     }
 
     boolean enabled() {
         return enabled;
+    }
+
+    String sourceLanguage() {
+        return live == null ? "" : live.sourceLanguage();
     }
 
     void setLevels(int original, int translation) {
@@ -83,6 +89,10 @@ final class WebCallSpeaker {
             var listener = new LiveTranslation.Listener() {
                 final LiveTranslation stream = LiveTranslation.forCallSpeaker(this, () -> translation);
 
+                @Override public void onSourceLanguageChanged() {
+                    if (live == stream) languageChanged.run();
+                }
+
                 @Override public void onStatus(int message) {
                     if (live != stream || message == R.string.status_stopping) return;
                     if (message == R.string.status_listening && !listening) {
@@ -101,6 +111,7 @@ final class WebCallSpeaker {
             LiveTranslation previous = live;
             live = listener.stream;
             if (previous != null) previous.stop(0);
+            languageChanged.run();
             try {
                 live.start(token, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null);
             } catch (RuntimeException e) {

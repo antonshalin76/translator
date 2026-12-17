@@ -26,6 +26,7 @@ import {
   isLocalVoiceCloneModel,
   isVoiceCloneModelAvailable,
   labelLanguage,
+  labelSourceLanguage,
   lifecycleEventClearsDebugText,
   roundTripControlState,
   voiceCloneDeleteIntent,
@@ -1001,6 +1002,8 @@ function updateDirectionPanel(
 ): void {
   const direction = directionState(directionId);
   const enabled = directionEnabled(direction);
+  const source = state.connected && state.snapshot.translation_running && enabled
+    ? direction.source_language : undefined;
 
   setClassIfChanged(
     panel.root,
@@ -1008,7 +1011,7 @@ function updateDirectionPanel(
   );
   setTextIfChanged(
     panel.headingTarget,
-    `Авто → ${labelLanguage(direction.target_language)}`,
+    `${labelSourceLanguage(source)} → ${labelLanguage(direction.target_language)}`,
   );
 
   const directionStateText = state.connected

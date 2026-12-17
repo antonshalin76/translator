@@ -65,6 +65,7 @@
     <string name="error_capture_ended">Android ended audio capture. Start translation again to resume.</string>
     <string name="error_capture_source">Choose an installed app as the audio source.</string>
     <string name="target_language">Translate to</string>
+    <string name="speech_status">%1$s · Spoken language: %2$s</string>
     <string name="automatic_source">Spoken language is detected automatically.</string>
     <string name="echo_target">Repeat speech already in the target language</string>
     <string name="voice_mode">Outgoing voice</string>

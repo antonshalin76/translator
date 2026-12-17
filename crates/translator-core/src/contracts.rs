@@ -636,6 +636,8 @@ pub struct ProviderHealth {
     pub retry: Option<ProviderRetry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safe_error: Option<SafeErrorSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -70,7 +70,7 @@ def test_build_live_connect_config_sets_translation_and_resumption() -> None:
     assert cfg_off.translation_config.target_language_code == "ja"
     assert cfg_off.translation_config.echo_target_language is True
     assert cfg_off.session_resumption.handle == "handle-123"
-    assert cfg_off.input_audio_transcription is None
+    assert cfg_off.input_audio_transcription is not None
     assert cfg_off.output_audio_transcription is None
 
     req_on = make_open_request(

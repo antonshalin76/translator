@@ -30,6 +30,7 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
     interface Controls {
         void requestMicrophone();
         void onState(int message, boolean connected);
+        default void onSourceLanguageChanged() {}
         void onRemoteTrack(boolean present);
         void onRemoteAudio(byte[] pcm);
         void onRemoteError();
@@ -318,6 +319,14 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
         if (access == Access.ACTIVE && !muted && !stopping) {
             port.postMessage(translate ? "translated" : "original");
         }
+    }
+
+    String sourceLanguage() {
+        return live == null ? "" : live.sourceLanguage();
+    }
+
+    @Override public void onSourceLanguageChanged() {
+        controls.onSourceLanguageChanged();
     }
 
     @Override

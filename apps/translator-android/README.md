@@ -1,6 +1,9 @@
 # Translator for Android
 
 Sign in with your Google account, choose a target language, and start speaking.
+The status shows the last spoken language Gemini detected for that stream.
+In a translated call, microphone and incoming audio have separate indicators.
+Incoming participants share one indicator when their audio is mixed.
 The app translates its own microphone input and plays the result on the device.
 Use headphones to reduce feedback. You can change the target language and
 outgoing voice during translation.

@@ -28,6 +28,7 @@ from .gemini_provider import (
     build_live_connect_config,
     classify_gemini_error,
     extract_resumption_handle,
+    extract_source_language,
     has_go_away,
 )
 from .local_voice_clone_tts import (
@@ -139,6 +140,7 @@ class _GeminiSession:
     stream_id: UUID
     utterance_id: UUID
     debug_text_enabled: bool
+    source_language: str | None = None
     voice_clone_enabled: bool = False
     voice_clone_tts_model: str = DEFAULT_VOICE_CLONE_TTS_MODEL
     cloud_tts_model: str = DEFAULT_VOICE_CLONE_TTS_MODEL
@@ -538,6 +540,7 @@ class GeminiLiveProvider:
                         session.ready_event.set()
                     else:
                         async with session.publish_lock:
+                            session.source_language = None
                             session.current_turn_id += 1
                             session.current_turn_suppressed_native_audio = False
                             session.tts_fallback_suppress_turn_id = None
@@ -582,6 +585,7 @@ class GeminiLiveProvider:
                         ):
                             session.mapper.reset_partial_audio()
                         async with session.publish_lock:
+                            session.source_language = None
                             await self._publish_events(
                                 session,
                                 (self._health(session, ProviderState.RESTARTING),),
@@ -626,6 +630,7 @@ class GeminiLiveProvider:
                     ):
                         session.mapper.reset_partial_audio()
                     async with session.publish_lock:
+                        session.source_language = None
                         await self._publish_events(
                             session,
                             (
@@ -1838,6 +1843,11 @@ class GeminiLiveProvider:
                         go_away_seen = True
                     server_content = getattr(message, "server_content", None)
                     turn_done = _is_interaction_complete(server_content)
+                    language = extract_source_language(server_content)
+                    if language and language != session.source_language:
+                        async with session.publish_lock:
+                            session.source_language = language
+                            await self._publish_events(session, (self._operational_health(session),))
 
                     if session.voice_clone_enabled:
                         assert segmenter is not None
@@ -2168,6 +2178,7 @@ class GeminiLiveProvider:
             provider_id=ProviderId.GEMINI,
             provider_name=GEMINI_PROVIDER_NAME,
             state=state,
+            source_language=session.source_language,
             models=(
                 ModelHealth(
                     kind=ModelKind.SPEECH_TO_SPEECH,

@@ -504,6 +504,32 @@ describe("DOM control stability across status polls", () => {
     expect(getDirectionPanel(rootEl, 1).textContent).toContain("Включен");
   });
 
+  test("detected languages follow the active sources independently and leave targets intact", async () => {
+    currentSnapshot = makeSnapshot({ translation_running: true });
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    const heading = (index: number) =>
+      getDirectionPanel(rootEl, index).findOne((el) => el.tagName === "h2").textContent;
+    const [mic, speaker] = getDirectionSelects(rootEl);
+    expect(heading(0)).toBe("Авто → English");
+    currentSnapshot.directions![0]!.source_language = "ru";
+    currentSnapshot.directions![1]!.source_language = "en";
+    intervalCallback?.();
+    await flushAsync();
+    expect(heading(0)).toBe("Русский → English");
+    expect(heading(1)).toBe("Английский → Русский");
+    currentSnapshot.directions![1]!.source_language = "fi";
+    intervalCallback?.();
+    await flushAsync();
+    expect(heading(0)).toBe("Русский → English");
+    expect(heading(1)).toBe("Финский → Русский");
+    currentSnapshot.translation_running = false;
+    intervalCallback?.();
+    await flushAsync();
+    expect(heading(0)).toBe("Авто → English");
+    expect(heading(1)).toBe("Авто → Русский");
+    expect([mic.value, speaker.value]).toEqual(["en", "ru"]);
+  });
+
   test("2s polls with identical snapshot keep language dropdowns and sliders attached", async () => {
     stopApp = await startApp(rootEl as unknown as HTMLElement);
     await flushAsync();

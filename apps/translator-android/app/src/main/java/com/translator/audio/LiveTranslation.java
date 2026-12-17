@@ -22,6 +22,7 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
@@ -62,6 +63,7 @@ final class LiveTranslation {
 
     interface Listener {
         void onStatus(int message);
+        default void onSourceLanguageChanged() {}
         void onClosed(int message);
     }
 
@@ -93,6 +95,7 @@ final class LiveTranslation {
     private VoiceClone voice;
     private Thread audioThread;
     private volatile boolean stopping;
+    private String sourceLanguage = "";
     private volatile int outputGeneration;
     private volatile int callGeneration;
     private int closeMessage;
@@ -158,6 +161,7 @@ final class LiveTranslation {
                             .put("responseModalities", new JSONArray().put("AUDIO"))
                             .put("translationConfig", translation);
                     JSONObject setup = new JSONObject().put("model", "models/gemini-4-live-translate")
+                            .put("inputAudioTranscription", new JSONObject())
                             .put("generationConfig", generation);
                     if (voice != null) {
                         setup.put("outputAudioTranscription", new JSONObject());
@@ -192,6 +196,7 @@ final class LiveTranslation {
                     }
                     JSONObject content = event.optJSONObject("serverContent");
                     if (ready && content != null) {
+                        receiveLanguage(content.optJSONObject("inputTranscription"));
                         receiveAudio(content);
                     }
                 } catch (JSONException | IllegalArgumentException e) {
@@ -337,6 +342,35 @@ final class LiveTranslation {
         if (originals != null) originals.clear();
         partial = null;
         listener.onClosed(closeMessage);
+    }
+
+    String sourceLanguage() {
+        return stopping ? "" : sourceLanguage;
+    }
+
+    private void receiveLanguage(JSONObject input) {
+        if (input == null || !(input.opt("languageCode") instanceof String tag) || tag.length() > 63) return;
+        Locale language;
+        try {
+            language = new Locale.Builder().setLanguageTag(tag).build();
+        } catch (java.util.IllformedLocaleException ignored) {
+            return;
+        }
+        String code = language.getLanguage();
+        if (code.length() < 2 || code.length() > 3 || code.equals("und")
+                || code.equals("mul") || code.equals("zxx")
+                || language.getDisplayLanguage(Locale.ENGLISH).equals(code)) return;
+        main.post(() -> {
+            if (stopping || code.equals(sourceLanguage)) return;
+            sourceLanguage = code;
+            listener.onSourceLanguageChanged();
+        });
+    }
+
+    static String formatStatus(Context ui, String status, String code) {
+        if (code.isEmpty()) return status;
+        Locale display = ui.getResources().getConfiguration().getLocales().get(0);
+        return ui.getString(R.string.speech_status, status, Locale.forLanguageTag(code).getDisplayLanguage(display));
     }
 
     private void receiveAudio(JSONObject content) throws JSONException {

@@ -65,6 +65,7 @@
     <string name="error_capture_ended">Android остановил захват звука. Запустите перевод снова.</string>
     <string name="error_capture_source">Выберите установленное приложение как источник звука.</string>
     <string name="target_language">Язык перевода</string>
+    <string name="speech_status">%1$s · Язык речи: %2$s</string>
     <string name="automatic_source">Язык речи определяется автоматически.</string>
     <string name="echo_target">Повторять речь на языке перевода</string>
     <string name="voice_mode">Голос исходящего перевода</string>

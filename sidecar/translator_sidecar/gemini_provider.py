@@ -10,6 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from google.genai import types
+from langcodes import Language, tag_is_valid
 
 from .provider_contract import (
     DEFAULT_GEMINI_MODEL_ID,
@@ -98,9 +99,6 @@ def build_live_connect_config(
         if resumption_handle
         else types.SessionResumptionConfig()
     )
-    input_transcription = (
-        types.AudioTranscriptionConfig() if request.debug_text_enabled else None
-    )
     output_transcription = (
         types.AudioTranscriptionConfig()
         if (request.debug_text_enabled or request.voice_clone_enabled)
@@ -108,7 +106,9 @@ def build_live_connect_config(
     )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
-        input_audio_transcription=input_transcription,
+        # Gemini includes the detected language only with input transcription.
+        # The mapper still gates all text on debug_text_enabled.
+        input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=output_transcription,
         translation_config=types.TranslationConfig(
             target_language_code=request.target_language_code,
@@ -116,6 +116,17 @@ def build_live_connect_config(
         ),
         session_resumption=resumption,
     )
+
+
+def extract_source_language(server_content: Any) -> str | None:
+    transcript = getattr(server_content, "input_transcription", None)
+    tag = getattr(transcript, "language_code", None)
+    if not isinstance(tag, str) or len(tag) > 63 or not tag_is_valid(tag):
+        return None
+    code = Language.get(tag).language
+    if not code or not re.fullmatch(r"[a-z]{2,3}", code) or code in {"und", "mul", "zxx"}:
+        return None
+    return code
 
 
 def extract_resumption_handle(message: Any) -> str | None:

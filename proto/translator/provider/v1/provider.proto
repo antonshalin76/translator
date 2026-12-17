@@ -280,6 +280,7 @@ message ProviderHealth {
   ProviderQueues queues = 9;
   optional ProviderRetry retry = 10;
   optional SafeErrorSummary safe_error = 11;
+  optional string source_language = 12;
 }
 
 message ProviderLatency {

@@ -1014,6 +1014,9 @@ fn spawn_direction_slot(
     store: &Option<RuntimeStore>,
 ) -> RunningDirection {
     let launch = prepared.launch.clone();
+    if let Some(store) = store {
+        store.set_source_language(launch.runtime.direction, None);
+    }
     let session_id = prepared.session.session_id();
     let (stop_sender, generation_stop) = watch::channel(false);
     let task = tokio::spawn(run_direction(
@@ -2452,6 +2455,11 @@ async fn run_direction(
                                     );
                                 }
                             }
+                            DirectionEffect::SourceLanguage(language) => {
+                                if let Some(store) = &store {
+                                    store.set_source_language(direction.launch.runtime.direction, language);
+                                }
+                            }
                             DirectionEffect::Latency { .. } => {}
                             DirectionEffect::ProviderError {
                                 utterance_id,
@@ -2560,6 +2568,9 @@ async fn run_direction(
             }
         }
     };
+    if let Some(store) = &store {
+        store.set_source_language(direction.launch.runtime.direction, None);
+    }
     stop_playback_worker(&playback_buffer, &mut playback_task).await;
     let _ = direction.capture.stop().await;
     if let Some(playback) = direction.playback.as_mut() {

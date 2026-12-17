@@ -116,7 +116,7 @@ def test_translation_segmenter_handles_incremental_sentences_decimals_and_caps()
 def test_build_live_connect_config_enables_internal_output_transcription_for_voice_clone() -> None:
     req_private = _open_request(voice_clone_enabled=True, debug_text_enabled=False)
     cfg = build_live_connect_config(req_private)
-    assert cfg.input_audio_transcription is None
+    assert cfg.input_audio_transcription is not None
     assert cfg.output_audio_transcription is not None
 
     req_debug = _open_request(voice_clone_enabled=True, debug_text_enabled=True)
@@ -215,7 +215,7 @@ def test_voice_clone_cascade_streams_tts_and_enforces_privacy_and_idle_flush() -
                             )
                         ]
                     ),
-                    input_transcription=SimpleNamespace(text="Привет, я Антон", finished=False),
+                    input_transcription=SimpleNamespace(text="Привет, я Антон", finished=False, language_code="ru"),
                     output_transcription=SimpleNamespace(text="Hi, my", finished=None),
                 )
             ),
@@ -297,6 +297,7 @@ def test_voice_clone_cascade_streams_tts_and_enforces_privacy_and_idle_flush() -
             ("Good morning", "gemini-3.8-flash-tts", "voice_synthetic_test_id"),
         ]
         # Strict privacy when debug_text_enabled=False: no transcript/translation events leaked.
+        assert [e.source_language for e in published if isinstance(e, ProviderHealth)] == ["ru"]
         assert not any(
             isinstance(ev, (ProviderTranscriptDelta, ProviderTranslationDelta))
             for ev in published

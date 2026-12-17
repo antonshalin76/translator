@@ -8,7 +8,7 @@ An [audio-only Android app](apps/translator-android/README.md) also supports liv
 
 Translator translates both directions concurrently via Google Gemini Live Translate (`gemini-4-live-translate` through `google-genai>=3.6.1`, `v1beta`):
 
-- **Input audio:** continuous 16 kHz mono s16le PCM streamed from the physical microphone and routed call playback (`Translator_Remote_In`). Source language is detected automatically.
+- **Input audio:** continuous 16 kHz mono s16le PCM streamed from the physical microphone and routed call playback (`Translator_Remote_In`). Each direction shows the latest language detected by Gemini in place of `Авто`. The selected target stays fixed. Participants sharing a mixed input have one indicator.
 - **Output audio:** native 24 kHz mono s16le translated speech from Gemini played to `Translator_Virtual_Mic` (for the call peer) and headphones (with independent original/translation mix levels).
 - **Optional microphone voice clone:** when `VOICE_ID` is configured in `.env` and toggled on for `microphone`, translation text cascades inside the sidecar through Gemini Voice Replication (`gemini-3.8-flash-lite-tts` default or `gemini-3.8-flash-tts`), keeping the stored voice's 1-year TTL renewed automatically via startup check + monthly `translator-voice-keepalive.timer`.
 - **Controls:** BCP-47 `target_language` per direction (20 supported languages, defaults `microphone -> en`, `speaker -> ru`), `echo_target_language` (default `false`), and optional `microphone` voice clone + TTS model selector.
