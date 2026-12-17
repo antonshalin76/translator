@@ -23,7 +23,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -68,8 +69,15 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
         config.setLocale(Locale.forLanguageTag(intent.getStringExtra("locale")));
         ui = new ContextThemeWrapper(this, R.style.TranslatorTheme);
         ui.applyOverrideConfiguration(config);
-        VoiceMode voice = VoiceMode.valueOf(savedState == null ? intent.getStringExtra("voice")
-                : savedState.getString("voice", intent.getStringExtra("voice")));
+        VoiceMode voice;
+        try {
+            voice = VoiceMode.valueOf(savedState == null ? intent.getStringExtra("voice")
+                    : savedState.getString("voice", intent.getStringExtra("voice")));
+        } catch (IllegalArgumentException | NullPointerException removedMode) {
+            Toast.makeText(ui, R.string.voice_unavailable, Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         settings = new CallSettings(ui, voice, savedState == null ? intent.getBooleanExtra("echo", false)
                 : savedState.getBoolean("echo"));
         microphone = new WebCallMicrophone(this, this, settings.mic.code(),
@@ -84,6 +92,7 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
+        if (settings == null) return;
         outState.putString("voice", settings.voice.name());
         outState.putBoolean("echo", settings.echo);
     }
@@ -176,26 +185,35 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
 
     private void confirmSpeaker() {
         if (!visible || !microphone.ready() || speakerPrompt != null) return;
-        CheckBox separate = microphone.site == CallSite.ZOOM ? new CheckBox(ui) : null;
+        RadioGroup options = new RadioGroup(ui);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        options.setPadding(pad, 0, pad, 0);
+        for (WebCallSpeaker.Mode mode : WebCallSpeaker.Mode.values()) {
+            if (mode == WebCallSpeaker.Mode.ZOOM_VOICES && microphone.site != CallSite.ZOOM) continue;
+            RadioButton choice = new RadioButton(ui);
+            choice.setTag(mode);
+            choice.setText(switch (mode) {
+                case MIX -> R.string.web_call_mix_incoming;
+                case RECEIVERS -> R.string.web_call_tracks_opt_in;
+                case ZOOM_VOICES -> R.string.web_call_zoom_opt_in;
+            });
+            options.addView(choice);
+            if (mode == WebCallSpeaker.Mode.MIX) choice.setChecked(true);
+        }
         AlertDialog.Builder dialog = new AlertDialog.Builder(ui)
                 .setTitle(ui.getString(R.string.web_call_in_desc, settings.speaker.language()))
                 .setMessage(R.string.web_call_in_confirm)
+                .setView(options)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.web_call_in_start, (confirmed, which) -> {
-                    if (visible && microphone.ready() && confirmed == speakerPrompt)
-                        speaker.enable(settings.speaker.code(), separate != null && separate.isChecked());
+                    if (visible && microphone.ready() && confirmed == speakerPrompt) {
+                        RadioButton choice = options.findViewById(options.getCheckedRadioButtonId());
+                        if (choice != null) speaker.enable(settings.speaker.code(), (WebCallSpeaker.Mode) choice.getTag());
+                    }
                 })
                 .setOnDismissListener(dismissed -> {
                     if (dismissed == speakerPrompt) speakerPrompt = null;
                 });
-        if (separate != null) {
-            LinearLayout options = new LinearLayout(ui);
-            int pad = Math.round(20 * getResources().getDisplayMetrics().density);
-            options.setPadding(pad, 0, pad, 0);
-            separate.setText(R.string.web_call_zoom_opt_in);
-            options.addView(separate, new LinearLayout.LayoutParams(-1, -2));
-            dialog.setView(options);
-        }
         speakerPrompt = dialog.show();
     }
 
@@ -206,6 +224,14 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
 
     @Override public void onRemoteAudio(byte[] pcm) {
         if (visible) speaker.accept(pcm);
+    }
+
+    @Override public void onReceiverAudio(int id, byte[] pcm) {
+        if (visible) speaker.receiver(id, pcm);
+    }
+
+    @Override public void onReceiverLimit() {
+        speaker.disable(R.string.web_call_tracks_limit);
     }
 
     @Override public void onRemoteError() {
@@ -392,6 +418,10 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
     @Override
     protected void onStop() {
         visible = false;
+        if (microphone == null) {
+            super.onStop();
+            return;
+        }
         if (speakerPrompt != null) speakerPrompt.dismiss();
         speaker.disable(0);
         if (prompt != null) prompt.dismiss();

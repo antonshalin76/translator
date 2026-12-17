@@ -160,6 +160,11 @@ final class LiveTranslation {
                     JSONObject generation = new JSONObject()
                             .put("responseModalities", new JSONArray().put("AUDIO"))
                             .put("translationConfig", translation);
+                    if (playbackVolume != null) {
+                        JSONObject preset = new JSONObject().put("voiceName", "Kore");
+                        JSONObject config = new JSONObject().put("prebuiltVoiceConfig", preset);
+                        generation.put("speechConfig", new JSONObject().put("voiceConfig", config));
+                    }
                     JSONObject setup = new JSONObject().put("model", "models/gemini-4-live-translate")
                             .put("inputAudioTranscription", new JSONObject())
                             .put("generationConfig", generation);
@@ -235,8 +240,9 @@ final class LiveTranslation {
         }
     }
 
-    boolean submitRemoteWindow(byte[] samples) {
-        if (samples.length != ZoomClassifier.WINDOW_BYTES) return false;
+    boolean trySubmitRemote(byte[] samples) {
+        if (samples.length != REMOTE_FRAME_BYTES && samples.length != ZoomClassifier.WINDOW_BYTES
+                && samples.length != ZoomClassifier.HALF_BYTES) return false;
         if (!remoteInput || !remoteReady || stopping || socket.queueSize() > MAX_UNSENT_BYTES) return false;
         return sendRemoteSamples(samples);
     }

@@ -1014,12 +1014,14 @@ function updateDirectionPanel(
     `${labelSourceLanguage(source)} → ${labelLanguage(direction.target_language)}`,
   );
 
-  const directionStateText = state.connected
+  const unavailable = state.connected && state.snapshot.translation_running &&
+    direction.last_error_code === "direction_unavailable";
+  const directionStateText = unavailable ? "Сбой канала · переподключите" : state.connected
     ? directionEnabledText(enabled)
     : "Ожидание";
   setClassIfChanged(
     panel.stateBadge,
-    `state-text ${enabled ? "enabled" : "disabled"}`,
+    `state-text ${enabled && !unavailable ? "enabled" : "disabled"}`,
   );
   setTextIfChanged(panel.stateBadge, directionStateText);
 
@@ -1285,7 +1287,8 @@ function voiceCloneToggle(): { label: HTMLElement; input: HTMLInputElement } {
     const intent = directionVoiceCloneIntent("microphone", input.checked);
     void invokeAction(intent.command, intent.args, "microphone-voice-clone");
   });
-  label.append(input, element("span", "", "Клон голоса"));
+  label.title = "Без сохранённого клона Gemini Live передаёт интонацию сразу, без повторной озвучки";
+  label.append(input, element("span", "", "Сохранённый клон"));
   return { label, input };
 }
 

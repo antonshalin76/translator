@@ -9,6 +9,7 @@ import java.util.function.IntConsumer;
 
 /** A remote receiver has its own consent, token and playout. It never opens the microphone. */
 final class WebCallSpeaker {
+    enum Mode { MIX, ZOOM_VOICES, RECEIVERS }
     private final Context context;
     private final WebCallMicrophone bridge;
     private final IntConsumer status;
@@ -18,7 +19,7 @@ final class WebCallSpeaker {
     private boolean available;
     private boolean enabled;
     private boolean listening;
-    private boolean separateVoices;
+    private Mode mode = Mode.MIX;
     private String language;
     private int original;
     private volatile int translation;
@@ -48,7 +49,7 @@ final class WebCallSpeaker {
         boolean originalChanged = this.original != original;
         this.original = original;
         this.translation = translation;
-        if (listening && originalChanged) bridge.listen(original);
+        if (listening && originalChanged) bridge.listen(original, mode == Mode.RECEIVERS);
     }
 
     void remoteTrack(boolean present) {
@@ -58,17 +59,17 @@ final class WebCallSpeaker {
     }
 
     void setTarget(String target) {
-        if (enabled) enable(target, separateVoices);
+        if (enabled) enable(target, mode);
     }
 
-    void enable(String target, boolean distinguishVoices) {
-        boolean useZoom = distinguishVoices && bridge.site == CallSite.ZOOM;
-        if (enabled && useZoom == separateVoices && target.equals(language)) return;
-        if (enabled && useZoom != separateVoices) stop();
+    void enable(String target, Mode selected) {
+        if (selected == Mode.ZOOM_VOICES && bridge.site != CallSite.ZOOM) return;
+        if (enabled && selected == mode && target.equals(language)) return;
+        if (enabled && (selected != mode || mode == Mode.RECEIVERS)) stop();
         cancelMint();
         closeZoom();
         language = target;
-        separateVoices = useZoom;
+        mode = selected;
         enabled = true;
         if (available) start();
         else status.accept(R.string.web_call_waiting);
@@ -89,16 +90,16 @@ final class WebCallSpeaker {
             disable(R.string.error_sign_in_again);
             return;
         }
-        if (separateVoices) {
+        if (mode != Mode.MIX) {
             zoom = new ZoomVoices(context, broker, LiveTranslation.HTTP, LiveTranslation.ENDPOINT,
                     session, language, () -> translation, languageChanged,
                     this::disable);
             openCapture();
-            status.accept(R.string.web_call_zoom_listening);
+            status.accept(mode == Mode.RECEIVERS ? R.string.web_call_tracks_listening : R.string.web_call_zoom_listening);
             return;
         }
         status.accept(R.string.status_authorizing);
-        request = broker.mint(session, language, false, VoiceMode.NATIVE, (call, code, token) -> {
+        request = broker.mint(session, language, false, BrokerClient.SPEAKER, (call, code, token) -> {
             request = null;
             int error = WebCallMicrophone.sessionError(context, code, token);
             if (error != 0) {
@@ -140,11 +141,17 @@ final class WebCallSpeaker {
         listening = true;
         lastFrame = SystemClock.elapsedRealtime();
         main.postDelayed(watchdog, 3000);
-        bridge.listen(original);
+        bridge.listen(original, mode == Mode.RECEIVERS);
+    }
+
+    void receiver(int id, byte[] pcm) {
+        if (!listening || mode != Mode.RECEIVERS || zoom == null) return;
+        lastFrame = SystemClock.elapsedRealtime();
+        zoom.receiver(id, pcm);
     }
 
     void accept(byte[] pcm) {
-        if (!listening) return;
+        if (!listening || mode == Mode.RECEIVERS) return;
         lastFrame = SystemClock.elapsedRealtime();
         if (zoom != null) zoom.accept(pcm);
         else if (live != null) live.submitRemoteAudio(pcm);

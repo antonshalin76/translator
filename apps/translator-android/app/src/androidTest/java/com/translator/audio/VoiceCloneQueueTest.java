@@ -90,7 +90,7 @@ public final class VoiceCloneQueueTest {
         OkHttpClient client = new OkHttpClient.Builder()
                 .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager()).build();
         BlockingQueue<Integer> errors = new LinkedBlockingQueue<>();
-        byte[] wav = DeviceVoice.wav(new short[4_800]);
+        byte[] wav = LiveTranslationTest.wavTone();
         try (MockWebServer server = new MockWebServer()) {
             server.useHttps(serverTls.sslSocketFactory(), false);
             server.setDispatcher(new Dispatcher() {
@@ -104,7 +104,7 @@ public final class VoiceCloneQueueTest {
             });
             server.start(InetAddress.getByName("127.0.0.1"), 0);
             HttpUrl endpoint = HttpUrl.get("https://127.0.0.1:" + server.getPort() + "/");
-            VoiceClone voice = new VoiceClone(new BrokerClient(endpoint, client), "test-session");
+            VoiceClone voice = VoiceMode.GEMINI.createVoice(new BrokerClient(endpoint, client), "test-session");
             try {
                 send(voice, "First response", true, errors);
                 assertRequest(server, "First response");
@@ -132,6 +132,7 @@ public final class VoiceCloneQueueTest {
         RecordedRequest request = server.takeRequest(5, TimeUnit.SECONDS);
         assertNotNull(request);
         assertEquals("/v1/voice", request.getPath());
+        assertEquals(VoicePcm.TYPE, request.getHeader("Accept"));
         assertEquals(text, new JSONObject(request.getBody().readUtf8()).getString("text"));
     }
 }

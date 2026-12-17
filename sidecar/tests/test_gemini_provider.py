@@ -72,6 +72,11 @@ def test_build_live_connect_config_sets_translation_and_resumption() -> None:
     assert cfg_off.session_resumption.handle == "handle-123"
     assert cfg_off.input_audio_transcription is not None
     assert cfg_off.output_audio_transcription is None
+    assert cfg_off.speech_config is None
+    speaker = req_off.model_copy(update={"direction_id": AudioDirection.SPEAKER})
+    incoming = build_live_connect_config(speaker)
+    assert incoming.speech_config.voice_config.prebuilt_voice_config.voice_name == "Kore"
+    assert incoming.output_audio_transcription is None
 
     req_on = make_open_request(
         target_language_code="zh-Hans",

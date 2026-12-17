@@ -4,6 +4,12 @@ Linux desktop service for full-duplex speech-to-speech translation in live calls
 
 An [audio-only Android app](apps/translator-android/README.md) also supports live translation of speech picked up by the phone's microphone.
 
+The microphone uses [Live Translate voice replication](https://ai.google.dev/gemini-api/docs/live-translate#choosing-a-voice) by default. It follows the speaker's intonation in one session. Selecting a saved clone adds a separate synthesis step. Incoming sessions use the preset Kore voice.
+
+With both directions enabled, the first ready direction can start while the other connects. If one desktop direction exhausts its retries, the other continues. Toggle the failed direction to reconnect it. A shared sidecar failure can still affect both directions.
+
+See the [latency measurements and remaining acceptance checks](docs/duplex-latency.md).
+
 The experimental [Zoom voices mode](apps/translator-zoom/README.md) distinguishes up to three voices locally on Linux and Android. Each voice uses a separate translation session. Overlapping speech may be assigned to the wrong voice.
 
 ## How It Works

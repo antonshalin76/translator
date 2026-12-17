@@ -250,6 +250,8 @@ pub struct DirectionState {
     pub direction_id: AudioDirection,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
     pub target_language: TargetLanguageCode,
     pub echo_target_language: bool,
     pub enabled: bool,
@@ -263,6 +265,7 @@ impl DirectionState {
         Self {
             direction_id,
             source_language: None,
+            last_error_code: None,
             target_language,
             echo_target_language: false,
             enabled: is_speaker,
@@ -960,6 +963,7 @@ impl RuntimeStore {
             direction.enabled = enabled;
             if !enabled {
                 direction.source_language = None;
+                direction.last_error_code = None;
             }
         }
         if let Some(voice_clone_enabled) = patch.voice_clone_enabled {
@@ -1058,12 +1062,27 @@ impl RuntimeStore {
         self.publish_snapshot_changed();
     }
 
+    pub(crate) fn set_direction_error(&self, id: AudioDirection, code: Option<&'static str>) {
+        let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
+        if !snapshot.translation_running {
+            return;
+        }
+        let direction = direction_mut(&mut snapshot, id);
+        if !direction.enabled || direction.last_error_code.as_deref() == code {
+            return;
+        }
+        direction.last_error_code = code.map(str::to_owned);
+        drop(snapshot);
+        self.publish_snapshot_changed();
+    }
+
     pub fn set_translation_running(&self, running: bool) {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.translation_running = running;
         if !running {
             for direction in &mut snapshot.directions {
                 direction.source_language = None;
+                direction.last_error_code = None;
             }
             snapshot.self_test.status.debug_text = None;
             self.clear_live_debug_partials();
@@ -1424,6 +1443,34 @@ mod tests {
     use crate::{DebugCaptureLimits, DebugCaptureStore, RuntimeMutationError};
 
     use super::{RuntimeEvent, RuntimeStore};
+
+    #[test]
+    fn direction_failure_is_visible_only_while_enabled_and_running() {
+        use translator_core::AudioDirection::Speaker;
+        let store = RuntimeStore::default();
+        let report = || store.set_direction_error(Speaker, Some("direction_unavailable"));
+        let state = || serde_json::to_value(store.snapshot().directions).unwrap();
+        report();
+        assert!(state()[1].get("last_error_code").is_none());
+        store.set_translation_running(true);
+        let mut events = store.subscribe().unwrap();
+        assert_single_change_then_no_duplicate(&mut events, report, report);
+        assert_eq!(state()[1]["last_error_code"], "direction_unavailable");
+        assert!(state()[0].get("last_error_code").is_none());
+        assert!(store.snapshot().speaker_translation_active());
+        store
+            .set_direction(super::DirectionPatch {
+                direction_id: Speaker,
+                enabled: Some(false),
+                target_language: None,
+                echo_target_language: None,
+                voice_clone_enabled: None,
+                voice_clone_tts_model: None,
+            })
+            .unwrap();
+        report();
+        assert!(state()[1].get("last_error_code").is_none());
+    }
 
     #[test]
     fn detected_language_belongs_to_one_running_direction() {

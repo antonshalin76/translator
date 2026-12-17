@@ -34,6 +34,7 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
     private final BlockingQueue<Integer> states = new LinkedBlockingQueue<>();
     private final BlockingQueue<Boolean> tracks = new LinkedBlockingQueue<>();
     private final BlockingQueue<byte[]> frames = new LinkedBlockingQueue<>(40);
+    private final BlockingQueue<int[]> receivers = new LinkedBlockingQueue<>();
     private WebCallMicrophone microphone;
     private WebView web;
 
@@ -237,18 +238,6 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
                     """);
             // A permission result delivered while hidden may resolve the track but must not capture.
             expect(R.string.web_call_paused);
-            if (site == CallSite.TELEGRAM) {
-                instrumentation.runOnMainSync(() -> {
-                    microphone.setTarget("pl", VoiceMode.DEVICE, true);
-                    microphone.setTranslate(true);
-                    microphone.approve(true);
-                });
-                expect(R.string.error_local_language);
-                instrumentation.runOnMainSync(() -> {
-                    microphone.setTranslate(false);
-                    microphone.setTarget("en", VoiceMode.NATIVE, false);
-                });
-            }
             instrumentation.runOnMainSync(() -> {
                 assertTrue(microphone.canResume());
                 microphone.approve(true);
@@ -366,6 +355,7 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
                 assertEquals(Boolean.TRUE, tracks.poll(2, TimeUnit.SECONDS));
                 frames.clear();
                 assertNull(frames.poll(150, TimeUnit.MILLISECONDS));
+                checkIndependentReceivers();
             }
             if (site == CallSite.MEET) {
                 // Silence with packets is a valid call. A frozen receiver must release the graph.
@@ -418,21 +408,78 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
         assertEquals(Integer.toString(expected), level);
     }
 
+    private void checkIndependentReceivers() throws Exception {
+        evaluate("""
+                window.synth = new AudioContext();
+                synth.resume();
+                window.extra = hz => {
+                    const osc = synth.createOscillator();
+                    osc.frequency.value = hz;
+                    const destination = synth.createMediaStreamDestination();
+                    osc.connect(destination);
+                    osc.start();
+                    return local.addTrack(destination.stream.getAudioTracks()[0]);
+                };
+                window.second = extra(420);
+                window.third = extra(1050);
+                negotiate();
+                """);
+        instrumentation.runOnMainSync(() -> microphone.listen(0, true));
+        int first = receiverFor(420, 0);
+        int second = receiverFor(1050, 0);
+        assertTrue("Receiver IDs " + first + " and " + second, first > 0 && second > 0 && first != second);
+        receiverFor(420, first);
+        receiverFor(1050, second);
+        android.os.Bundle result = new android.os.Bundle();
+        result.putInt("track420", first);
+        result.putInt("track1050", second);
+        instrumentation.sendStatus(2, result);
+        assertTrue(frames.isEmpty());
+        evaluate("local.removeTrack(second); negotiate()");
+        assertEquals(first, receiverFor(-1, first));
+        assertEquals(second, receiverFor(1050, second));
+        evaluate("extra(420); extra(620); negotiate()");
+        assertEquals(Integer.valueOf(R.string.web_call_tracks_limit), states.poll(4, TimeUnit.SECONDS));
+        assertTrue(frames.isEmpty());
+    }
+
+    private int receiverFor(int hz, int id) throws InterruptedException {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        var consecutive = new java.util.HashMap<Integer, Integer>();
+        while (System.nanoTime() < end) {
+            int[] signal = receivers.poll(1, TimeUnit.SECONDS);
+            if (signal == null || id != 0 && id != signal[0]) continue;
+            if (hz < 0) {
+                if (signal[1] == -1) return signal[0];
+                continue;
+            }
+            // A partially filled first 32 ms block undercounts crossings on a high tone.
+            if (Math.abs(signal[1] - hz) >= 50) consecutive.remove(signal[0]);
+            else if (consecutive.merge(signal[0], 1, Integer::sum) >= 5) return signal[0];
+        }
+        throw new AssertionError("Missing receiver " + id + " at " + hz + ", matches " + consecutive);
+    }
+
+    private static int frequency(byte[] pcm) {
+        if (pcm.length == 0) return -1;
+        int crossings = 0;
+        boolean negative = false;
+        for (int i = 1; i < pcm.length; i += 2) {
+            if (pcm[i] < -2) negative = true;
+            if (negative && pcm[i] > 2) {
+                crossings++;
+                negative = false;
+            }
+        }
+        return crossings * 16000 / 512;
+    }
+
     private void expectRemoteTone(int hz) throws Exception {
         for (int attempt = 0; attempt < 36; attempt++) {
             byte[] pcm = frames.poll(1, TimeUnit.SECONDS);
             if (pcm == null) break;
             assertEquals(LiveTranslation.REMOTE_FRAME_BYTES, pcm.length);
-            int crossings = 0;
-            boolean negative = false;
-            for (int i = 1; i < pcm.length; i += 2) {
-                if (pcm[i] < -2) negative = true;
-                if (negative && pcm[i] > 2) {
-                    crossings++;
-                    negative = false;
-                }
-            }
-            if (Math.abs(crossings * 16000 / 512 - hz) < 50) return;
+            if (Math.abs(frequency(pcm) - hz) < 50) return;
         }
         throw new AssertionError("Missing remote tone " + hz);
     }
@@ -467,6 +514,14 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
 
     @Override public void onRemoteAudio(byte[] pcm) {
         frames.offer(pcm);
+    }
+
+    @Override public void onReceiverAudio(int id, byte[] pcm) {
+        receivers.offer(new int[]{id, frequency(pcm)});
+    }
+
+    @Override public void onReceiverLimit() {
+        states.add(R.string.web_call_tracks_limit);
     }
 
     @Override public void onRemoteError() {

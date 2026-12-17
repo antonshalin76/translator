@@ -69,13 +69,12 @@ final class CallSettings {
             Button language = new Button(ui);
             language.setAllCaps(false);
             language.setText(side.language());
-            language.setOnClickListener(v -> MainActivity.chooseLanguage(ui, side.target,
-                    side.incoming ? VoiceMode.NATIVE : voice, selected -> {
-                        side.target = selected;
-                        preferences.edit().putInt(side.targetKey, selected).apply();
-                        language.setText(side.language());
-                        changed.run();
-                    }));
+            language.setOnClickListener(v -> MainActivity.chooseLanguage(ui, side.target, selected -> {
+                side.target = selected;
+                preferences.edit().putInt(side.targetKey, selected).apply();
+                language.setText(side.language());
+                changed.run();
+            }));
             panel.addView(language);
             if (!side.incoming) {
                 Switch repeat = new Switch(ui);
@@ -91,7 +90,7 @@ final class CallSettings {
                 Button selectVoice = new Button(ui);
                 selectVoice.setAllCaps(false);
                 selectVoice.setText(voice.label);
-                selectVoice.setOnClickListener(v -> MainActivity.chooseVoice(ui, voice, mic.code(), selected -> {
+                selectVoice.setOnClickListener(v -> MainActivity.chooseVoice(ui, voice, true, selected -> {
                     voice = selected;
                     selectVoice.setText(selected.label);
                     changed.run();

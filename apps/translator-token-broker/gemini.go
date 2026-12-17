@@ -30,9 +30,10 @@ type translationConfig struct {
 type voiceMode string
 
 const (
-	voiceNative voiceMode = "native"
-	voiceGemini voiceMode = "gemini"
-	voiceDevice voiceMode = "device"
+	voiceNative  voiceMode = "native"
+	voiceGemini  voiceMode = "gemini"
+	voiceDevice  voiceMode = "device"
+	voiceSpeaker voiceMode = "speaker"
 )
 
 func (m *voiceMode) UnmarshalJSON(data []byte) error {
@@ -41,7 +42,7 @@ func (m *voiceMode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch mode := voiceMode(value); mode {
-	case voiceNative, voiceGemini, voiceDevice:
+	case voiceNative, voiceGemini, voiceDevice, voiceSpeaker:
 		*m = mode
 		return nil
 	default:
@@ -72,6 +73,7 @@ type liveSetup struct {
 type generationConfig struct {
 	ResponseModalities []string          `json:"responseModalities"`
 	TranslationConfig  translationConfig `json:"translationConfig"`
+	SpeechConfig       map[string]any    `json:"speechConfig,omitempty"`
 }
 
 type mintRequest struct {
@@ -94,7 +96,12 @@ func geminiIssuer(client *http.Client, key, endpoint string) func(context.Contex
 				},
 			},
 		}
-		if options.VoiceMode == voiceGemini || options.VoiceMode == voiceDevice {
+		switch options.VoiceMode {
+		case voiceSpeaker:
+			request.Setup.GenerationConfig.SpeechConfig = map[string]any{
+				"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]string{"voiceName": "Kore"}},
+			}
+		case voiceGemini, voiceDevice:
 			request.Setup.OutputAudioTranscription = &struct{}{}
 		}
 		var reply struct {
@@ -112,13 +119,26 @@ func geminiIssuer(client *http.Client, key, endpoint string) func(context.Contex
 }
 
 func postGemini(ctx context.Context, client *http.Client, key, endpoint string, payload any, maxResponse int64, reply any) error {
+	body, err := openGemini(ctx, client, key, endpoint, payload, maxResponse)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	result, err := io.ReadAll(io.LimitReader(body, maxResponse+1))
+	if err != nil || int64(len(result)) > maxResponse || json.Unmarshal(result, reply) != nil {
+		return errProvider
+	}
+	return nil
+}
+
+func openGemini(ctx context.Context, client *http.Client, key, endpoint string, payload any, maxResponse int64) (io.ReadCloser, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return errProvider
+		return nil, errProvider
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return errProvider
+		return nil, errProvider
 	}
 	// Transport must not replay these requests on a reused connection.
 	request.GetBody = nil
@@ -126,21 +146,18 @@ func postGemini(ctx context.Context, client *http.Client, key, endpoint string, 
 	request.Header.Set("x-goog-api-key", key)
 	response, err := client.Do(request)
 	if err != nil {
-		return errProvider
+		return nil, errProvider
 	}
-	defer response.Body.Close()
+	if response.StatusCode == http.StatusOK && response.ContentLength <= maxResponse {
+		return response.Body, nil
+	}
+	response.Body.Close()
 	switch response.StatusCode {
-	case http.StatusOK:
 	case http.StatusTooManyRequests:
-		return errQuota
+		return nil, errQuota
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return errProviderAuth
+		return nil, errProviderAuth
 	default:
-		return errProvider
+		return nil, errProvider
 	}
-	result, err := io.ReadAll(io.LimitReader(response.Body, maxResponse+1))
-	if err != nil || int64(len(result)) > maxResponse || json.Unmarshal(result, reply) != nil {
-		return errProvider
-	}
-	return nil
 }

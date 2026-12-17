@@ -33,6 +33,8 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
         default void onSourceLanguageChanged() {}
         void onRemoteTrack(boolean present);
         void onRemoteAudio(byte[] pcm);
+        void onReceiverAudio(int id, byte[] pcm);
+        void onReceiverLimit();
         void onRemoteError();
     }
 
@@ -47,6 +49,8 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable checkRenderer = this::checkRenderer;
     private JavaScriptReplyProxy port;
+    private int receiverEpoch;
+    private boolean byReceiver;
     private Access access = Access.IDLE;
     private boolean muted;
     private boolean translate = true;
@@ -97,7 +101,14 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
         }
         if (message.getType() == WebMessageCompat.TYPE_ARRAY_BUFFER && reply == port && receiving) {
             byte[] pcm = message.getArrayBuffer();
-            if (pcm.length == LiveTranslation.REMOTE_FRAME_BYTES) {
+            if (byReceiver && (pcm.length == 8 || pcm.length == LiveTranslation.REMOTE_FRAME_BYTES + 8)) {
+                java.nio.ByteBuffer header = java.nio.ByteBuffer.wrap(pcm);
+                int epoch = header.getInt();
+                int id = header.getInt();
+                if (epoch != receiverEpoch || id <= 0) return;
+                controls.onReceiverAudio(id, java.util.Arrays.copyOfRange(pcm, 8, pcm.length));
+                if (pcm.length > 8) reply.postMessage("listen-next:" + epoch + ":" + id);
+            } else if (!byReceiver && pcm.length == LiveTranslation.REMOTE_FRAME_BYTES) {
                 controls.onRemoteAudio(pcm);
                 reply.postMessage("listen-next");
             }
@@ -116,6 +127,11 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
             return;
         }
         if (port != reply || command == null) {
+            return;
+        }
+        if (receiving && byReceiver && command.equals("receiver-limit:" + receiverEpoch)) {
+            receiving = false;
+            controls.onReceiverLimit();
             return;
         }
         switch (command) {
@@ -154,9 +170,17 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
     }
 
     void listen(int originalPercent) {
+        listen(originalPercent, false);
+    }
+
+    void listen(int originalPercent, boolean tracks) {
         if (port == null) return;
+        if (tracks && (!receiving || !byReceiver)) receiverEpoch++;
+        byReceiver = tracks;
         receiving = originalPercent >= 0;
-        port.postMessage(receiving ? "listen:" + originalPercent : "listen-off");
+        if (!receiving) port.postMessage("listen-off");
+        else if (tracks) port.postMessage("receivers:" + receiverEpoch + ":" + originalPercent);
+        else port.postMessage("listen:" + originalPercent);
     }
 
     void setTarget(String value, VoiceMode selected, boolean repeat) {
@@ -273,10 +297,6 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
     }
 
     private void authorize() {
-        if (mode == VoiceMode.DEVICE && !DeviceVoiceFiles.supports(language)) {
-            pause(R.string.error_local_language);
-            return;
-        }
         String session = new SavedBrokerSession(context).load();
         if (broker == null || session == null) {
             pause(R.string.error_sign_in_again);
@@ -297,13 +317,11 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
 
     private void stream(String session, String token) {
         try {
-            VoiceClone voice = mode.createVoice(context, broker, session, language);
+            VoiceClone voice = mode.createVoice(broker, session);
             controls.onState(R.string.status_connecting, true);
             live = LiveTranslation.forCall(this, this::resetPlayout);
             live.setCallLevels(originalLevel, translationLevel);
             live.start(token, language, echo, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice);
-        } catch (IOException | LinkageError e) {
-            pause(R.string.error_device_voice);
         } catch (RuntimeException e) {
             pause(R.string.error_connection);
         }

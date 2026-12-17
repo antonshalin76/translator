@@ -69,14 +69,15 @@ func googleVerifier(verifier *oidc.IDTokenVerifier) func(context.Context, string
 }
 
 type broker struct {
-	owner      owner
-	verify     func(context.Context, string) (identity, error)
-	issueToken func(context.Context, liveTokenRequest, time.Time) (string, error)
-	synthesize func(context.Context, string) ([]byte, error)
-	now        func() time.Time
-	mintRate   *rate.Limiter
-	voiceRate  *rate.Limiter
-	voiceSlots chan struct{}
+	owner       owner
+	verify      func(context.Context, string) (identity, error)
+	issueToken  func(context.Context, liveTokenRequest, time.Time) (string, error)
+	synthesize  func(context.Context, string) ([]byte, error)
+	streamVoice func(context.Context, string, func([]byte) error) error
+	now         func() time.Time
+	mintRate    *rate.Limiter
+	voiceRate   *rate.Limiter
+	voiceSlots  chan struct{}
 
 	mu                  sync.Mutex
 	challenges          map[string]pendingChallenge

@@ -19,7 +19,6 @@ import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -36,9 +35,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.Toast;
 
-import java.io.IOException;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -47,14 +44,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
-import java.util.stream.IntStream;
 
 public final class MainActivity extends Activity implements LiveTranslation.Listener {
     private static final int PERMISSION_REQUEST = 1;
-    private static final int REFERENCE_REQUEST = 2;
     private static final int PLAYBACK_PERMISSION_REQUEST = 3;
     private static final int PLAYBACK_CAPTURE_REQUEST = 4;
-    private static final int VOICE_REFERENCE_PERMISSION_REQUEST = 5;
     private static final String INTERFACE_LANGUAGE = "interface_language";
     private static final int PAPER = 0xfff6f4ee;
     private static final int INK = 0xff172d25;
@@ -78,9 +72,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     private Button action;
     private Button account;
     private Button voiceChoice;
-    private Button downloadModel;
-    private Button importVoice;
-    private Button recordVoice;
     private Button microphoneTab;
     private final List<Button> callButtons = new ArrayList<>();
     private Button incomingTab;
@@ -93,11 +84,9 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     private TextView error;
     private TextView accountStatus;
     private TextView voiceNotice;
-    private TextView deviceStatus;
     private TextView cloudNotice;
     private LinearLayout microphoneSettings;
     private LinearLayout incomingSettings;
-    private LinearLayout deviceControls;
     private ContextThemeWrapper ui;
     private SharedPreferences preferences;
     private AudioManager audio;
@@ -111,11 +100,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     private boolean clearingCredentialState;
     private int accountError;
     private BrokerClient.PendingMint mintRequest;
-    private DeviceVoiceFiles deviceFiles;
-    private Thread voiceSetup;
-    private boolean recordingVoice;
     private VoiceMode voiceMode = VoiceMode.NATIVE;
-    private int downloadProgress = -1;
     private int language;
     private int incomingLanguage;
     private int incomingVolume;
@@ -169,7 +154,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         broker = BrokerClient.configured();
         savedSession = new SavedBrokerSession(this);
         brokerSession = broker == null ? null : savedSession.load();
-        deviceFiles = new DeviceVoiceFiles(this);
         audio = getSystemService(AudioManager.class);
         audioFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(LiveTranslation.SPEECH)
@@ -219,9 +203,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             removeModeListener.run();
             removeModeListener = null;
         }
-        if (recordingVoice && voiceSetup != null) {
-            voiceSetup.interrupt();
-        }
         cancelMint();
         if (session != null) stopMicrophone(0);
         super.onStop();
@@ -229,10 +210,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
 
     @Override
     protected void onDestroy() {
-        if (voiceSetup != null) {
-            voiceSetup.interrupt();
-            deviceFiles.cancelDownload();
-        }
         if (login != null) {
             login.cancel();
         }
@@ -252,17 +229,13 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         super.onActivityResult(request, result, data);
         if (request == PLAYBACK_CAPTURE_REQUEST) {
             onCapturePermissionResult(result, data);
-        } else if (request == REFERENCE_REQUEST && result == RESULT_OK && data != null && data.getData() != null) {
-            Uri sample = data.getData();
-            runVoiceSetup(() -> deviceFiles.importReference(this, sample), R.string.error_voice_sample);
         }
     }
 
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if (request != PERMISSION_REQUEST && request != PLAYBACK_PERMISSION_REQUEST
-                && request != VOICE_REFERENCE_PERMISSION_REQUEST) {
+        if (request != PERMISSION_REQUEST && request != PLAYBACK_PERMISSION_REQUEST) {
             return;
         }
         requestingPermission = false;
@@ -270,8 +243,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             if (visible) {
                 if (request == PLAYBACK_PERMISSION_REQUEST) {
                     startIncoming();
-                } else if (request == VOICE_REFERENCE_PERMISSION_REQUEST) {
-                    recordVoiceSample();
                 } else {
                     start();
                 }
@@ -289,8 +260,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
 
     private void startIncoming() {
         if (Build.VERSION.SDK_INT < 29 || !visible || brokerSession == null || source == null || capture == null
-                || capture.state().active() || awaitingCapture || startingCapture || mintRequest != null || session != null
-                || recordingVoice) {
+                || capture.state().active() || awaitingCapture || startingCapture || mintRequest != null || session != null) {
             return;
         }
         accountError = 0;
@@ -411,7 +381,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     }
 
     private void start() {
-        if (!visible || brokerSession == null || recordingVoice) {
+        if (!visible || brokerSession == null) {
             return;
         }
         if (microphoneInUseByCall()) {
@@ -485,14 +455,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             showStatus(R.string.status_ready);
             return;
         }
-        VoiceClone voice;
-        try {
-            voice = mode.createVoice(this, broker, brokerSession, language);
-        } catch (IOException | LinkageError error) {
-            showStatus(R.string.status_ready);
-            showMicrophoneFailure(R.string.error_device_voice);
-            return;
-        }
+        VoiceClone voice = mode.createVoice(broker, brokerSession);
         if (audio.requestAudioFocus(audioFocus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             if (voice != null) {
                 voice.close();
@@ -584,10 +547,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         if (session != null) {
             stopMicrophone(R.string.error_call_mic_busy);
         }
-        if (recordingVoice && voiceSetup != null) {
-            voiceSetup.interrupt();
-            showError(R.string.error_call_mic_busy);
-        }
     }
 
     private void onAccount() {
@@ -665,9 +624,9 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         boolean incomingBusy = awaitingCapture || startingCapture || serviceActive;
         boolean accountBusy = login != null || clearingCredentialState
                 || (Build.VERSION.SDK_INT >= 29 && capture == null);
-        boolean busy = active || incomingBusy || requestingPermission || accountBusy || recordingVoice;
+        boolean busy = active || incomingBusy || requestingPermission || accountBusy;
         boolean editable = !awaitingCapture && !startingCapture && !requestingPermission && !accountBusy
-                && !recordingVoice && (!stoppingAudio || nextMicrophone != null)
+                && (!stoppingAudio || nextMicrophone != null)
                 && (playback == null || !playback.stopping());
         boolean outgoingActive = active || systemActive;
         boolean showIncoming = translatingPlayback || (!outgoingActive && incomingSelected);
@@ -704,20 +663,15 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         cloudNotice.setText(showIncoming ? R.string.capture_cloud_notice : R.string.cloud_notice);
         action.setVisibility(showIncoming ? View.GONE : View.VISIBLE);
         updateError(showIncoming);
-        boolean local = voiceMode == VoiceMode.DEVICE;
-        boolean supported = DeviceVoiceFiles.supports(LANGUAGE_CODES[language]);
-        boolean hasModels = deviceFiles.hasModels();
-        boolean hasReference = deviceFiles.hasReference();
-        boolean localReady = local && supported && hasModels && hasReference && voiceSetup == null;
         action.setText(outgoingActive ? R.string.stop_microphone : R.string.start);
         action.setBackground(buttonBackground(outgoingActive ? LIME : GREEN));
         action.setTextColor(outgoingActive ? INK : Color.WHITE);
         action.setEnabled(systemActive ? !playback.stopping()
-                : !incomingBusy && !requestingPermission && (!stoppingAudio || nextMicrophone != null) && !accountBusy && !recordingVoice
-                && (active || (brokerSession != null && (!local || localReady))));
+                : !incomingBusy && !requestingPermission && (!stoppingAudio || nextMicrophone != null) && !accountBusy
+                && (active || brokerSession != null));
         action.setAlpha(action.isEnabled() ? 1f : 0.48f);
         for (Button button : callButtons) {
-            button.setEnabled(!busy && brokerSession != null && (!local || localReady));
+            button.setEnabled(!busy && brokerSession != null);
             button.setAlpha(button.isEnabled() ? 1f : 0.48f);
         }
         target.setEnabled(editable);
@@ -733,24 +687,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             }
         }
         voiceNotice.setVisibility(voiceMode == VoiceMode.GEMINI ? View.VISIBLE : View.GONE);
-        deviceControls.setVisibility(local ? View.VISIBLE : View.GONE);
-        downloadModel.setVisibility(hasModels ? View.GONE : View.VISIBLE);
-        downloadModel.setEnabled(!busy && voiceSetup == null);
-        importVoice.setEnabled(!busy && voiceSetup == null);
-        importVoice.setText(hasReference ? R.string.replace_sample : R.string.choose_sample);
-        recordVoice.setEnabled(!busy && voiceSetup == null);
-        recordVoice.setText(recordingVoice ? R.string.status_recording_sample
-                : hasReference ? R.string.record_sample_again : R.string.record_sample);
-        if (recordingVoice) {
-            deviceStatus.setText(R.string.recording_sample_hint);
-        } else if (downloadProgress >= 0) {
-            deviceStatus.setText(ui.getString(R.string.model_download_progress, downloadProgress));
-        } else {
-            deviceStatus.setText(!supported ? R.string.error_local_language
-                    : hasModels && hasReference ? R.string.local_voice_ready
-                    : hasReference ? R.string.sample_ready_models_required
-                    : hasModels ? R.string.models_ready_choose_sample : R.string.local_voice_setup);
-        }
         account.setEnabled(broker != null && !busy);
         account.setText(brokerSession == null ? R.string.sign_in_google : R.string.manage_google_account);
         accountStatus.setText(broker == null ? R.string.error_setup
@@ -785,7 +721,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     }
 
     private void chooseLanguage(boolean incoming) {
-        chooseLanguage(ui, incoming ? incomingLanguage : language, incoming ? VoiceMode.NATIVE : voiceMode, selected -> {
+        chooseLanguage(ui, incoming ? incomingLanguage : language, selected -> {
             if (selected == (incoming ? incomingLanguage : language)) return;
             if (incoming) {
                 incomingLanguage = selected;
@@ -801,14 +737,10 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         });
     }
 
-    static void chooseLanguage(Context ui, int current, VoiceMode voiceMode, IntConsumer apply) {
-        int[] options = IntStream.range(0, LANGUAGE_CODES.length)
-                .filter(index -> voiceMode != VoiceMode.DEVICE || DeviceVoiceFiles.supports(LANGUAGE_CODES[index])).toArray();
-        String[] labels = Arrays.stream(options).mapToObj(index -> LANGUAGES[index]).toArray(String[]::new);
-        int selection = Arrays.binarySearch(options, current);
+    static void chooseLanguage(Context ui, int current, IntConsumer apply) {
         new AlertDialog.Builder(ui).setTitle(R.string.target_language)
-                .setSingleChoiceItems(labels, Math.max(-1, selection), (dialog, choice) -> {
-                    apply.accept(options[choice]);
+                .setSingleChoiceItems(LANGUAGES, current, (dialog, choice) -> {
+                    apply.accept(choice);
                     dialog.dismiss();
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }
@@ -876,7 +808,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
 
     private void chooseVoice() {
         boolean live = session != null || mintRequest != null || (capture != null && capture.state().active());
-        chooseVoice(ui, voiceMode, live ? LANGUAGE_CODES[language] : null, selected -> {
+        chooseVoice(ui, voiceMode, live, selected -> {
             voiceMode = selected;
             showError(0);
             applyMicrophoneSettings(true);
@@ -884,7 +816,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         });
     }
 
-    static void chooseVoice(Context ui, VoiceMode voiceMode, String liveLanguage, Consumer<VoiceMode> apply) {
+    static void chooseVoice(Context ui, VoiceMode voiceMode, boolean live, Consumer<VoiceMode> apply) {
         VoiceMode[] modes = VoiceMode.values();
         String[] labels = Arrays.stream(modes).map(mode -> ui.getString(mode.label)).toArray(String[]::new);
         new AlertDialog.Builder(ui).setTitle(R.string.voice_mode)
@@ -892,92 +824,12 @@ public final class MainActivity extends Activity implements LiveTranslation.List
                     dialog.dismiss();
                     VoiceMode selected = modes[choice];
                     if (selected == voiceMode) return;
-                    if (liveLanguage != null && selected == VoiceMode.DEVICE && !DeviceVoiceFiles.supports(liveLanguage)) {
-                        Toast.makeText(ui, R.string.error_local_language, Toast.LENGTH_LONG).show();
-                    } else if (liveLanguage != null && selected == VoiceMode.DEVICE && !new DeviceVoiceFiles(ui).ready()) {
-                        Toast.makeText(ui, R.string.local_voice_setup, Toast.LENGTH_LONG).show();
-                    } else if (liveLanguage != null && selected == VoiceMode.GEMINI) {
+                    if (live && selected == VoiceMode.GEMINI) {
                         new AlertDialog.Builder(ui).setTitle(selected.label).setMessage(R.string.voice_notice)
                                 .setNegativeButton(android.R.string.cancel, null)
                                 .setPositiveButton(android.R.string.ok, (d, which) -> apply.accept(selected)).show();
                     } else apply.accept(selected);
                 }).setNegativeButton(android.R.string.cancel, null).show();
-    }
-
-    private void downloadDeviceVoice() {
-        downloadProgress = 0;
-        runVoiceSetup(() -> deviceFiles.downloadModels(percent -> runOnUiThread(() -> {
-            if (!isDestroyed()) {
-                downloadProgress = percent;
-                refreshControls();
-            }
-        })), R.string.error_model_download);
-    }
-
-    private void chooseSample() {
-        Intent chooser = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("audio/*");
-        startActivityForResult(chooser, REFERENCE_REQUEST);
-    }
-
-    private void recordVoiceSample() {
-        if (!visible || incomingSelected || voiceMode != VoiceMode.DEVICE || voiceSetup != null
-                || requestingPermission || session != null || mintRequest != null || awaitingCapture
-                || startingCapture || (capture != null && capture.state().active())) {
-            return;
-        }
-        if (microphoneInUseByCall()) {
-            return;
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestingPermission = true;
-            refreshControls();
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, VOICE_REFERENCE_PERMISSION_REQUEST);
-            return;
-        }
-        accountError = 0;
-        recordingVoice = true;
-        runVoiceSetup(() -> deviceFiles.recordReference(this), R.string.error_record_sample);
-    }
-
-    private interface VoiceSetup {
-        void run() throws IOException;
-    }
-
-    private void runVoiceSetup(VoiceSetup work, int failure) {
-        if (voiceSetup != null) {
-            return;
-        }
-        showError(0);
-        voiceSetup = new Thread(() -> {
-            int message = 0;
-            try {
-                work.run();
-            } catch (IOException | SecurityException exception) {
-                if (!Thread.currentThread().isInterrupted()) {
-                    message = failure;
-                }
-            }
-            int result = message;
-            boolean cancelled = Thread.currentThread().isInterrupted();
-            runOnUiThread(() -> {
-                if (!isDestroyed()) {
-                    boolean recorded = recordingVoice && result == 0 && !cancelled;
-                    voiceSetup = null;
-                    recordingVoice = false;
-                    downloadProgress = -1;
-                    if (!cancelled) {
-                        showError(result);
-                    }
-                    refreshControls();
-                    if (recorded && visible) {
-                        Toast.makeText(ui, R.string.sample_recorded, Toast.LENGTH_SHORT).show();
-                    }
-                }
-            });
-        }, "translator-voice-setup");
-        voiceSetup.start();
-        refreshControls();
     }
 
     private void chooseInterfaceLanguage(String current) {
@@ -1109,25 +961,6 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             systemTargetButton = settingButton(settings, R.string.system_microphone, () -> chooseSource(true), 8);
             add(settings, label(R.string.system_microphone_hint, 13, MUTED, false), 4);
         }
-
-        deviceControls = column();
-        deviceStatus = label(R.string.local_voice_setup, 13, MUTED, false);
-        deviceStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        add(deviceControls, deviceStatus, 4);
-        downloadModel = button();
-        downloadModel.setText(R.string.download_models);
-        downloadModel.setBackground(buttonBackground(0xffe9efe5));
-        downloadModel.setOnClickListener(view -> downloadDeviceVoice());
-        add(deviceControls, downloadModel, 6);
-        recordVoice = button();
-        recordVoice.setBackground(buttonBackground(0xffe9efe5));
-        recordVoice.setOnClickListener(view -> recordVoiceSample());
-        add(deviceControls, recordVoice, 6);
-        importVoice = button();
-        importVoice.setBackground(buttonBackground(0xffe9efe5));
-        importVoice.setOnClickListener(view -> chooseSample());
-        add(deviceControls, importVoice, 6);
-        add(settings, deviceControls, 3);
 
         accountStatus = label(R.string.account_required, 14, INK, true);
         accountStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);

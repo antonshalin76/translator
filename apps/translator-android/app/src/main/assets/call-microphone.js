@@ -68,8 +68,63 @@
         }
     });
 
+    // One independent credit per tap. A slow receiver cannot stall its neighbours.
+    function sendNext(tap) {
+        if (!tap.pending && tap.queue.length) {
+            tap.pending = true;
+            port.postMessage(tap.queue.shift());
+        }
+    }
+
+    function makeTap(owner) {
+        const active = speaker;
+        const {context, epoch} = active;
+        // A document-start script cannot rely on the site allowing a blob AudioWorklet.
+        const tap = owner.tap = context.createScriptProcessor(512, 1, 1);
+        tap.queue = [];
+        tap.connect(context.destination); // Its output stays silent.
+        tap.onaudioprocess = event => {
+            if (active !== speaker || owner.tap !== tap) return;
+            for (const [track, entry] of receivers) {
+                if (track.readyState === "ended" || entry.peer.signalingState === "closed")
+                    removeReceiver(track);
+            }
+            if (active !== speaker || owner.tap !== tap) return;
+            syncPlayers();
+            const samples = event.inputBuffer.getChannelData(0);
+            if (epoch) {
+                // A short reply can start and finish between two getStats polls.
+                if (samples.some(sample => Math.abs(sample) >= 1 / 32768)) {
+                    owner.lastPacket = active.lastPacket = performance.now();
+                    if (tap.waiting) owner.checking = null;
+                    tap.waiting = false;
+                } else if (tap.waiting) return;
+            }
+            const buffer = new ArrayBuffer(samples.length * 2 + (epoch ? 8 : 0));
+            if (epoch) {
+                // Allocate on first emission, never reuse an ID inside this capture.
+                if (!tap.id) tap.id = ++active.sequence;
+                const header = new DataView(buffer);
+                header.setInt32(0, epoch);
+                header.setInt32(4, tap.id);
+            }
+            const pcm = new Int16Array(buffer, epoch ? 8 : 0);
+            for (let i = 0; i < pcm.length; i++)
+                pcm[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32768)));
+            if (tap.queue.length === 6) tap.queue.shift();
+            tap.queue.push(buffer);
+            sendNext(tap);
+        };
+        return tap;
+    }
+
     function attach(track, entry) {
         if (!speaker || entry.copy) return;
+        if (speaker.epoch && receivers.size > 3) {
+            port.postMessage("receiver-limit:" + speaker.epoch);
+            stopListening();
+            return;
+        }
         const copy = track.clone();
         entry.copy = copy;
         const stream = new MediaStream([copy]);
@@ -78,7 +133,9 @@
         entry.playback.connect(entry.gain).connect(speaker.volume);
         syncPlayers();
         entry.input = speaker.context.createMediaStreamSource(stream);
-        entry.input.connect(speaker.tap);
+        entry.lastPacket = performance.now();
+        entry.packets = 0;
+        entry.input.connect(speaker.epoch ? makeTap(entry) : speaker.tap);
         // The site still owns its track and can disable it. Play our scaled copy only once.
         track.enabled = false;
         Object.defineProperty(track, "enabled", {
@@ -88,11 +145,35 @@
         });
     }
 
-    function detach(track, entry) {
+    // Retire the session and its credits. Keep the local tap listening for the first returning frame.
+    function retire(entry) {
+        const tap = entry.tap;
+        entry.checking = null;
+        if (tap.id) {
+            const end = new DataView(new ArrayBuffer(8));
+            end.setInt32(0, speaker.epoch);
+            end.setInt32(4, tap.id);
+            port.postMessage(end.buffer);
+        }
+        tap.waiting = true;
+        entry.packets = undefined;
+        tap.queue.length = 0;
+        tap.pending = false;
+        tap.id = undefined;
+    }
+
+    function detach(track, entry, notify = false) {
         if (!entry.copy) return;
         entry.playback?.disconnect();
         entry.gain?.disconnect();
+        entry.checking = null;
         entry.input?.disconnect();
+        if (entry.tap) {
+            if (notify) retire(entry);
+            entry.tap.onaudioprocess = null;
+            entry.tap.disconnect();
+            entry.tap = null;
+        }
         delete track.enabled;
         track.enabled = entry.copy.enabled;
         entry.copy.stop();
@@ -113,7 +194,7 @@
         const entry = receivers.get(track);
         if (!entry) return;
         track.removeEventListener("ended", entry.ended);
-        detach(track, entry);
+        detach(track, entry, true);
         receivers.delete(track);
         if (!receivers.size) {
             stopListening();
@@ -126,62 +207,58 @@
         port.postMessage("remote-error");
     }
 
-    // A silent graph keeps rendering after an RTP stall. Count packets, not speech energy.
-    async function checkReceivers(active) {
+    // A stalled graph can keep rendering zeros. RTP also distinguishes live silence from a stall.
+    function checkReceivers(active) {
         if (speaker !== active) return;
-        if (performance.now() - active.lastPacket > 12000) return remoteError();
-        if (active.checking) return;
-        active.checking = true;
-        try {
-            await Promise.all([...receivers.values()].map(async entry => {
-                const stats = await entry.receiver.getStats();
-                if (speaker !== active || !entry.copy) return;
-                stats.forEach(report => {
-                    if (report.type !== "inbound-rtp" || !report.packetsReceived) return;
-                    if (entry.packets !== report.packetsReceived) {
-                        entry.packets = report.packetsReceived;
-                        active.lastPacket = performance.now();
-                    }
-                });
-            }));
-        } catch {
-            if (speaker === active) remoteError();
-        } finally {
-            active.checking = false;
+        const cutoff = performance.now() - 12000;
+        if (active.lastPacket < cutoff) return remoteError();
+        for (const entry of receivers.values()) {
+            if (entry.tap && !entry.tap.waiting && entry.lastPacket < cutoff) retire(entry);
+            if (!entry.checking) checkPackets(active, entry);
         }
     }
 
-    function listen(percent) {
+    async function checkPackets(active, entry) {
+        const check = entry.checking = Symbol();
+        try {
+            const stats = await entry.receiver.getStats();
+            if (entry.checking !== check) return;
+            stats.forEach(report => {
+                if (report.type !== "inbound-rtp" || !report.packetsReceived) return;
+                // The first observation after a stalled read may predate retirement.
+                if (entry.packets === undefined) {
+                    entry.packets = report.packetsReceived;
+                    return;
+                }
+                if (entry.packets !== report.packetsReceived) {
+                    entry.packets = report.packetsReceived;
+                    active.lastPacket = entry.lastPacket = performance.now();
+                    if (entry.tap) entry.tap.waiting = false;
+                }
+            });
+        } catch {
+            // In separate mode the packet watchdog still covers the remaining tracks.
+            if (entry.checking === check && !active.epoch) remoteError();
+        } finally {
+            if (entry.checking === check) entry.checking = null;
+        }
+    }
+
+    function listen(percent, epoch = 0) {
         if (!receivers.size) return;
         try {
+            if (speaker && speaker.epoch !== epoch) stopListening();
             if (!speaker) {
                 const playout = new AudioContext();
-                speaker = {playout, pending: false, lastPacket: performance.now()};
+                speaker = {playout, epoch, sequence: 0, lastPacket: performance.now()};
                 // Keep local playback at the device rate. Only the Gemini tap resamples to 16 kHz.
                 const context = speaker.context = new AudioContext({sampleRate: 16000});
                 const volume = speaker.volume = playout.createGain();
                 volume.gain.value = percent / 100;
-                // A document-start script cannot rely on the site allowing a blob AudioWorklet.
-                const tap = speaker.tap = context.createScriptProcessor(512, 1, 1);
                 volume.connect(playout.destination);
-                tap.connect(context.destination); // The output buffer stays silent.
-                tap.onaudioprocess = event => {
-                    for (const [track, entry] of receivers) {
-                        if (track.readyState === "ended" || entry.peer.signalingState === "closed")
-                            removeReceiver(track);
-                    }
-                    if (speaker?.tap !== tap) return;
-                    // Page-driven addTrack/removeTrack do not fire MediaStream events.
-                    syncPlayers();
-                    if (speaker.pending) return;
-                    const samples = event.inputBuffer.getChannelData(0);
-                    const pcm = new Int16Array(samples.length);
-                    for (let i = 0; i < pcm.length; i++)
-                        pcm[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32768)));
-                    speaker.pending = true;
-                    port.postMessage(pcm.buffer);
-                };
+                if (!epoch) makeTap(speaker);
                 for (const [track, entry] of receivers) attach(track, entry);
+                if (!speaker) return;
                 speaker.watch = setInterval(checkReceivers, 2000, speaker);
                 Promise.all([context.resume(), playout.resume()]).catch(() => {
                     if (speaker?.context === context) remoteError();
@@ -212,10 +289,13 @@
                     receivers.set(track, entry);
                     track.addEventListener("ended", entry.ended);
                     if (receivers.size === 1) port.postMessage("remote-start");
-                    try { attach(track, entry); } catch { remoteError(); }
                 }
                 for (const [track, entry] of receivers) {
                     if (entry.peer === peer && !active.has(track)) removeReceiver(track);
+                }
+                // Count the final set, including when renegotiation replaces one of three tracks.
+                for (const track of active) {
+                    try { attach(track, receivers.get(track)); } catch { remoteError(); }
                 }
             };
             const closePeer = peer.close.bind(peer);
@@ -283,7 +363,21 @@
         if (data === "listen-off") {
             stopListening();
         } else if (data === "listen-next") {
-            if (speaker) speaker.pending = false;
+            if (speaker?.tap) {
+                speaker.tap.pending = false;
+                sendNext(speaker.tap);
+            }
+        } else if (typeof data === "string" && data.startsWith("listen-next:")) {
+            const [, epoch, id] = data.split(":");
+            if (speaker?.epoch !== Number(epoch)) return;
+            for (const entry of receivers.values()) {
+                if (entry.tap?.id !== Number(id)) continue;
+                entry.tap.pending = false;
+                sendNext(entry.tap);
+            }
+        } else if (typeof data === "string" && data.startsWith("receivers:")) {
+            const [, epoch, percent] = data.split(":");
+            listen(Number(percent), Number(epoch));
         } else if (typeof data === "string" && data.startsWith("listen:")) {
             listen(Number(data.slice(7)));
         } else if (data === "deny") {

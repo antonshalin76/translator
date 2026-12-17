@@ -22,7 +22,6 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 final class VoiceClone {
-    private static final int MAX_WAV_BYTES = 1_572_864;
     private static final int MAX_PENDING_PHRASES = 10;
     private static final long TRANSCRIPT_IDLE_MS = 650;
     private static final String CLOSING_PUNCTUATION = ".!?。！？\"')]}»”’";
@@ -35,7 +34,6 @@ final class VoiceClone {
 
     private final BrokerClient broker;
     private final String brokerSession;
-    private final DeviceVoice device;
     private final VoicePhrases phrases = new VoicePhrases();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayDeque<PendingPhrase> pending = new ArrayDeque<>(MAX_PENDING_PHRASES);
@@ -50,13 +48,6 @@ final class VoiceClone {
     VoiceClone(BrokerClient broker, String brokerSession) {
         this.broker = broker;
         this.brokerSession = brokerSession;
-        this.device = null;
-    }
-
-    VoiceClone(DeviceVoice device) {
-        this.broker = null;
-        this.brokerSession = null;
-        this.device = device;
     }
 
     synchronized void accept(JSONObject content, Playback playback, IntConsumer fail) {
@@ -158,9 +149,6 @@ final class VoiceClone {
         if (activeCall != null) {
             activeCall.cancel();
         }
-        if (device != null) {
-            device.cancel(newGeneration);
-        }
     }
 
     synchronized void close() {
@@ -169,17 +157,10 @@ final class VoiceClone {
         }
         closed = true;
         interrupt(generation + 1);
-        if (device != null) {
-            device.close();
-        }
         worker.shutdownNow();
     }
 
     private void synthesize(String text, int turn, Playback playback, IntConsumer fail) {
-        if (device != null) {
-            synthesizeOnDevice(text, turn, playback, fail);
-            return;
-        }
         Call request;
         synchronized (this) {
             if (closed || generation != turn) {
@@ -192,6 +173,8 @@ final class VoiceClone {
         try (Response response = request.execute()) {
             if (!response.isSuccessful()) {
                 error = BrokerClient.translationError(response.code(), R.string.error_voice);
+            } else if (VoicePcm.TYPE.equals(response.header("Content-Type"))) {
+                new VoicePcm(pcm -> playback.enqueue(turn, pcm)).read(response.body().source());
             } else {
                 playWav(readWav(response.body()), turn, playback);
             }
@@ -209,35 +192,13 @@ final class VoiceClone {
         }
     }
 
-    private void synthesizeOnDevice(String text, int turn, Playback playback, IntConsumer fail) {
-        if (!isCurrent(turn)) {
-            return;
-        }
-        try {
-            byte[] wav = device.synthesize(text, turn);
-            if (isCurrent(turn)) {
-                playWav(wav, turn, playback);
-            }
-        } catch (IOException | RuntimeException | LinkageError e) {
-            if (isCurrent(turn)) {
-                fail.accept(R.string.error_device_voice);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    private synchronized boolean isCurrent(int turn) {
-        return !closed && generation == turn;
-    }
-
     private static byte[] readWav(ResponseBody body) throws IOException {
         if (body == null || body.contentType() == null || !body.contentType().type().equals("audio")
                 || !body.contentType().subtype().equals("wav")) {
             throw new IOException("Expected WAV voice response");
         }
         var source = body.source();
-        if (source.request(MAX_WAV_BYTES + 1)) {
+        if (source.request(VoicePcm.MAX_BYTES + 1)) {
             throw new IOException("Voice response exceeds buffer");
         }
         return source.readByteArray();

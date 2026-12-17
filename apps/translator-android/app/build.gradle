@@ -4,7 +4,6 @@ plugins {
 
 def brokerUrl = providers.environmentVariable('TRANSLATOR_BROKER_URL').orElse('')
 def googleClientId = providers.environmentVariable('TRANSLATOR_GOOGLE_WEB_CLIENT_ID').orElse('')
-def qwenSource = providers.environmentVariable('TRANSLATOR_QWEN_SOURCE')
 def systemSdk = providers.environmentVariable('TRANSLATOR_ANDROID_SYSTEM_JAR')
 def zoomAssets = file('../../translator-zoom/.model-cache')
 def prepareZoom = tasks.register('prepareZoom', Exec) {
@@ -22,7 +21,6 @@ tasks.configureEach {
 android {
     namespace 'com.translator.audio'
     compileSdk 36
-    ndkVersion '27.1.12297006'
 
     defaultConfig {
         applicationId 'com.translator.audio'
@@ -36,15 +34,6 @@ android {
         buildConfigField 'boolean', 'SYSTEM_MICROPHONE', 'false'
         ndk {
             abiFilters 'arm64-v8a', 'x86_64'
-        }
-        externalNativeBuild {
-            cmake {
-                targets 'translator_device_voice'
-                arguments '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
-                if (qwenSource.isPresent()) {
-                    arguments "-DFETCHCONTENT_SOURCE_DIR_QWEN3_ANDROID=${qwenSource.get()}"
-                }
-            }
         }
     }
 
@@ -75,13 +64,6 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    externalNativeBuild {
-        cmake {
-            path 'src/main/cpp/CMakeLists.txt'
-            version '3.22.1'
-        }
-    }
-
     installation {
         installOptions.add('-g')
     }
@@ -108,6 +90,7 @@ dependencies {
     implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
     implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
     androidTestImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'

@@ -5,8 +5,22 @@ The status shows the last spoken language Gemini detected for that stream.
 In a translated call, microphone and incoming audio have separate indicators.
 Incoming participants share one indicator when their audio is mixed.
 
+Inside a call, **Hear** defaults to a single mixed stream. With the participants'
+consent, you can select separate WebRTC tracks in the same prompt. Each incoming
+track starts an independent Gemini session when speech arrives. Up to three
+can run alongside the outgoing microphone, with separate charges. A track
+can contain several people, a duplicate mix or a new speaker after a switch.
+The tracks share your incoming language and volume settings. During setup
+each receiver keeps up to 5.12 seconds of the most recent audio. It sends
+the first buffered frame as soon as the connection is ready. A transport
+failure or timeout allows one retry per receiver. A stalled track releases
+its session after 12 seconds of inactivity at the next check. Returning
+speech can start a new session while another track stays active.
+A fourth track stops incoming translation and restores
+site audio. To use a single mix, enable **Hear** again and select mixed audio.
+
 For [Zoom voices](../translator-zoom/README.md), open a Zoom call inside Translator,
-turn on **Hear** and check the voice matching option. Up to three anonymous
+turn on **Hear** and select the voice matching option. Up to three anonymous
 voices get independent Gemini sessions, each with a language and delay indicator.
 The incoming target and levels apply to all three. This adds buffering and
 may confuse overlapping speech. Get consent before sending audio to Gemini.
@@ -102,8 +116,7 @@ Translator, the service notification when available, or Android's capture contro
 You can edit either tab while translating. The stop button always identifies
 the active direction. Changing microphone language, repeat or an available
 voice automatically reconnects the microphone. Cloud cloning asks for
-confirmation. Prepare the local model and voice sample before switching to it.
-Account changes and recording or replacing a voice sample require an idle mic.
+confirmation. Account changes require an idle mic.
 
 The broker permits four immediate sessions and refills one slot every 10 seconds.
 If all four have been used, Translator can wait twice for a slot. When changing
@@ -116,29 +129,24 @@ Gemini quota errors are reported immediately.
 
 | Outgoing voice | Where synthesis runs |
 | --- | --- |
-| No saved clone | Gemini Live Translate |
+| Live · match speaker tone | Gemini Live Translate, directly from the microphone |
 | Gemini voice clone | Gemini TTS on the Translator server, using the configured saved voice |
-| On-device voice clone | Qwen3-TTS 1.7B Base Q4_K_M on the phone |
 
 When translating, the microphone stream goes directly to Gemini. In the Gemini voice clone mode,
-the app also sends translated text to the Translator server for synthesis. The
-on-device model takes the translated text from Gemini and synthesizes it locally.
-Its voice sample stays in the Android app's private storage.
+the app also sends translated text to the Translator server for synthesis.
+The updated [broker](../translator-token-broker/README.md) streams the result.
+The app prebuffers at least 320 ms when the stream can keep up, or waits
+for the end of a short phrase. Incoming translation always uses Kore.
 
-For on-device synthesis, use **Download models** to download the two pinned
-GGUF files (1.47 GB combined). Tap **Record a sample (6 s)** and speak into the
-microphone, or use **Choose a WAV voice sample** to import a short 16-bit mono
-WAV recording. A successful recording replaces the previous reference locally.
-The model supports English,
-Russian, German, Spanish, French, Italian, Brazilian Portuguese, simplified
-Chinese, Japanese, and Korean. Render time depends on the device.
+The Android build no longer offers Qwen3-TTS 1.7B. On a POCO X3 Pro it
+took 15.68 seconds to render 1.84 seconds of speech even after warmup.
+Upgrading leaves previously downloaded models and voice samples in private
+app storage. It neither uploads the sample nor opts you into cloud cloning.
 
 ## Build and test
 
-Use a full JDK 17, Android SDK Platform 36, Android NDK 27.1.12297006, and CMake
-3.22.1. The app targets 64-bit Android 8.0 or later and contains native ARM64 and
-x86-64 code. The build fetches a pinned open-source Qwen3-TTS engine. Qwen weights
-are installed separately from the APK. For Zoom the Gradle build runs
+Use a full JDK 17 and Android SDK Platform 36. The app targets 64-bit Android
+8.0 or later. For Zoom the Gradle build runs
 `scripts/translator-zoom-assets` with Bash, curl and sha256sum, and packages
 the pinned WeSpeaker model and sherpa-onnx library. Speech examples are only
 included in the test APK.
@@ -151,9 +159,10 @@ Use the Web client ID in both the app and the
 ```bash
 export TRANSLATOR_BROKER_URL=https://your-translator-host
 export TRANSLATOR_GOOGLE_WEB_CLIENT_ID=your-web-client-id.apps.googleusercontent.com
-./gradlew :app:assembleDebug :app:lintDebug
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ./gradlew :app:connectedDebugAndroidTest
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+# Only on a disposable test device. This flow clears app data.
 maestro test .maestro/voice-modes.yaml
 ```
 
@@ -170,14 +179,21 @@ language sessions and verify that stopping the mic keeps the listener alive.
 The tests require an unlocked device and
 microphone access. It does not place a live call.
 
+To check the configured broker and a saved login on an idle test phone,
+run the following after installing both debug APKs. This explicit network
+test opens one incoming Gemini connection and supplies no audio.
+
+```bash
+adb -d shell am instrument -w -e liveSpeaker true \
+  -e class com.translator.audio.LiveTranslationTest#liveBrokerAcceptsSavedLoginAndIncomingVoice \
+  com.translator.audio.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 For a live check, start a voice call from the embedded page and confirm that
 the **Translate** switch stays visible. Ask a consenting participant to verify
 the language they hear. This check passed in Telegram Web K for Russian
 speech translated to English on a POCO X3 Pro running stock Android 12. Calls started in the
 standalone Telegram app bypassed Translator on the same phone.
-
-The `DeviceVoiceModelTest` additionally synthesizes a short Russian phrase when
-the pinned models and a synthetic reference are already staged on the emulator.
 
 ## Separate system virtual microphone prototype
 

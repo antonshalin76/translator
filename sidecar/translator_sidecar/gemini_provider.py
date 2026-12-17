@@ -14,6 +14,7 @@ from langcodes import Language, tag_is_valid
 
 from .provider_contract import (
     DEFAULT_GEMINI_MODEL_ID,
+    AudioDirection,
     OpenProviderSession,
     ProviderAudioDelta,
     ProviderTranscriptDelta,
@@ -106,6 +107,12 @@ def build_live_connect_config(
     )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
+        # Omit the voice on the microphone to preserve Live Translate's instant matching.
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore")
+            )
+        ) if request.direction_id is AudioDirection.SPEAKER else None,
         # Gemini includes the detected language only with input transcription.
         # The mapper still gates all text on debug_text_enabled.
         input_audio_transcription=types.AudioTranscriptionConfig(),

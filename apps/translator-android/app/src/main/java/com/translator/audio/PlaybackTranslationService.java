@@ -26,7 +26,6 @@ import android.os.UserHandle;
 
 import androidx.annotation.RequiresApi;
 
-import java.io.IOException;
 import java.util.function.Consumer;
 
 public final class PlaybackTranslationService extends Service {
@@ -232,7 +231,7 @@ public final class PlaybackTranslationService extends Service {
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                     .build();
-            mintTranslation(broker, session, language, false, VoiceMode.NATIVE,
+            mintTranslation(broker, session, language, false, BrokerClient.SPEAKER,
                     token -> startPlaybackTranslation(token, language, playback));
         } catch (RuntimeException e) {
             finish(R.string.error_capture);
@@ -273,7 +272,7 @@ public final class PlaybackTranslationService extends Service {
             return;
         }
         try {
-            mintTranslation(broker, session, language, echo, mode,
+            mintTranslation(broker, session, language, echo, mode.wire,
                     token -> startMicrophoneTranslation(broker, session, token, language, echo, mode, uid));
         } catch (RuntimeException e) {
             finish(R.string.error_system_microphone);
@@ -296,7 +295,7 @@ public final class PlaybackTranslationService extends Service {
     }
 
     private void mintTranslation(BrokerClient broker, String session, String language, boolean echo,
-                                 VoiceMode mode, Consumer<String> start) {
+                                 String mode, Consumer<String> start) {
         update(new State(R.string.status_authorizing, 0, true, false));
         mintRequest = broker.mint(session, language, echo, mode, (call, code, token) -> {
             mintRequest = null;
@@ -333,13 +332,7 @@ public final class PlaybackTranslationService extends Service {
     @RequiresApi(36)
     private void startMicrophoneTranslation(BrokerClient broker, String session, String token, String language,
                                             boolean echo, VoiceMode mode, int uid) {
-        VoiceClone voice;
-        try {
-            voice = mode.createVoice(this, broker, session, language);
-        } catch (IOException | LinkageError e) {
-            finish(R.string.error_device_voice);
-            return;
-        }
+        VoiceClone voice = mode.createVoice(broker, session);
         try {
             live = new LiveTranslation(translationListener(), this, uid);
             update(new State(R.string.status_connecting, 0, true, false));

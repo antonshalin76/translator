@@ -6,10 +6,15 @@ import asyncio
 import os
 import signal
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
-from translator_sidecar.grpc_server import ProviderGrpcServer, SidecarServerConfig
+import grpc
+
+from translator_sidecar.generated.translator.provider.v1 import provider_pb2
+from translator_sidecar.grpc_server import ProviderGrpcServer, SidecarServerConfig, _ProviderServicer
 from translator_sidecar.provider_engine import ProviderEngine
 
 
@@ -37,7 +42,39 @@ async def _serve() -> None:
         engine=ProviderEngine(),
         provider_ready=True,
     )
-    await server.start()
+    # The Rust duplex test can independently hold or reject each session open.
+    if gate_dir := os.getenv("TRANSLATOR_FAKE_PULSE"):
+        stream = _ProviderServicer.Stream
+
+        async def gated(
+            servicer: _ProviderServicer,
+            requests: AsyncIterator[provider_pb2.ProviderRequest],
+            context: grpc.aio.ServicerContext,
+        ) -> AsyncIterator[provider_pb2.ProviderEvent]:
+            async for event in stream(servicer, requests, context):
+                if event.HasField("session_opened"):
+                    mic = (
+                        event.session_opened.direction_id
+                        == provider_pb2.AUDIO_DIRECTION_MICROPHONE
+                    )
+                    gate = Path(gate_dir) / ("mic" if mic else "speaker")
+                    if gate.with_suffix(".hold").exists():
+                        gate.with_suffix(".waiting").touch()
+                        while gate.with_suffix(".hold").exists():
+                            await asyncio.sleep(0.01)
+                    if gate.with_suffix(".busy").exists():
+                        gate.with_suffix(".busy").unlink()
+                        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "busy")
+                    if gate.with_suffix(".reject").exists():
+                        with gate.with_suffix(".reject").open("ab") as rejected:
+                            rejected.write(b"x")
+                        await context.abort(grpc.StatusCode.UNAVAILABLE, "unavailable")
+                yield event
+
+        with patch.object(_ProviderServicer, "Stream", gated):
+            await server.start()
+    else:
+        await server.start()
     try:
         await stopped.wait()
     finally:

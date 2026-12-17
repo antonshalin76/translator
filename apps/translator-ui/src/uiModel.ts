@@ -76,6 +76,7 @@ export interface DebugTextSnapshot {
 export interface DirectionState {
   direction_id: AudioDirection;
   source_language?: string;
+  last_error_code?: string;
   target_language: TargetLanguageCode;
   echo_target_language: boolean;
   enabled: boolean;

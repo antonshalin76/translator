@@ -8,7 +8,7 @@ export function translate(key, target, emit, url = endpoint) {
     maxPayload: 1024 * 1024, perMessageDeflate: false,
   });
   const setupTimer = setTimeout(fail, 12000);
-  let ready = false, closed = false, gap, language, writing, turnOpen = false;
+  let ready = false, closed = false, gap, language, writing, first, turnOpen = false;
   const queued = [];
 
   function close() {
@@ -16,6 +16,7 @@ export function translate(key, target, emit, url = endpoint) {
     clearTimeout(setupTimer);
     clearTimeout(writing);
     clearTimeout(gap);
+    first = undefined;
     queued.length = 0;
     socket.terminate();
   }
@@ -35,12 +36,22 @@ export function translate(key, target, emit, url = endpoint) {
     });
   }
 
-  function push(pcm) {
+  function push(pcm, early = false) {
     if (closed) return;
-    // A dropped window can still end the last turn already written to Gemini.
-    if (queued.length === 3 && queued.shift().ended) finishTurn();
+    // Rejoin an unsent pair before counting the three-window backlog.
+    const previous = queued.at(-1);
+    if (!early && previous?.early && !previous.ended && previous.pcm.length === pcm.length) {
+      pcm = Buffer.concat([queued.pop().pcm, pcm]);
+    }
+    // Finish the half already sent before evicting any of the three newer windows.
+    const tail = first && queued[0]?.pcm.length === first.length && !queued[0].early;
+    if (queued.length === (tail ? 4 : 3)) {
+      if (tail) {
+        if (queued.splice(1, 1)[0].ended) queued[0].ended = true;
+      } else if (queued.shift().ended) finishTurn();
+    }
     if (closed) return;
-    queued.push({ pcm, ended: false });
+    queued.push({ pcm, early, ended: false });
     // Track speech arrival, even while a previous write is outstanding.
     clearTimeout(gap);
     gap = setTimeout(end, 2186);
@@ -50,7 +61,7 @@ export function translate(key, target, emit, url = endpoint) {
   // One outstanding PCM write, including when setup completes after several windows.
   function drain() {
     if (!ready || closed || writing || !queued.length) return;
-    const { pcm, ended } = queued.shift();
+    const { pcm, early, ended } = queued.shift();
     const data = pcm.toString('base64');
     writing = setTimeout(fail, 8000);
     send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data } } }, () => {
@@ -60,8 +71,16 @@ export function translate(key, target, emit, url = endpoint) {
     });
     if (closed) return;
     turnOpen = true;
-    emit({ type: 'audio', kind: 'original', pcm: data });
+    // Keep the original track on its full-window clock across early/late matches.
+    if (early) first = pcm;
+    else playOriginal(pcm);
     if (ended) finishTurn();
+  }
+
+  function playOriginal(pcm) {
+    if (first) pcm = pcm ? Buffer.concat([first, pcm]) : first;
+    first = undefined;
+    if (pcm) emit({ type: 'audio', kind: 'original', pcm: pcm.toString('base64') });
   }
 
   function end() {
@@ -74,6 +93,7 @@ export function translate(key, target, emit, url = endpoint) {
 
   function finishTurn() {
     if (!turnOpen) return;
+    playOriginal();
     turnOpen = false;
     send({ realtimeInput: { audioStreamEnd: true } });
   }
@@ -84,6 +104,7 @@ export function translate(key, target, emit, url = endpoint) {
     inputAudioTranscription: {},
     generationConfig: {
       responseModalities: ['AUDIO'],
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } },
       translationConfig: { targetLanguageCode: target, echoTargetLanguage: false },
     },
   } }));

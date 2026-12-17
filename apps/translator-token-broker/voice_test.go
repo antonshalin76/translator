@@ -70,7 +70,9 @@ func TestLiveTokenVoiceModeContract(t *testing.T) {
 		{"gemini unconfigured", `,"voiceMode":"gemini"`, false, http.StatusConflict, ""},
 		{"device without credential", `,"voiceMode":"device"`, false, http.StatusOK, voiceDevice},
 		{"device with credential", `,"voiceMode":"device"`, true, http.StatusOK, voiceDevice},
-		{"unknown mode", `,"voiceMode":"speaker"`, true, http.StatusBadRequest, ""},
+		{"speaker without credential", `,"voiceMode":"speaker"`, false, http.StatusOK, "speaker"},
+		{"speaker with credential", `,"voiceMode":"speaker"`, true, http.StatusOK, "speaker"},
+		{"unknown mode", `,"voiceMode":"other"`, true, http.StatusBadRequest, ""},
 		{"empty mode", `,"voiceMode":""`, true, http.StatusBadRequest, ""},
 		{"null mode", `,"voiceMode":null`, true, http.StatusBadRequest, ""},
 		{"boolean mode", `,"voiceMode":true`, true, http.StatusBadRequest, ""},
@@ -92,6 +94,7 @@ func TestLiveTokenVoiceModeContract(t *testing.T) {
 			session, _ := b.createSession("nonce")
 			requireStatus(t, do(b.handler(), "POST", "/v1/live-token", session,
 				`{"targetLanguageCode":"de"`+row.options+`}`), row.status)
+			requireStatus(t, do(b.handler(), "GET", "/healthz", "", ""), http.StatusOK)
 			if issuedMode != row.mode {
 				t.Errorf("issued mode %q, want %q", issuedMode, row.mode)
 			}
@@ -105,6 +108,7 @@ func TestGeminiLocksTranscriptionForSelectedVoiceModes(t *testing.T) {
 		transcription bool
 	}{
 		{voiceNative, false},
+		{"speaker", false},
 		{voiceGemini, true},
 		{voiceDevice, true},
 	} {
@@ -116,6 +120,18 @@ func TestGeminiLocksTranscriptionForSelectedVoiceModes(t *testing.T) {
 				config, present := setup["outputAudioTranscription"]
 				if err != nil || !ok || present != row.transcription || (present && !reflect.DeepEqual(config, map[string]any{})) {
 					t.Errorf("unexpected locked transcription setting: present=%t, parse=%v", present, err)
+				}
+				want := map[string]any{
+					"responseModalities": []any{"AUDIO"},
+					"translationConfig":  map[string]any{"targetLanguageCode": "de", "echoTargetLanguage": false},
+				}
+				if row.mode == "speaker" {
+					want["speechConfig"] = map[string]any{"voiceConfig": map[string]any{
+						"prebuiltVoiceConfig": map[string]any{"voiceName": "Kore"},
+					}}
+				}
+				if !reflect.DeepEqual(setup["generationConfig"], want) {
+					t.Errorf("unexpected generation config: %+v", setup["generationConfig"])
 				}
 				_, _ = io.WriteString(w, `{"name":"auth_tokens/fixture"}`)
 			}))

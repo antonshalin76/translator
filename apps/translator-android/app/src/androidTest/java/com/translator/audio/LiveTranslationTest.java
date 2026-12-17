@@ -114,6 +114,7 @@ public final class LiveTranslationTest {
         assertEquals(0, setup.getJSONObject("inputAudioTranscription").length());
         assertFalse(setup.has("outputAudioTranscription"));
         JSONObject generation = setup.getJSONObject("generationConfig");
+        assertFalse(generation.has("speechConfig"));
         assertEquals("AUDIO", generation.getJSONArray("responseModalities").getString(0));
         JSONObject translation = generation.getJSONObject("translationConfig");
         assertEquals("es", translation.getString("targetLanguageCode"));
@@ -141,6 +142,37 @@ public final class LiveTranslationTest {
     }
 
     @Test
+    public void liveBrokerAcceptsSavedLoginAndIncomingVoice() throws Exception {
+        assumeTrue("Explicit network smoke test", "true".equals(
+                InstrumentationRegistry.getArguments().getString("liveSpeaker")));
+        BrokerClient configured = BrokerClient.configured();
+        assertNotNull(configured);
+        String login = new SavedBrokerSession(activity).load();
+        assertNotNull(login);
+        BlockingQueue<Integer> response = new LinkedBlockingQueue<>();
+        long start = SystemClock.elapsedRealtime();
+        // No recorder, site, personal voice, or sound source is attached.
+        var mint = configured.mint(login, "ru", false, BrokerClient.SPEAKER, (call, code, token) -> {
+            if (code == 200 && token != null) {
+                session = LiveTranslation.forCallSpeaker(listener(), () -> 0);
+                session.start(token, "ru", false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null);
+            }
+            response.add(code);
+        });
+        try {
+            assertEquals(Integer.valueOf(200), response.poll(35, TimeUnit.SECONDS));
+            long minted = SystemClock.elapsedRealtime();
+            assertStatus(R.string.status_listening);
+            android.os.Bundle metrics = new android.os.Bundle();
+            metrics.putLong("brokerMs", minted - start);
+            metrics.putLong("setupMs", SystemClock.elapsedRealtime() - minted);
+            instrumentation.sendStatus(2, metrics);
+        } finally {
+            instrumentation.runOnMainSync(mint::cancel);
+        }
+    }
+
+    @Test
     public void callSpeakerUsesOnlySuppliedPcmAndPlaysLocally() throws Exception {
         acceptWebSocket();
         byte[] frame = new byte[LiveTranslation.REMOTE_FRAME_BYTES];
@@ -155,6 +187,8 @@ public final class LiveTranslationTest {
         JSONObject setup = request().getJSONObject("setup");
         assertFalse(setup.has("outputAudioTranscription"));
         JSONObject direction = setup.getJSONObject("generationConfig").getJSONObject("translationConfig");
+        assertEquals("Kore", setup.getJSONObject("generationConfig").getJSONObject("speechConfig")
+                .getJSONObject("voiceConfig").getJSONObject("prebuiltVoiceConfig").getString("voiceName"));
         assertEquals("ru", direction.getString("targetLanguageCode"));
         assertFalse(direction.getBoolean("echoTargetLanguage"));
         assertEquals(0, setup.getJSONObject("inputAudioTranscription").length());
@@ -191,6 +225,47 @@ public final class LiveTranslationTest {
         });
         assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
         assertNull(requests.poll(100, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void delayedZoomSetupKeepsThreeCompleteWindows() {
+        ZoomVoices zoom = new ZoomVoices(activity, new BrokerClient(endpoint.resolve("/"), client),
+                client, endpoint, "fixture", "ru", () -> 0, () -> {}, results::add);
+        ZoomVoices.Voice voice = zoom.new Voice(1);
+        instrumentation.runOnMainSync(() -> {
+            try {
+                byte[] pcm = new byte[ZoomClassifier.WINDOW_BYTES];
+                new java.util.Random(9).nextBytes(pcm);
+                voice.offer(new ZoomVoices.Window(pcm, 1));
+                for (int i = 2; i <= 3; i++) {
+                    int half = pcm.length / 2;
+                    var head = new ZoomVoices.Window(java.util.Arrays.copyOf(pcm, half), i);
+                    head.early = 1;
+                    voice.offer(head);
+                    voice.offer(new ZoomVoices.Window(java.util.Arrays.copyOfRange(pcm, half, pcm.length), i));
+                }
+                assertEquals(3, voice.pending.size());
+                int timestamp = 1;
+                for (var window : voice.pending) {
+                    assertEquals(timestamp++, window.capturedAt);
+                    assertArrayEquals(pcm, window.pcm);
+                }
+                voice.pending.clear();
+                voice.hasAudio = true;
+                var tail = new ZoomVoices.Window(java.util.Arrays.copyOf(pcm, pcm.length / 2), 4);
+                voice.offer(tail);
+                voice.offer(new ZoomVoices.Window(pcm, 5));
+                voice.endSpeech();
+                for (int i = 6; i <= 8; i++) voice.offer(new ZoomVoices.Window(pcm, i));
+                assertEquals(4, voice.pending.size());
+                assertEquals(tail, voice.pending.removeFirst());
+                assertTrue(tail.end);
+                assertEquals(6, voice.pending.peekFirst().capturedAt);
+            } finally {
+                voice.stop();
+                zoom.close();
+            }
+        });
     }
 
     @Test
@@ -240,6 +315,120 @@ public final class LiveTranslationTest {
                 voice.stop();
                 zoom.close();
             });
+        }
+    }
+
+    @Test
+    public void delayedReceiverCannotBlockAnotherOrReplayAfterRemoval() throws Exception {
+        BrokerClient broker = new BrokerClient(endpoint.resolve("/"), client);
+        ZoomVoices tracks = new ZoomVoices(activity, broker, client, endpoint, "fixture", "ru",
+                () -> 0, () -> {}, results::add);
+        byte[] first = new byte[LiveTranslation.REMOTE_FRAME_BYTES];
+        byte[] second = first.clone();
+        new java.util.Random(1).nextBytes(first);
+        new java.util.Random(2).nextBytes(second);
+        try {
+            WebSocket stalled = null, peer = null;
+            for (int id : new int[]{1, 2}) {
+                server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/test\"}"));
+                acceptWebSocket();
+                instrumentation.runOnMainSync(() -> tracks.receiver(id, id == 1 ? first : second));
+                peer = connections.poll(5, TimeUnit.SECONDS);
+                assertNotNull(peer);
+                if (id == 1) stalled = peer;
+                var mint = server.takeRequest(2, TimeUnit.SECONDS);
+                assertEquals("speaker", new JSONObject(mint.getBody().readUtf8()).getString("voiceMode"));
+                assertNotNull(server.takeRequest(2, TimeUnit.SECONDS));
+                assertEquals("Kore", request().getJSONObject("setup").getJSONObject("generationConfig")
+                        .getJSONObject("speechConfig").getJSONObject("voiceConfig")
+                        .getJSONObject("prebuiltVoiceConfig").getString("voiceName"));
+            }
+            // Leave track 1 waiting for setupComplete.
+            instrumentation.runOnMainSync(() -> {
+                for (int i = 1; i < 110; i++) {
+                    byte[] pcm = first.clone();
+                    pcm[0] = (byte) i;
+                    tracks.receiver(1, pcm);
+                }
+            });
+            assertTrue(peer.send("{\"setupComplete\":{}}"));
+            assertArrayEquals(second, Base64.decode(request().getJSONObject("realtimeInput")
+                    .getJSONObject("audio").getString("data"), Base64.DEFAULT));
+            assertTrue(stalled.send("{\"setupComplete\":{}}"));
+            for (int i = 0; i < 110; i++) {
+                if (i > 0) first[0] = (byte) i;
+                assertArrayEquals(first, Base64.decode(request().getJSONObject("realtimeInput")
+                        .getJSONObject("audio").getString("data"), Base64.DEFAULT));
+            }
+            instrumentation.runOnMainSync(() -> {
+                tracks.receiver(1, new byte[0]);
+                tracks.receiver(1, first);
+                tracks.receiver(2, second);
+            });
+            assertArrayEquals(second, Base64.decode(request().getJSONObject("realtimeInput")
+                    .getJSONObject("audio").getString("data"), Base64.DEFAULT));
+            assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS));
+            assertTrue(results.isEmpty());
+        } finally {
+            instrumentation.runOnMainSync(tracks::close);
+        }
+    }
+
+    @Test
+    public void stalledReceiverKeepsNewestFramesAcrossRetry() throws Exception {
+        ZoomVoices tracks = new ZoomVoices(activity, new BrokerClient(endpoint.resolve("/"), client),
+                client, endpoint, "fixture", "ru", () -> 0, () -> {}, results::add);
+        try {
+            server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/test\"}"));
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/retry\"}"));
+            acceptWebSocket();
+            instrumentation.runOnMainSync(() -> {
+                byte[] speech = new byte[LiveTranslation.REMOTE_FRAME_BYTES];
+                new java.util.Random(42).nextBytes(speech);
+                for (int i = 0; i < 170; i++) {
+                    byte[] pcm = speech.clone();
+                    pcm[0] = (byte) i;
+                    tracks.receiver(1, pcm);
+                }
+            });
+            WebSocket replacement = connections.poll(5, TimeUnit.SECONDS);
+            assertNotNull(replacement);
+            assertTrue(request().has("setup"));
+            assertTrue(replacement.send("{\"setupComplete\":{}}"));
+            for (int i = 10; i < 170; i++) {
+                byte[] pcm = Base64.decode(request().getJSONObject("realtimeInput")
+                        .getJSONObject("audio").getString("data"), Base64.DEFAULT);
+                assertEquals((byte) i, pcm[0]);
+            }
+            assertTrue(results.isEmpty());
+            assertEquals(4, server.getRequestCount());
+        } finally {
+            instrumentation.runOnMainSync(tracks::close);
+        }
+    }
+
+    @Test
+    public void receiverRetriesOnceForTransportButNeverForQuota() throws Exception {
+        for (int code : new int[]{503, 429}) {
+            int initial = server.getRequestCount();
+            ZoomVoices tracks = new ZoomVoices(activity, new BrokerClient(endpoint.resolve("/"), client),
+                    client, endpoint, "fixture", "ru", () -> 0, () -> {}, results::add);
+            try {
+                int attempts = code == 503 ? 2 : 1;
+                for (int i = 0; i < attempts; i++) {
+                    server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/test\"}"));
+                    server.enqueue(new MockResponse().setResponseCode(code));
+                }
+                byte[] pcm = new byte[LiveTranslation.REMOTE_FRAME_BYTES];
+                new java.util.Random(42).nextBytes(pcm);
+                instrumentation.runOnMainSync(() -> tracks.receiver(1, pcm));
+                int error = code == 503 ? R.string.error_connection : R.string.error_quota;
+                assertEquals(Integer.valueOf(error), results.poll(5, TimeUnit.SECONDS));
+                assertEquals(initial + 2 * attempts, server.getRequestCount());
+            } finally {
+                instrumentation.runOnMainSync(tracks::close);
+            }
         }
     }
 
@@ -764,7 +953,7 @@ public final class LiveTranslationTest {
         return samples.array();
     }
 
-    private static byte[] wavTone() {
+    static byte[] wavTone() {
         byte[] pcm = pcmTone();
         ByteBuffer wav = ByteBuffer.allocate(44 + pcm.length).order(ByteOrder.LITTLE_ENDIAN);
         wav.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + pcm.length);

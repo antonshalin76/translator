@@ -6,12 +6,17 @@ account, meeting bot, shared link, or additional server is needed.
 
 ## What you hear
 
-Each 1.536-second segment is attributed to **one** of up to three anonymous
-voices. Each voice has its own Gemini Live Translate session, source-language
+The first clear 1.536-second segment establishes an anonymous voice profile.
+For a strong match the first 768 ms can go to Gemini immediately. The second
+half can confirm a continuation together with the full window. Switching to
+another speaker needs a strong match on that half. When no early match was
+sent, the classifier uses the full 1.536-second segment. Connection setup
+overlaps initial recognition. Unclassified audio stays on the device.
+Each of up to three voices has its own Gemini Live Translate session, source-language
 indicator and playback. Two translated replies can play at the same time.
 A short reply, a voice change mid-segment, noise or simultaneous speech can
-be attributed to the wrong voice. A fourth person will share an existing
-channel. You cannot recover individual words from overlapping speakers this way.
+be skipped or attributed to the wrong voice. Unknown voices beyond three
+profiles can be missed. This method cannot recover separate words from overlapping speech.
 Matching adds up to one segment of buffering plus inference and network time.
 
 Get consent before starting. The selected stream can include notifications

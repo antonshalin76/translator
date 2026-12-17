@@ -145,7 +145,7 @@ func main() {
 		log.Fatal("could not initialize the private login registry: ", err)
 	}
 	if voiceID != "" {
-		broker.synthesize = geminiVoice(upstreamClient(voiceTimeout), apiKey, voiceID, geminiVoiceURL)
+		broker.configureVoice(upstreamClient(voiceTimeout), apiKey, voiceID, geminiVoiceURL)
 	}
 	server := &http.Server{
 		Addr: cfg.listenAddr, Handler: broker.handler(),

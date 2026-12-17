@@ -10,9 +10,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 
-/** One dominant voice per 1.536 s window. Profiles exist only during this call. */
+/** Only complete 1.536 s windows can create or update a profile. */
 final class ZoomClassifier implements AutoCloseable {
     static final int WINDOW_BYTES = 48 * 512 * 2;
+    static final int HALF_BYTES = WINDOW_BYTES / 2;
     private final SpeakerEmbeddingExtractor extractor;
     private final float[][] profiles = new float[3][];
     private int count;
@@ -22,12 +23,33 @@ final class ZoomClassifier implements AutoCloseable {
                 new SpeakerEmbeddingExtractorConfig("wespeaker_en_voxceleb_resnet34_LM.onnx", 2, false, "cpu"));
     }
 
+    static boolean audible(byte[] pcm) {
+        long energy = 0;
+        for (int i = 0; i < pcm.length; i += 2) {
+            int s = (short) ((pcm[i] & 255) | (pcm[i + 1] << 8));
+            energy += s * s;
+        }
+        return energy >= pcm.length / 2 * Math.pow(32768 * 0.003, 2);
+    }
+
     int classify(byte[] pcm) {
-        if (pcm.length != WINDOW_BYTES) throw new IllegalArgumentException("Expected one audio window");
+        return classify(pcm, 0);
+    }
+
+    int finishWindow(byte[] pcm, int early) {
+        if (early == 0) return classify(pcm);
+        int tail = classify(Arrays.copyOfRange(pcm, HALF_BYTES, WINDOW_BYTES), early);
+        if (tail != early) return tail;
+        return classify(pcm, early);
+    }
+
+    private int classify(byte[] pcm, int expected) {
+        boolean probe = pcm.length == HALF_BYTES;
+        if (!probe && pcm.length != WINDOW_BYTES) throw new IllegalArgumentException("Expected one audio window");
+        if ((probe && count == 0) || !audible(pcm)) return 0;
         ByteBuffer bytes = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN);
-        float[] samples = new float[WINDOW_BYTES / 2];
+        float[] samples = new float[pcm.length / 2];
         for (int i = 0; i < samples.length; i++) samples[i] = bytes.getShort() / 32768f;
-        if (dot(samples, samples) < samples.length * 0.003 * 0.003) return 0;
         OnlineStream stream = extractor.createStream();
         float[] voice;
         try {
@@ -38,19 +60,24 @@ final class ZoomClassifier implements AutoCloseable {
         } finally {
             stream.release();
         }
-        double best = -2;
+        double best = -2, next = -2;
         int match = 0;
         for (int i = 0; i < count; i++) {
             double score = dot(profiles[i], voice);
             if (score > best) {
+                next = best;
                 best = score;
                 match = i;
-            }
+            } else if (score > next) next = score;
         }
-        if (best < 0.28 && count < profiles.length) {
+        if (best < 0.28) {
+            if (probe || expected != 0 || count == profiles.length) return 0;
             profiles[count++] = voice;
             return count;
         }
+        if (best - next < 0.12) return 0;
+        if (probe) return (expected == match + 1 ? best > 0.32 : best >= 0.50) ? match + 1 : 0;
+        if (expected != 0 && match + 1 != expected) return 0;
         if (best > 0.32) {
             float[] profile = profiles[match];
             for (int i = 0; i < voice.length; i++) profile[i] = 0.8f * profile[i] + 0.2f * voice[i];

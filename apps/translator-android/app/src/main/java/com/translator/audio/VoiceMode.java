@@ -1,13 +1,8 @@
 package com.translator.audio;
 
-import android.content.Context;
-
-import java.io.IOException;
-
 enum VoiceMode {
     NATIVE("native", R.string.voice_native),
-    GEMINI("gemini", R.string.voice_gemini),
-    DEVICE("device", R.string.voice_device);
+    GEMINI("gemini", R.string.voice_gemini);
 
     final String wire;
     final int label;
@@ -17,14 +12,10 @@ enum VoiceMode {
         this.label = label;
     }
 
-    VoiceClone createVoice(Context context, BrokerClient broker, String session, String language) throws IOException {
+    VoiceClone createVoice(BrokerClient broker, String session) {
         return switch (this) {
             case NATIVE -> null;
             case GEMINI -> new VoiceClone(broker, session);
-            case DEVICE -> {
-                DeviceVoiceFiles files = new DeviceVoiceFiles(context);
-                yield new VoiceClone(new DeviceVoice(files.folder, files.reference, language));
-            }
         };
     }
 }

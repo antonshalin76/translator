@@ -68,7 +68,7 @@ export async function createPlayer(key, { list = sources, record = capture, gemi
           const source = (await list()).find(s => s.id === command.source);
           if (!source || socket.readyState !== WebSocket.OPEN) return fail();
           room = new Room(command.target, (target, emit) => translate(key, target, emit, geminiUrl), send);
-          stop = record(source, (id, pcm) => room.audio(id, pcm), fail);
+          stop = record(source, (id, pcm, early) => room.audio(id, pcm, early), fail, () => room.prepare());
           clearTimeout(timer);
           send({ type: 'listening' });
         } catch { fail(); }

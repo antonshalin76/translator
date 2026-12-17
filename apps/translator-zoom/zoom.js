@@ -6,6 +6,7 @@ import sherpa from 'sherpa-onnx-node';
 
 const run = promisify(execFile);
 export const WINDOW = 48 * 512 * 2;
+const HALF = WINDOW / 2;
 
 async function list(type) {
   const { stdout } = await run('pactl', ['-f', 'json', 'list', type], {
@@ -29,21 +30,18 @@ export async function sources() {
 }
 
 // Never substitute a whole output device or the default microphone for a lost stream.
-export function capture(source, receive, fail) {
-  const worker = new Worker(new URL(import.meta.url));
+export function capture(source, receive, fail, prepare) {
+  const windows = voiceWindows(receive, lost, prepare);
   const child = spawn('parec', ['--monitor-stream=' + source.index, '--device=' + source.monitor,
     '--raw', '--format=s16le', '--channels=1', '--rate=16000', '--latency-msec=60'],
   { stdio: ['ignore', 'pipe', 'ignore'] });
   let closed = false;
-  let timer, active, waiting, buffer = Buffer.alloc(0);
+  let timer;
   function close() {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
-    active = waiting = undefined;
-    buffer = Buffer.alloc(0);
-    // Forcing termination during a native ONNX call can abort the Node process.
-    worker.postMessage(null);
+    windows.close();
     child.kill();
   }
   function lost() {
@@ -58,40 +56,79 @@ export function capture(source, receive, fail) {
     } catch { lost(); }
   }
   child.on('error', lost).on('exit', lost);
-  worker.on('error', lost).on('exit', lost);
-  worker.on('message', id => {
-    if (closed) return;
-    try {
-      receive(id, active);
-      if (closed) return;
-      active = waiting;
-      waiting = undefined;
-      if (active) worker.postMessage(active);
-    } catch { lost(); }
-  });
-  child.stdout.on('data', chunk => {
-    if (closed) return;
-    buffer = Buffer.concat([buffer, chunk]);
-    while (!closed && buffer.length >= WINDOW) {
-      const pcm = buffer.subarray(0, WINDOW);
-      buffer = buffer.subarray(WINDOW);
-      // Keep only the latest waiting window during CPU overload.
-      if (active) waiting = pcm;
-      else {
-        active = pcm;
-        worker.postMessage(active);
-      }
-    }
-  });
+  child.stdout.on('data', windows.write);
   timer = setTimeout(check, 1500);
   return close;
 }
 
+export function voiceWindows(receive, fail, prepare) {
+  const worker = new Worker(new URL(import.meta.url));
+  let closed = false, active = false, enrolled = false, early = 0;
+  let buffer = Buffer.alloc(0);
+  function close() {
+    if (closed) return;
+    closed = true;
+    buffer = Buffer.alloc(0);
+    // Forcing termination during a native ONNX call can abort the Node process.
+    worker.postMessage(null);
+  }
+  function lost() {
+    if (closed) return;
+    close();
+    fail();
+  }
+  function drain() {
+    if (closed || active) return;
+    // Earlier silent windows must finish before their end events can cancel preparation.
+    if (prepare && audible(buffer.subarray(0, WINDOW))) {
+      prepare();
+      prepare = undefined;
+    }
+    const size = early === undefined ? HALF : WINDOW;
+    if (buffer.length < size) return;
+    active = true;
+    worker.postMessage(buffer.subarray(0, size));
+  }
+  worker.on('error', lost).on('exit', lost);
+  worker.on('message', id => {
+    if (closed) return;
+    try {
+      if (early === undefined) {
+        early = id;
+        if (id) receive(id, buffer.subarray(0, HALF), true);
+      } else {
+        // Keep the original window boundaries even after an early match.
+        const pcm = buffer.subarray(early ? HALF : 0, WINDOW);
+        buffer = buffer.subarray(WINDOW);
+        receive(id, pcm);
+        if (id) enrolled = true;
+        early = enrolled ? undefined : 0;
+      }
+      active = false;
+      drain();
+    } catch { lost(); }
+  });
+  function write(chunk) {
+    if (closed) return;
+    buffer = Buffer.concat([buffer, chunk]);
+    // Keep the active pair and two latest complete windows under overload.
+    const count = Math.floor(buffer.length / WINDOW);
+    if (count > 3) buffer = Buffer.concat([
+      buffer.subarray(0, WINDOW), buffer.subarray((count - 2) * WINDOW),
+    ]);
+    drain();
+  }
+  return { write, close };
+}
+
 if (!isMainThread) {
   const classify = classifier();
+  let early = 0;
   parentPort.on('message', pcm => {
-    if (pcm === null) parentPort.close();
-    else parentPort.postMessage(classify(Buffer.from(pcm)));
+    if (pcm === null) return parentPort.close();
+    const id = classify(Buffer.from(pcm), { early });
+    early = pcm.length === HALF ? id : 0;
+    parentPort.postMessage(id);
   });
 }
 
@@ -101,6 +138,13 @@ function unit(vector) {
   return vector.map(x => x / norm);
 }
 
+function audible(pcm) {
+  const samples = Math.floor(pcm.length / 2);
+  let energy = 0;
+  for (let i = 0; i < samples; i++) energy += pcm.readInt16LE(i * 2) ** 2;
+  return samples > 0 && energy >= samples * (32768 * 0.003) ** 2;
+}
+
 // Keep thresholds and window size in sync with Android ZoomClassifier.
 export function classifier() {
   const extractor = new sherpa.SpeakerEmbeddingExtractor({
@@ -108,23 +152,30 @@ export function classifier() {
     numThreads: 2, provider: 'cpu', debug: false,
   });
   const profiles = [];
-  return pcm => {
-    if (pcm.length !== WINDOW) throw new Error('Expected one audio window');
-    const samples = new Float32Array(WINDOW / 2);
-    let energy = 0;
-    for (let i = 0; i < samples.length; i++) {
-      samples[i] = pcm.readInt16LE(i * 2) / 32768;
-      energy += samples[i] ** 2;
+  return function classify(pcm, { early = 0, continuation = 0 } = {}) {
+    const probe = pcm.length === HALF;
+    if (!probe && pcm.length !== WINDOW) throw new Error('Expected one audio window');
+    if (early && !probe) {
+      // A clear mid-window switch must not update either speaker with mixed speech.
+      const tail = classify(pcm.subarray(HALF), { continuation: early });
+      if (tail !== early) return tail;
     }
-    if (energy < samples.length * 0.003 ** 2) return 0;
+    if ((probe && !profiles.length) || !audible(pcm)) return 0;
+    const samples = new Float32Array(pcm.length / 2);
+    for (let i = 0; i < samples.length; i++) samples[i] = pcm.readInt16LE(i * 2) / 32768;
     const stream = extractor.createStream();
     stream.acceptWaveform({ samples, sampleRate: 16000 });
     stream.inputFinished();
     const voice = unit(extractor.compute(stream, false));
     const scores = profiles.map(p => p.reduce((sum, x, i) => sum + x * voice[i], 0));
     const best = Math.max(...scores);
-    if (best < 0.28 && profiles.length < 3) return profiles.push(voice);
+    if (best < 0.28) return !probe && !early && profiles.length < 3 ? profiles.push(voice) : 0;
     const match = scores.indexOf(best);
+    if (early && early !== match + 1) return 0;
+    if (scores.some((score, i) => i !== match && best - score < 0.12)) return 0;
+    // A continuation must independently clear the profile update threshold and
+    // still match the full window. A speaker change needs a fresh strong match.
+    if (probe) return (continuation === match + 1 ? best > 0.32 : best >= 0.50) ? match + 1 : 0;
     if (best > 0.32) profiles[match] = unit(profiles[match].map((x, i) => 0.8 * x + 0.2 * voice[i]));
     return match + 1;
   };

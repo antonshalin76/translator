@@ -8,6 +8,19 @@ The broker allows a burst of four credentials for the microphone and three
 incoming Zoom voices. It replenishes one permit every ten seconds across
 all signed-in devices. Google provider quotas still apply.
 
+Update the broker before updating Android. The incoming `speaker` token
+constrains Live Translate to Kore. The `native` microphone token leaves voice
+replication to the model. Older clients can still use their previous modes.
+
+For a saved Gemini voice, `POST /v1/voice` defaults to WAV. An exact
+`Accept: application/vnd.translator.pcm` requests streamed mono PCM16LE
+at 24 kHz. Each frame has a four-byte big-endian byte count followed by
+at most 65,536 bytes of whole samples. The broker caps decoded audio at
+1.5 MiB per request and the streamed provider JSON at 3 MiB to accommodate
+repeated packet headers. Only a zero count after audio
+indicates success. Treat an early disconnect as failure and avoid replaying
+the phrase. Keep proxy response buffering off for this route.
+
 ## Configuration
 
 - `GOOGLE_WEB_CLIENT_ID` must be the Web OAuth client ID used by Android.
@@ -18,7 +31,6 @@ all signed-in devices. Google provider quotas still apply.
 - Keep the API key in the `gemini-api-key` systemd credential.
 - Configure the optional `gemini-voice-id` credential for Gemini voice cloning.
   This mode sends the translated phrase to Gemini TTS with the configured voice.
-  Device synthesis keeps the sample and the synthesized waveform on Android.
 
 The `deploy/` samples use systemd and Caddy. The environment files, key, and
 voice ID belong under `/etc/translator-token-broker`. Put the credential files

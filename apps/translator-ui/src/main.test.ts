@@ -530,6 +530,18 @@ describe("DOM control stability across status polls", () => {
     expect([mic.value, speaker.value]).toEqual(["en", "ru"]);
   });
 
+  test("a suspended direction is visible independently and recovers in place", async () => {
+    currentSnapshot = makeSnapshot({ translation_running: true });
+    currentSnapshot.directions![0]!.last_error_code = "direction_unavailable";
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    expect(getDirectionPanel(rootEl, 0).textContent).toContain("Сбой канала");
+    expect(getDirectionPanel(rootEl, 1).textContent).not.toContain("Сбой канала");
+    delete currentSnapshot.directions![0]!.last_error_code;
+    intervalCallback?.();
+    await flushAsync();
+    expect(getDirectionPanel(rootEl, 0).textContent).not.toContain("Сбой канала");
+  });
+
   test("2s polls with identical snapshot keep language dropdowns and sliders attached", async () => {
     stopApp = await startApp(rootEl as unknown as HTMLElement);
     await flushAsync();

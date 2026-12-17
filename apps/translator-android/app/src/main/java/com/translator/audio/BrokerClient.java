@@ -67,11 +67,17 @@ final class BrokerClient {
         };
     }
 
+    static final String SPEAKER = "speaker";
+
     PendingMint mint(String session, String language, boolean echo, VoiceMode voiceMode, Result result) {
+        return mint(session, language, echo, voiceMode.wire, result);
+    }
+
+    PendingMint mint(String session, String language, boolean echo, String voiceMode, Result result) {
         JSONObject body = json("targetLanguageCode", language);
         try {
             body.put("echoTargetLanguage", echo);
-            body.put("voiceMode", voiceMode.wire);
+            body.put("voiceMode", voiceMode);
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -116,7 +122,8 @@ final class BrokerClient {
     }
 
     Call voiceCall(String session, String text) {
-        Call call = http.newCall(request("POST", "v1/voice", session, json("text", text)));
+        Call call = http.newCall(request("POST", "v1/voice", session, json("text", text))
+                .newBuilder().header("Accept", VoicePcm.TYPE).build());
         call.timeout().timeout(32, TimeUnit.SECONDS);
         return call;
     }
