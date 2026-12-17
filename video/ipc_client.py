@@ -8,7 +8,6 @@ from pathlib import Path
 import socket
 import struct
 import threading
-import time
 
 import numpy as np
 

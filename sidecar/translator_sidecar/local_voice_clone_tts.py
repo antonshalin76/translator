@@ -196,9 +196,6 @@ class LocalTtsWorkerClient:
         desired = self._current_key(model_id)
         return desired is not None and self._worker_key == desired
 
-    def has_failed(self) -> bool:
-        return self._failed_error is not None
-
     def last_error(self) -> LocalTtsError | None:
         return self._failed_error
 

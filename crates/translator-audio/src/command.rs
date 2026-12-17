@@ -42,7 +42,6 @@ impl CommandResult {
         &self.stdout
     }
 
-    #[allow(dead_code)]
     pub fn stderr(&self) -> &[u8] {
         &self.stderr
     }
