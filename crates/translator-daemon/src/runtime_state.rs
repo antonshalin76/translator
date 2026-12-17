@@ -1077,9 +1077,19 @@ impl RuntimeStore {
     }
 
     pub fn set_translation_running(&self, running: bool) {
+        self.update_translation_running(running, &[]);
+    }
+
+    pub(crate) fn update_translation_running(&self, running: bool, suspended: &[AudioDirection]) {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.translation_running = running;
-        if !running {
+        if running {
+            for direction in &mut snapshot.directions {
+                if direction.enabled && suspended.contains(&direction.direction_id) {
+                    direction.last_error_code = Some("direction_unavailable".to_owned());
+                }
+            }
+        } else {
             for direction in &mut snapshot.directions {
                 direction.source_language = None;
                 direction.last_error_code = None;

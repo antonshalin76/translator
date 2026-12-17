@@ -35,6 +35,7 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
     private final BlockingQueue<Boolean> tracks = new LinkedBlockingQueue<>();
     private final BlockingQueue<byte[]> frames = new LinkedBlockingQueue<>(40);
     private final BlockingQueue<int[]> receivers = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Boolean> idle = new LinkedBlockingQueue<>();
     private WebCallMicrophone microphone;
     private WebView web;
 
@@ -430,6 +431,9 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
         assertTrue("Receiver IDs " + first + " and " + second, first > 0 && second > 0 && first != second);
         receiverFor(420, first);
         receiverFor(1050, second);
+        evaluate("translatorMicrophone.postMessage('receiver-idle:0'); translatorMicrophone.postMessage('receiver-idle:1')");
+        assertEquals(Boolean.TRUE, idle.poll(2, TimeUnit.SECONDS));
+        assertNull(idle.poll(100, TimeUnit.MILLISECONDS));
         android.os.Bundle result = new android.os.Bundle();
         result.putInt("track420", first);
         result.putInt("track1050", second);
@@ -518,6 +522,10 @@ public final class WebCallMicrophoneTest implements WebCallMicrophone.Controls {
 
     @Override public void onReceiverAudio(int id, byte[] pcm) {
         receivers.offer(new int[]{id, frequency(pcm)});
+    }
+
+    @Override public void onReceiverIdle() {
+        idle.offer(true);
     }
 
     @Override public void onReceiverLimit() {

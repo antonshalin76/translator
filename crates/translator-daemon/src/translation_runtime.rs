@@ -364,9 +364,9 @@ impl DuplexRunner for ProcessDuplexRunner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum RunLifecycleState {
-    Starting,
+    Starting(Vec<AudioDirection>),
     Running,
     Ended,
 }
@@ -380,7 +380,7 @@ struct RunLifecycle {
 impl RunLifecycle {
     fn new(store: Option<RuntimeStore>) -> Self {
         Self {
-            state: Arc::new(Mutex::new(RunLifecycleState::Starting)),
+            state: Arc::new(Mutex::new(RunLifecycleState::Starting(Vec::new()))),
             store,
         }
     }
@@ -391,18 +391,32 @@ impl RunLifecycle {
         stopped: bool,
     ) -> Result<(), DuplexRuntimeError> {
         let mut state = self.state.lock().expect("run lifecycle mutex poisoned");
-        if *state != RunLifecycleState::Starting {
+        let RunLifecycleState::Starting(suspended) = &*state else {
             return Err(DuplexRuntimeError::StartFailed);
-        }
+        };
         if stopped || reply.is_err() {
             *state = RunLifecycleState::Ended;
             return Err(reply.err().unwrap_or(DuplexRuntimeError::StartFailed));
         }
-        *state = RunLifecycleState::Running;
         if let Some(store) = self.store.as_ref() {
-            store.set_translation_running(true);
+            store.update_translation_running(true, suspended);
         }
+        *state = RunLifecycleState::Running;
         Ok(())
+    }
+
+    fn suspend(&self, direction: AudioDirection) {
+        let mut state = self.state.lock().expect("run lifecycle mutex poisoned");
+        match &mut *state {
+            // Each parked slot stays closed until a reconfiguration after start.
+            RunLifecycleState::Starting(suspended) => suspended.push(direction),
+            RunLifecycleState::Running => {
+                if let Some(store) = &self.store {
+                    store.set_direction_error(direction, Some("direction_unavailable"));
+                }
+            }
+            RunLifecycleState::Ended => {}
+        }
     }
 
     fn finish(&self) {
@@ -1147,14 +1161,12 @@ async fn sidecar_healthy(
 
 fn suspend_direction(
     direction: AudioDirection,
-    store: Option<&RuntimeStore>,
+    lifecycle: &RunLifecycle,
     observer: &dyn DuplexRuntimeObserver,
     already_reported: bool,
 ) {
     tracing::error!(event = "direction_unavailable", ?direction);
-    if let Some(store) = store {
-        store.set_direction_error(direction, Some("direction_unavailable"));
-    }
+    lifecycle.suspend(direction);
     if !already_reported {
         observer.observe(DuplexRuntimeEvent::ProviderError {
             direction,
@@ -1525,7 +1537,7 @@ async fn run_process_duplex(
                 if unavailable {
                     suspend_direction(
                         failed_dir,
-                        store.as_ref(),
+                        lifecycle,
                         observer.as_ref(),
                         matches!(joined, Ok(DirectionExit::Unavailable)),
                     );
@@ -1535,7 +1547,7 @@ async fn run_process_duplex(
                         continue;
                     }
                     let Some(attempt) = register_fault_restart(local_restarts) else {
-                        suspend_direction(failed_dir, store.as_ref(), observer.as_ref(), false);
+                        suspend_direction(failed_dir, lifecycle, observer.as_ref(), false);
                         continue;
                     };
                     tracing::warn!(event = "direction_fault_restart", direction = ?failed_dir, %attempt);
@@ -3509,10 +3521,56 @@ done"#,
     }
 
     #[test]
+    fn suspended_direction_survives_either_start_order_until_stop() {
+        for id in [AudioDirection::Microphone, AudioDirection::Speaker] {
+            for early in [true, false] {
+                let store = RuntimeStore::default();
+                store
+                    .set_direction(crate::DirectionPatch {
+                        direction_id: AudioDirection::Microphone,
+                        enabled: Some(true),
+                        target_language: None,
+                        echo_target_language: None,
+                        voice_clone_enabled: None,
+                        voice_clone_tts_model: None,
+                    })
+                    .unwrap();
+                let lifecycle = RunLifecycle::new(Some(store.clone()));
+                let suspend =
+                    || suspend_direction(id, &lifecycle, &NoopDuplexRuntimeObserver, true);
+                let clear = || {
+                    store
+                        .snapshot()
+                        .directions
+                        .iter()
+                        .all(|d| d.last_error_code.is_none())
+                };
+                if early {
+                    suspend();
+                    assert!(clear());
+                }
+                lifecycle.accept_start(Ok(()), false).unwrap();
+                if !early {
+                    suspend();
+                }
+                for d in store.snapshot().directions {
+                    assert_eq!(
+                        d.last_error_code.as_deref(),
+                        (id == d.direction_id).then_some("direction_unavailable")
+                    );
+                }
+                lifecycle.finish();
+                assert!(clear());
+            }
+        }
+    }
+
+    #[test]
     fn run_lifecycle_rejects_late_ack_and_clears_once() {
         let store = RuntimeStore::default();
         let (sender, receiver) = std_mpsc::sync_channel(1);
         let aborted = RunLifecycle::new(Some(store.clone()));
+        aborted.suspend(AudioDirection::Speaker);
         let timeout = receiver
             .recv_timeout(Duration::ZERO)
             .unwrap_or(Err(DuplexRuntimeError::StartFailed));
@@ -3534,6 +3592,8 @@ done"#,
 
         let running = RunLifecycle::new(Some(store.clone()));
         running.accept_start(Ok(()), false).unwrap();
+        aborted.suspend(AudioDirection::Speaker);
+        assert!(store.snapshot().directions[1].last_error_code.is_none());
         assert!(store.snapshot().translation_running);
         {
             let _drop_guard = RunLifecycleDrop(running.clone());

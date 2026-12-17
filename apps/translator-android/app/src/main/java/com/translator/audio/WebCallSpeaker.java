@@ -150,6 +150,10 @@ final class WebCallSpeaker {
         zoom.receiver(id, pcm);
     }
 
+    void receiverIdle() {
+        if (listening && mode == Mode.RECEIVERS) lastFrame = SystemClock.elapsedRealtime();
+    }
+
     void accept(byte[] pcm) {
         if (!listening || mode == Mode.RECEIVERS) return;
         lastFrame = SystemClock.elapsedRealtime();

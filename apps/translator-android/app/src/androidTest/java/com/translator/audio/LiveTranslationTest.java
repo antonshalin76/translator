@@ -433,6 +433,42 @@ public final class LiveTranslationTest {
     }
 
     @Test
+    public void zoomWaitsForPreviousSilenceBeforePreparingTheFirstVoice() throws Exception {
+        var changes = new java.util.concurrent.atomic.AtomicInteger();
+        ZoomVoices zoom = new ZoomVoices(activity, new BrokerClient(endpoint.resolve("/"), client),
+                client, endpoint, "fixture", "ru", () -> 0, changes::incrementAndGet, results::add);
+        server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/first\"}"));
+        acceptWebSocket();
+        try {
+            instrumentation.runOnMainSync(() -> {
+                byte[] frame = new byte[LiveTranslation.REMOTE_FRAME_BYTES];
+                for (int i = 0; i < ZoomClassifier.WINDOW_BYTES; i += frame.length) zoom.accept(frame);
+                java.util.Arrays.fill(frame, (byte) 16);
+                zoom.accept(frame);
+                assertEquals(0, changes.get()); // The previous result is still queued on main.
+            });
+            assertNotNull(connections.poll(8, TimeUnit.SECONDS));
+            assertEquals(2, server.getRequestCount()); // One token and one websocket.
+            assertTrue(request().has("setup"));
+            assertTrue(results.isEmpty());
+        } finally {
+            instrumentation.runOnMainSync(zoom::close);
+        }
+    }
+
+    @Test
+    public void speculativeTimeoutLeavesClassifiedStartupAvailable() {
+        ZoomVoices zoom = new ZoomVoices(activity, new BrokerClient(endpoint.resolve("/"), client),
+                client, endpoint, "fixture", "ru", () -> 0, () -> {}, results::add);
+        try {
+            instrumentation.runOnMainSync(() -> zoom.new Voice(1).onClosed(R.string.error_timeout));
+            assertTrue(results.isEmpty());
+        } finally {
+            instrumentation.runOnMainSync(zoom::close);
+        }
+    }
+
+    @Test
     public void zoomRoutesSeparateWindowsAndEndsEachTurn() throws Exception {
         BrokerClient broker = new BrokerClient(endpoint.resolve("/"), client);
         ZoomVoices zoom = new ZoomVoices(activity, broker, client, endpoint, "fixture", "ru",

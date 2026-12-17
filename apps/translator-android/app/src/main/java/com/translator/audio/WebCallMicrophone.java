@@ -34,6 +34,7 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
         void onRemoteTrack(boolean present);
         void onRemoteAudio(byte[] pcm);
         void onReceiverAudio(int id, byte[] pcm);
+        void onReceiverIdle();
         void onReceiverLimit();
         void onRemoteError();
     }
@@ -127,6 +128,10 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
             return;
         }
         if (port != reply || command == null) {
+            return;
+        }
+        if (receiving && byReceiver && command.equals("receiver-idle:" + receiverEpoch)) {
+            controls.onReceiverIdle();
             return;
         }
         if (receiving && byReceiver && command.equals("receiver-limit:" + receiverEpoch)) {

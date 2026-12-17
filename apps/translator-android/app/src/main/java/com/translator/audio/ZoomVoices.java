@@ -93,11 +93,9 @@ final class ZoomVoices {
     void accept(byte[] frame) {
         if (closed || frame.length != LiveTranslation.REMOTE_FRAME_BYTES) return;
         if (used == 0) current = new Window(new byte[ZoomClassifier.WINDOW_BYTES], SystemClock.elapsedRealtime());
-        if (!prepared && voices[0] == null && ZoomClassifier.audible(frame)) {
-            // Overlap the first handshake with enrollment. No PCM until classification.
-            prepared = true;
-            voices[0] = new Voice(1);
-            voices[0].authorize();
+        if (!prepared && !enrolled && !current.audible && ZoomClassifier.audible(frame)) {
+            current.audible = true;
+            if (!classifying) prepare(current);
         }
         System.arraycopy(frame, 0, current.pcm, used, frame.length);
         used += frame.length;
@@ -110,6 +108,14 @@ final class ZoomVoices {
         if (classifying) waiting = current;
         else classify(current, false);
         current = null;
+    }
+
+    // Route older windows first: their silence must not cancel the next speaker's handshake.
+    private void prepare(Window window) {
+        if (window == null || !window.audible || prepared || enrolled || voices[0] != null) return;
+        prepared = true;
+        voices[0] = new Voice(1);
+        voices[0].authorize();
     }
 
     private void classify(Window window, boolean probe) {
@@ -136,7 +142,9 @@ final class ZoomVoices {
                                 new Window(Arrays.copyOfRange(input, ZoomClassifier.HALF_BYTES, input.length),
                                         window.capturedAt + WINDOW_MS / 2));
                     }
-                    if (!closed && waiting != null) {
+                    if (closed) return;
+                    prepare(waiting != null ? waiting : current);
+                    if (waiting != null) {
                         classify(waiting, false);
                         waiting = null;
                     }
@@ -203,6 +211,7 @@ final class ZoomVoices {
         final byte[] pcm;
         final long capturedAt;
         int early;
+        boolean audible;
         boolean end;
 
         Window(byte[] pcm, long capturedAt) {
@@ -373,7 +382,8 @@ final class ZoomVoices {
 
         @Override public void onClosed(int message) {
             if (stopped) return;
-            if (source != 0 && !retried && (message == R.string.error_connection || message == R.string.error_timeout)) {
+            boolean transientFailure = message == R.string.error_connection || message == R.string.error_timeout;
+            if (source != 0 && !retried && transientFailure) {
                 // Transfer only unsent PCM. Retire this listener before minting a new token.
                 Voice replacement = new Voice(id, source);
                 replacement.retried = true;
@@ -388,7 +398,7 @@ final class ZoomVoices {
                 return;
             }
             stop();
-            if (source == 0 && !enrolled && message == R.string.error_connection) {
+            if (source == 0 && !enrolled && transientFailure) {
                 // Discard a failed speculative socket. The first classified window owns normal startup.
                 voices[id - 1] = null;
                 changed.run();

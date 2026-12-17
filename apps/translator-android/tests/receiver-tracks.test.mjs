@@ -8,8 +8,9 @@ const script = readFileSync(new URL("../app/src/main/assets/call-microphone.js",
 
 function call(mode) {
     let now = 0, tick;
-    const processors = [], sent = [], samples = [];
+    const processors = [], sent = [], samples = [], idle = [];
     const port = {postMessage: data => {
+        if (typeof data === "string" && data.startsWith("receiver-idle:")) return idle.push(data);
         if (typeof data === "string") sent.push(data);
         else {
             const header = new DataView(data);
@@ -41,8 +42,8 @@ function call(mode) {
         navigator: {mediaDevices: {enumerateDevices() {}}},
         performance: {now: () => now},
         setInterval(fn, ms, active) {
-            tick = async () => {
-                now += ms;
+            tick = async (elapsed = ms) => {
+                now += elapsed;
                 fn(active);
                 await new Promise(setImmediate);
             };
@@ -71,7 +72,7 @@ function call(mode) {
     const emit = (i, value = 0) => processors[i].onaudioprocess({
         inputBuffer: {getChannelData: () => new Float32Array(512).fill(value)}
     });
-    return {receivers, processors, command, tick, sent, emit, samples};
+    return {receivers, processors, command, tick, sent, emit, samples, idle, advance: ms => { now += ms; }};
 }
 
 test("a stalled receiver ends once and resumes with fresh credit while its sibling continues", async () => {
@@ -150,10 +151,71 @@ test("a counter advance before retirement cannot reopen a silent tap", async () 
     assert.equal(samples.at(-1), 3277);
 });
 
+test("waiting taps keep the bridge alive without minting or masking a stalled call", async () => {
+    for (const resume of [true, false]) {
+        const {receivers: [, b], tick, sent, emit, samples, idle} = call("receivers:7:0");
+        emit(0); emit(1);
+        for (let i = 0; i < 8; i++) { b.packets++; await tick(); }
+        const before = idle.length;
+        await tick(); await tick(); // B stops rendering, A has already retired.
+        assert.equal(idle.length, before + 2);
+        b.track.dispatchEvent(new Event("ended"));
+        assert.deepEqual(sent, [[1032, 1], [1032, 2], [8, 1], [8, 2]]);
+        await tick(); await tick();
+        assert.equal(idle.length, before + 4);
+        assert.equal(sent.length, 4);
+        if (resume) {
+            emit(0, 0.1);
+            await tick();
+            assert.deepEqual(sent.slice(4), [[1032, 3]]);
+            assert.equal(idle.length, before + 4);
+            assert.equal(idle.at(-1), "receiver-idle:7");
+            assert.equal(samples.at(-1), 3277);
+        } else {
+            for (let i = 0; i < 5; i++) await tick();
+            assert.equal(sent.at(-1), "remote-error");
+        }
+        const count = sent.length + idle.length;
+        await tick();
+        assert.equal(sent.length + idle.length, count);
+    }
+});
+
+test("live packet counters cannot extend the grace beyond 12 seconds from the last PCM send", async () => {
+    const {receivers: [, b], tick, idle, emit, advance, command} = call("receivers:7:0");
+    emit(0); emit(1);
+    for (let i = 0; i < 9; i++) { b.packets++; await tick(); }
+    command("listen-next:7:2");
+    advance(500);
+    emit(1);
+    b.packets++;
+    await tick(1500);
+    const start = idle.length;
+    for (let i = 0; i < 5; i++) { b.packets++; await tick(); }
+    assert.equal(idle.length, start + 5);
+    const count = idle.length;
+    b.packets++;
+    await tick(); // 13.5 s since last PCM, only 12 s since the next stats poll.
+    assert.equal(idle.length, count);
+});
+
+test("a new retirement gets its own grace when the previous tap resumed between ticks", async () => {
+    const {receivers: [a, b], tick, idle, emit} = call("receivers:7:0");
+    emit(0); emit(1);
+    for (let i = 0; i < 8; i++) { b.packets++; await tick(); }
+    for (let i = 0; i < 5; i++) await tick();
+    a.packets++;
+    await tick(); // A resumes via getStats, B is still at the 12 s cutoff.
+    const count = idle.length;
+    await tick(); // B retires before the next PCM callback.
+    assert.equal(idle.length, count + 1);
+});
+
 test("mixed mode keeps one processor while any receiver is active", async () => {
-    const {receivers: [, b], processors, tick, sent} = call("listen:0");
+    const {receivers: [, b], processors, tick, sent, idle} = call("listen:0");
     for (let i = 0; i < 10; i++) { b.packets++; await tick(); }
     assert.deepEqual(sent, []);
+    assert.deepEqual(idle, []);
     assert.equal(processors.length, 1);
     assert.equal(typeof processors[0].onaudioprocess, "function");
 });

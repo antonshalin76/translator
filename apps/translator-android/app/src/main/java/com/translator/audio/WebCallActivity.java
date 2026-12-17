@@ -230,6 +230,10 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
         if (visible) speaker.receiver(id, pcm);
     }
 
+    @Override public void onReceiverIdle() {
+        if (visible) speaker.receiverIdle();
+    }
+
     @Override public void onReceiverLimit() {
         speaker.disable(R.string.web_call_tracks_limit);
     }
