@@ -6,7 +6,7 @@ import {runInNewContext} from "node:vm";
 
 const script = readFileSync(new URL("../app/src/main/assets/call-microphone.js", import.meta.url), "utf8");
 
-function call(mode) {
+function call(mode, count = 2) {
     let now = 0, tick;
     const processors = [], sent = [], samples = [], idle = [];
     const port = {postMessage: data => {
@@ -28,7 +28,7 @@ function call(mode) {
         clone() { return new Track(); }
         stop() { this.readyState = "ended"; }
     }
-    const receivers = [1, 2].map(() => ({
+    const receivers = Array.from({length: count}, () => ({
         track: new Track(), packets: 10,
         async getStats() { return [{type: "inbound-rtp", packetsReceived: this.packets}]; }
     }));
@@ -157,6 +157,7 @@ test("waiting taps keep the bridge alive without minting or masking a stalled ca
         emit(0); emit(1);
         for (let i = 0; i < 8; i++) { b.packets++; await tick(); }
         const before = idle.length;
+        emit(0); // A still renders silence but sends no PCM while retired.
         await tick(); await tick(); // B stops rendering, A has already retired.
         assert.equal(idle.length, before + 2);
         b.track.dispatchEvent(new Event("ended"));
@@ -181,7 +182,7 @@ test("waiting taps keep the bridge alive without minting or masking a stalled ca
     }
 });
 
-test("live packet counters cannot extend the grace beyond 12 seconds from the last PCM send", async () => {
+test("live packet counters cannot extend the grace beyond 12 seconds from the last render", async () => {
     const {receivers: [, b], tick, idle, emit, advance, command} = call("receivers:7:0");
     emit(0); emit(1);
     for (let i = 0; i < 9; i++) { b.packets++; await tick(); }
@@ -199,16 +200,43 @@ test("live packet counters cannot extend the grace beyond 12 seconds from the la
     assert.equal(idle.length, count);
 });
 
-test("a new retirement gets its own grace when the previous tap resumed between ticks", async () => {
-    const {receivers: [a, b], tick, idle, emit} = call("receivers:7:0");
-    emit(0); emit(1);
-    for (let i = 0; i < 8; i++) { b.packets++; await tick(); }
-    for (let i = 0; i < 5; i++) await tick();
-    a.packets++;
-    await tick(); // A resumes via getStats, B is still at the 12 s cutoff.
-    const count = idle.length;
-    await tick(); // B retires before the next PCM callback.
-    assert.equal(idle.length, count + 1);
+test("silent rendering bridges a change of waiting tap on the same or adjacent poll", async () => {
+    for (const samePoll of [true, false]) {
+        const {receivers: [a, b, c], tick, idle, emit} = call("receivers:7:0", 3);
+        emit(0); emit(1); emit(2);
+        for (let i = 1; i <= 14; i++) {
+            if (i <= 8) b.packets++;
+            if (!samePoll && i === 14) a.packets++;
+            c.packets++;
+            emit(0);
+            await tick();
+        }
+        c.track.dispatchEvent(new Event("ended"));
+        if (samePoll) a.packets++;
+        const count = idle.length;
+        await tick(); // B retires before the next PCM callback.
+        assert.equal(idle.length, count + 1);
+    }
+});
+
+test("only a rendering WebView can renew the bridge across alternating RTP retirements", async () => {
+    for (const render of [true, false]) {
+        const {receivers, tick, idle, emit, command} = call("receivers:7:0");
+        emit(0); emit(1);
+        for (let i = 0; i < 8; i++) {
+            receivers[1].packets++;
+            await tick();
+            command("listen-next:7:2");
+            emit(1);
+        }
+        const start = idle.length;
+        for (let i = 1; i <= 52; i++) {
+            if (i % 6 === 0) receivers[i % 12 ? 0 : 1].packets++;
+            if (render) { emit(0); emit(1); }
+            await tick();
+        }
+        assert.equal(idle.length - start, render ? 52 : 6);
+    }
 });
 
 test("mixed mode keeps one processor while any receiver is active", async () => {

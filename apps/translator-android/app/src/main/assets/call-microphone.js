@@ -73,7 +73,6 @@
         if (!tap.pending && tap.queue.length) {
             tap.pending = true;
             port.postMessage(tap.queue.shift());
-            if (speaker.idleSince !== undefined) speaker.idleSince = performance.now();
         }
     }
 
@@ -94,9 +93,11 @@
             syncPlayers();
             const samples = event.inputBuffer.getChannelData(0);
             if (epoch) {
+                // A parked tap still renders silence. RTP statistics alone cannot prove that.
+                active.lastRender = performance.now();
                 // A short reply can start and finish between two getStats polls.
                 if (samples.some(sample => Math.abs(sample) >= 1 / 32768)) {
-                    owner.lastPacket = active.lastPacket = performance.now();
+                    owner.lastPacket = active.lastPacket = active.lastRender;
                     if (tap.waiting) owner.checking = null;
                     tap.waiting = false;
                 } else if (tap.waiting) return;
@@ -211,21 +212,16 @@
     // A stalled graph can keep rendering zeros. RTP also distinguishes live silence from a stall.
     function checkReceivers(active) {
         if (speaker !== active) return;
-        const now = performance.now();
-        const cutoff = now - 12000;
+        const cutoff = performance.now() - 12000;
         if (active.lastPacket < cutoff) return remoteError();
-        let wasWaiting = false, waiting = false;
+        let waiting = false;
         for (const entry of receivers.values()) {
-            if (entry.tap?.waiting) wasWaiting = true;
             if (entry.tap && !entry.tap.waiting && entry.lastPacket < cutoff) retire(entry);
             if (entry.tap?.waiting) waiting = true;
             if (!entry.checking) checkPackets(active, entry);
         }
-        // A retired tap suppresses silent PCM. Stats alone cannot keep a broken renderer alive.
-        if (active.epoch && waiting) {
-            if (!wasWaiting) active.idleSince = now;
-            if (active.idleSince >= cutoff) port.postMessage("receiver-idle:" + active.epoch);
-        } else active.idleSince = undefined;
+        if (active.epoch && waiting && active.lastRender >= cutoff)
+            port.postMessage("receiver-idle:" + active.epoch);
     }
 
     async function checkPackets(active, entry) {
