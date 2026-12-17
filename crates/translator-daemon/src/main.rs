@@ -29,7 +29,6 @@ use translator_daemon::{
 
 const SPEAKER_ORIGINAL_LOOPBACK: &str = "loopback-speaker-original";
 const MICROPHONE_ORIGINAL_LOOPBACK: &str = "loopback-microphone-original";
-const ORIGINAL_LOOPBACK_LATENCY_MS: u16 = 64;
 
 struct LifecycleProtected<T> {
     stopping: AtomicBool,
@@ -649,22 +648,21 @@ fn original_loopback_requests(snapshot: &RuntimeSnapshot) -> Vec<OriginalLoopbac
 }
 
 fn original_loopback_load_args(request: &OriginalLoopbackRequest) -> Vec<String> {
+    // Keep the quantum PipeWire requested for 64 ms, without its extra delay
+    // buffer, which can produce a full-scale transient when bypass resumes.
+    let properties = format!(
+        "'media.name={} translator.owner=true node.latency=1024/48000'",
+        request.media_name
+    );
     vec![
         "load-module".to_owned(),
         "module-loopback".to_owned(),
         format!("source={}", request.source),
         format!("sink={}", request.sink),
-        format!("latency_msec={ORIGINAL_LOOPBACK_LATENCY_MS}"),
         "source_dont_move=true".to_owned(),
         "sink_dont_move=true".to_owned(),
-        format!(
-            "source_output_properties=media.name={} translator.owner=true",
-            request.media_name
-        ),
-        format!(
-            "sink_input_properties=media.name={} translator.owner=true",
-            request.media_name
-        ),
+        format!("source_output_properties={properties}"),
+        format!("sink_input_properties={properties}"),
     ]
 }
 
@@ -2173,17 +2171,18 @@ mod tests {
         assert_eq!(args[1], "module-loopback");
         assert!(args.contains(&format!("source={REMOTE_IN_SINK}.monitor")));
         assert!(args.contains(&"sink=alsa_output.headphones".to_owned()));
-        assert!(args.contains(&"latency_msec=64".to_owned()));
-        assert!(args.contains(
-            &"source_output_properties=media.name=loopback-speaker-original translator.owner=true"
-                .to_owned()
-        ));
-        assert!(
-            args.contains(
-                &"sink_input_properties=media.name=loopback-speaker-original translator.owner=true"
-                    .to_owned()
-            )
-        );
+        for media_name in [SPEAKER_ORIGINAL_LOOPBACK, MICROPHONE_ORIGINAL_LOOPBACK] {
+            let args = original_loopback_load_args(&OriginalLoopbackRequest {
+                media_name,
+                ..request.clone()
+            });
+            assert!(!args.iter().any(|arg| arg.starts_with("latency_msec=")));
+            for key in ["source_output_properties", "sink_input_properties"] {
+                assert!(args.contains(&format!(
+                    "{key}='media.name={media_name} translator.owner=true node.latency=1024/48000'"
+                )));
+            }
+        }
     }
 
     #[test]
