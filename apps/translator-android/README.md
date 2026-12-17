@@ -4,6 +4,13 @@ Sign in with your Google account, choose a target language, and start speaking.
 The status shows the last spoken language Gemini detected for that stream.
 In a translated call, microphone and incoming audio have separate indicators.
 Incoming participants share one indicator when their audio is mixed.
+
+For [Zoom voices](../translator-zoom/README.md), open a Zoom call inside Translator,
+turn on **Hear** and check the voice matching option. Up to three anonymous
+voices get independent Gemini sessions, each with a language and delay indicator.
+The incoming target and levels apply to all three. This adds buffering and
+may confuse overlapping speech. Get consent before sending audio to Gemini.
+
 The app translates its own microphone input and plays the result on the device.
 Use headphones to reduce feedback. You can change the target language and
 outgoing voice during translation.
@@ -130,8 +137,11 @@ Chinese, Japanese, and Korean. Render time depends on the device.
 
 Use a full JDK 17, Android SDK Platform 36, Android NDK 27.1.12297006, and CMake
 3.22.1. The app targets 64-bit Android 8.0 or later and contains native ARM64 and
-x86-64 code. The build fetches a pinned open-source Qwen3-TTS engine. Model weights
-are installed separately from the APK.
+x86-64 code. The build fetches a pinned open-source Qwen3-TTS engine. Qwen weights
+are installed separately from the APK. For Zoom the Gradle build runs
+`scripts/translator-zoom-assets` with Bash, curl and sha256sum, and packages
+the pinned WeSpeaker model and sherpa-onnx library. Speech examples are only
+included in the test APK.
 
 Register an Android OAuth client for `com.translator.audio` and the signing
 certificate's SHA-1. Create a Web OAuth client in the same Google Cloud project.

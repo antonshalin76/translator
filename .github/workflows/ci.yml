@@ -136,6 +136,20 @@ jobs:
         working-directory: apps/translator-ui
         run: bun run build
 
+  zoom:
+    name: Zoom participant translation
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/translator-zoom
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+
   contract-docs:
     name: Contract and desktop docs
     runs-on: ubuntu-latest

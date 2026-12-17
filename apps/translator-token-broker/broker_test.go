@@ -304,6 +304,29 @@ func TestNonceOnlyIssuesOnceBeforeExpiry(t *testing.T) {
 	}
 }
 
+func TestLiveTokenBurstForMicrophoneAndThreeVoices(t *testing.T) {
+	now := time.Unix(1000, 0)
+	b := newBroker(owner{}, nil, func(context.Context, liveTokenRequest, time.Time) (string, error) {
+		return "auth_tokens/fake", nil
+	}, func() time.Time { return now })
+	b.challenges["nonce"] = pendingChallenge{expires: now.Add(challengeTTL)}
+	session, _ := b.createSession("nonce")
+	h := b.handler()
+	mint := func(status int) {
+		t.Helper()
+		requireStatus(t, do(h, "POST", "/v1/live-token", session, `{"targetLanguageCode":"ru"}`), status)
+	}
+	for range 4 {
+		mint(http.StatusOK)
+	}
+	mint(http.StatusTooManyRequests)
+	now = now.Add(9 * time.Second)
+	mint(http.StatusTooManyRequests)
+	now = now.Add(time.Second)
+	mint(http.StatusOK)
+	mint(http.StatusTooManyRequests)
+}
+
 func TestMintRateBudget(t *testing.T) {
 	property := func(delays []uint8) bool {
 		if len(delays) > 64 {
@@ -330,7 +353,7 @@ func TestMintRateBudget(t *testing.T) {
 			default:
 				return false
 			}
-			if issued != accepted || issued > 2+int(now.Sub(base)/(10*time.Second)) {
+			if issued != accepted || issued > 4+int(now.Sub(base)/(10*time.Second)) {
 				return false
 			}
 		}

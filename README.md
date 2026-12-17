@@ -4,6 +4,8 @@ Linux desktop service for full-duplex speech-to-speech translation in live calls
 
 An [audio-only Android app](apps/translator-android/README.md) also supports live translation of speech picked up by the phone's microphone.
 
+The experimental [Zoom voices mode](apps/translator-zoom/README.md) distinguishes up to three voices locally on Linux and Android. Each voice uses a separate translation session. Overlapping speech may be assigned to the wrong voice.
+
 ## How It Works
 
 Translator translates both directions concurrently via Google Gemini Live Translate (`gemini-4-live-translate` through `google-genai>=3.6.1`, `v1beta`):

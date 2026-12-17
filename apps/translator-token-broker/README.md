@@ -4,6 +4,9 @@ The Android app authenticates with Google Credential Manager. This service
 validates the signed ID token, one-time challenge, and configured owner. It
 returns a revocable device login and mints a constrained, single-use Gemini
 Live Translate credential when the user starts audio translation.
+The broker allows a burst of four credentials for the microphone and three
+incoming Zoom voices. It replenishes one permit every ten seconds across
+all signed-in devices. Google provider quotas still apply.
 
 ## Configuration
 

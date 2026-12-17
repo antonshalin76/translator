@@ -91,7 +91,8 @@ func newBroker(owner owner, verify func(context.Context, string) (identity, erro
 	issueToken func(context.Context, liveTokenRequest, time.Time) (string, error), now func() time.Time) *broker {
 	return &broker{
 		owner: owner, verify: verify, issueToken: issueToken, now: now,
-		mintRate:    rate.NewLimiter(rate.Every(10*time.Second), 2),
+		// A Zoom call can start the microphone and three incoming voices together.
+		mintRate:    rate.NewLimiter(rate.Every(10*time.Second), 4),
 		voiceRate:   rate.NewLimiter(rate.Every(3*time.Second), 3),
 		voiceSlots:  make(chan struct{}, 2),
 		challenges:  make(map[string]pendingChallenge),

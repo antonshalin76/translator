@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Translator · Zoom</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/player.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand"><strong>Translator</strong><span>Zoom</span></div>
+      <button type="button" id="locale">RU</button>
+    </header>
+
+    <div class="intro">
+      <h1 data-label="title">Individual voices</h1>
+      <details open>
+        <summary data-label="help">Audio and privacy</summary>
+        <p class="notice" data-label="notice"></p>
+        <p data-label="instructions"></p>
+      </details>
+      <div id="setup">
+        <label class="language"><span data-label="playback">Playback</span><select id="streams"></select></label>
+        <label class="language"><span data-label="target">Translate into</span><select id="target"></select></label>
+        <button type="button" id="refresh" data-label="refresh">Refresh</button>
+      </div>
+      <button type="button" id="connect" data-label="connect" disabled>Start</button>
+      <button type="button" id="resume" data-label="resume" hidden>Audio paused · Resume</button>
+      <p id="status" role="status"></p>
+    </div>
+
+    <section id="people"></section>
+  </main>
+
+  <template id="person">
+    <article>
+      <div class="identity">
+        <bdi class="name"></bdi>
+        <small class="source"></small>
+      </div>
+      <label class="toggle">
+        <input type="checkbox">
+        <span data-label="translate">Translate</span>
+      </label>
+      <label class="language">
+        <span data-label="target">Translate into</span>
+        <select></select>
+      </label>
+      <label class="volume">
+        <span data-label="original">Original</span>
+        <input type="range" class="original" min="0" max="100" value="0">
+        <span class="level" aria-hidden="true">0%</span>
+      </label>
+      <label class="volume">
+        <span data-label="translation">Translation</span>
+        <input type="range" class="translation" min="0" max="100" value="95">
+        <span class="level" aria-hidden="true">95%</span>
+      </label>
+      <small class="state" role="status"></small>
+    </article>
+  </template>
+</body>
+</html>

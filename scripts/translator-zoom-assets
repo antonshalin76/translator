@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../apps/translator-zoom"
+base=https://github.com/k2-fsa/sherpa-onnx/releases/download
+fetch() {
+    local file="$1" hash="$2" tag="${3:-speaker-recongition-models}"
+    if [[ -f "$file" ]] && echo "$hash  $file" | sha256sum --check --status; then return; fi
+    mkdir -p "$(dirname "$file")"
+    tmp=$(mktemp "$file.XXXXXX")
+    trap 'rm -- "$tmp"' EXIT
+    curl --fail --silent --show-error --location --retry 2 "$base/$tag/${file##*/}" -o "$tmp"
+    echo "$hash  $tmp" | sha256sum --check
+    mv -- "$tmp" "$file"
+    trap - EXIT
+}
+mkdir -p .model-cache
+cd .model-cache
+fetch model/wespeaker_en_voxceleb_resnet34_LM.onnx ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b
+for option in "$@"; do
+    case "$option" in
+        --android) fetch lib/sherpa-onnx-static-link-onnxruntime-2.0.4.aar 0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087 v2.0.4 ;;
+        --test)
+            fetch samples/fangjun-sr-1.wav 33c24061180224d2350143ee19e3af031446995c676bd25996325d34bb20a4d5
+            fetch samples/fangjun-test-sr-1.wav 9175e523081bf6a630ce72a55b05f92148eaafaf58cbbbe743686cd81c50848e
+            fetch samples/leijun-sr-1.wav 160a3d9bf5dd5038da8191b4430e1f3f751461613ae9489401b6b35a61b488ad
+            fetch samples/leijun-test-sr-1.wav 36cda04ee4d10e38095de73b77c99e8e7c54347232967a9cde4cf54f7d496bab
+            fetch samples/liudehua-sr-1.wav f39ebb7357d537009a9b7e59a6c9c0199f2204fcffb3c2d9d829a6961813eca1
+            fetch samples/liudehua-test-sr-1.wav a855706ad8e8253e341e3f65892c66d7dfb4bdc83675bcf38b863f2f8d167553
+            ;;
+        *) echo 'Usage: translator-zoom-assets [--android] [--test]' >&2; exit 2 ;;
+    esac
+done

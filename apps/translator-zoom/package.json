@@ -1,0 +1,16 @@
+{
+  "name": "translator-zoom",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.5.0" },
+  "scripts": {
+    "prestart": "../../scripts/translator-zoom-assets",
+    "start": "node server.js",
+    "pretest": "../../scripts/translator-zoom-assets --test",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "sherpa-onnx-node": "2.0.4",
+    "ws": "8.23.3"
+  }
+}

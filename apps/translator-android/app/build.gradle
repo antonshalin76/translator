@@ -6,6 +6,18 @@ def brokerUrl = providers.environmentVariable('TRANSLATOR_BROKER_URL').orElse(''
 def googleClientId = providers.environmentVariable('TRANSLATOR_GOOGLE_WEB_CLIENT_ID').orElse('')
 def qwenSource = providers.environmentVariable('TRANSLATOR_QWEN_SOURCE')
 def systemSdk = providers.environmentVariable('TRANSLATOR_ANDROID_SYSTEM_JAR')
+def zoomAssets = file('../../translator-zoom/.model-cache')
+def prepareZoom = tasks.register('prepareZoom', Exec) {
+    commandLine '../../../scripts/translator-zoom-assets', '--android'
+}
+def prepareZoomTests = tasks.register('prepareZoomTests', Exec) {
+    dependsOn prepareZoom
+    commandLine '../../../scripts/translator-zoom-assets', '--test'
+}
+tasks.configureEach {
+    if (name == 'preBuild') dependsOn prepareZoom
+    if (name.endsWith('AndroidTestAssets')) dependsOn prepareZoomTests
+}
 
 android {
     namespace 'com.translator.audio'
@@ -41,6 +53,9 @@ android {
     }
 
     sourceSets.main.assets.srcDir 'src/main/cpp/licenses'
+    sourceSets.main.assets.srcDir new File(zoomAssets, 'model')
+    sourceSets.androidTest.assets.srcDir new File(zoomAssets, 'samples')
+    androidResources { noCompress += 'onnx' }
     if (systemSdk.isPresent()) {
         flavorDimensions 'audioRouting'
         productFlavors {
@@ -87,6 +102,7 @@ if (systemSdk.isPresent()) {
 }
 
 dependencies {
+    implementation files(new File(zoomAssets, 'lib/sherpa-onnx-static-link-onnxruntime-2.0.4.aar')).builtBy(prepareZoom)
     implementation 'androidx.webkit:webkit:1.14.0'
     implementation 'androidx.credentials:credentials:1.5.0'
     implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'

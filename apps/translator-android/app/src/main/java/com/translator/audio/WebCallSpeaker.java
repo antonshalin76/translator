@@ -18,11 +18,13 @@ final class WebCallSpeaker {
     private boolean available;
     private boolean enabled;
     private boolean listening;
+    private boolean separateVoices;
     private String language;
     private int original;
     private volatile int translation;
     private BrokerClient.PendingMint request;
     private LiveTranslation live;
+    private ZoomVoices zoom;
     private long lastFrame;
 
     WebCallSpeaker(Context context, WebCallMicrophone bridge, IntConsumer status, Runnable languageChanged) {
@@ -36,27 +38,37 @@ final class WebCallSpeaker {
         return enabled;
     }
 
-    String sourceLanguage() {
-        return live == null ? "" : live.sourceLanguage();
+    String formatStatus(Context ui, int message) {
+        String incoming = ui.getString(R.string.web_call_in_status, ui.getString(message));
+        if (zoom != null) return zoom.formatStatus(ui, incoming);
+        return LiveTranslation.formatStatus(ui, incoming, live == null ? "" : live.sourceLanguage());
     }
 
     void setLevels(int original, int translation) {
-        if (this.original == original && this.translation == translation) return;
+        boolean originalChanged = this.original != original;
         this.original = original;
         this.translation = translation;
-        if (listening) bridge.listen(original);
+        if (listening && originalChanged) bridge.listen(original);
     }
 
     void remoteTrack(boolean present) {
         available = present;
         if (!present) disable(0);
-        else if (enabled && live == null) start();
+        else if (enabled && live == null && zoom == null) start();
     }
 
-    void enable(String target) {
-        if (enabled && target.equals(language)) return;
+    void setTarget(String target) {
+        if (enabled) enable(target, separateVoices);
+    }
+
+    void enable(String target, boolean distinguishVoices) {
+        boolean useZoom = distinguishVoices && bridge.site == CallSite.ZOOM;
+        if (enabled && useZoom == separateVoices && target.equals(language)) return;
+        if (enabled && useZoom != separateVoices) stop();
         cancelMint();
+        closeZoom();
         language = target;
+        separateVoices = useZoom;
         enabled = true;
         if (available) start();
         else status.accept(R.string.web_call_waiting);
@@ -70,11 +82,19 @@ final class WebCallSpeaker {
     }
 
     private void start() {
-        if (request != null) return;
+        if (request != null || zoom != null) return;
         BrokerClient broker = BrokerClient.configured();
         String session = new SavedBrokerSession(context).load();
         if (broker == null || session == null) {
             disable(R.string.error_sign_in_again);
+            return;
+        }
+        if (separateVoices) {
+            zoom = new ZoomVoices(context, broker, LiveTranslation.HTTP, LiveTranslation.ENDPOINT,
+                    session, language, () -> translation, languageChanged,
+                    this::disable);
+            openCapture();
+            status.accept(R.string.web_call_zoom_listening);
             return;
         }
         status.accept(R.string.status_authorizing);
@@ -95,12 +115,7 @@ final class WebCallSpeaker {
 
                 @Override public void onStatus(int message) {
                     if (live != stream || message == R.string.status_stopping) return;
-                    if (message == R.string.status_listening && !listening) {
-                        listening = true;
-                        lastFrame = SystemClock.elapsedRealtime();
-                        main.postDelayed(watchdog, 3000);
-                        bridge.listen(original);
-                    }
+                    if (message == R.string.status_listening) openCapture();
                     status.accept(message);
                 }
 
@@ -120,10 +135,19 @@ final class WebCallSpeaker {
         });
     }
 
-    void accept(byte[] pcm) {
-        if (!listening || live == null) return;
+    private void openCapture() {
+        if (listening) return;
+        listening = true;
         lastFrame = SystemClock.elapsedRealtime();
-        live.submitRemoteAudio(pcm);
+        main.postDelayed(watchdog, 3000);
+        bridge.listen(original);
+    }
+
+    void accept(byte[] pcm) {
+        if (!listening) return;
+        lastFrame = SystemClock.elapsedRealtime();
+        if (zoom != null) zoom.accept(pcm);
+        else if (live != null) live.submitRemoteAudio(pcm);
     }
 
     private void checkFrames() {
@@ -138,11 +162,19 @@ final class WebCallSpeaker {
         }
     }
 
+    private void closeZoom() {
+        if (zoom != null) {
+            zoom.close();
+            zoom = null;
+        }
+    }
+
     private void stop() {
         main.removeCallbacks(watchdog);
         if (listening) bridge.listen(-1);
         listening = false;
         cancelMint();
+        closeZoom();
         if (live != null) {
             LiveTranslation previous = live;
             live = null;

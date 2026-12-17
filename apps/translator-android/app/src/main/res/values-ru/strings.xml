@@ -18,6 +18,11 @@
     <string name="web_call_in_confirm">Translator отправит речь собеседников в Gemini. Включайте перевод с их согласия. Чтобы избежать эха, используйте наушники.</string>
     <string name="web_call_in_start">Включить встречный перевод</string>
     <string name="web_call_in_status">Собеседник · %1$s</string>
+    <string name="web_call_zoom_opt_in">Различать до трёх голосов на устройстве. Для каждого голоса открывается отдельная сессия Gemini, возможны дополнительные расходы. Если говорят одновременно, приложение может перепутать голоса.</string>
+    <string name="web_call_zoom_listening">Распознаю отдельные голоса в Zoom</string>
+    <string name="web_call_zoom_error">Распознавание голосов остановлено. Включите встречный перевод снова.</string>
+    <string name="web_call_zoom_voice">Голос %1$d · %2$s</string>
+    <string name="web_call_zoom_latency">%1$s · %2$d мс</string>
     <string name="web_call_waiting">Ждём звуковую дорожку WebRTC</string>
     <string name="web_call_remote_error">Встречный перевод остановлен. Проверьте звук звонка и включите перевод снова.</string>
     <string name="web_call_sound">Звук</string>

@@ -18,6 +18,11 @@
     <string name="web_call_in_confirm">Translator will send other participants’ audio to Gemini. Get their consent before turning this on. Use headphones to prevent echo.</string>
     <string name="web_call_in_start">Translate incoming speech</string>
     <string name="web_call_in_status">Incoming · %1$s</string>
+    <string name="web_call_zoom_opt_in">Match up to 3 voices on this device. Each voice uses a separate Gemini session and may add charges. Overlapping speech may be assigned to the wrong voice.</string>
+    <string name="web_call_zoom_listening">Listening for separate Zoom voices</string>
+    <string name="web_call_zoom_error">Voice recognition stopped. Turn incoming translation on again to retry.</string>
+    <string name="web_call_zoom_voice">Voice %1$d · %2$s</string>
+    <string name="web_call_zoom_latency">%1$s · %2$d ms</string>
     <string name="web_call_waiting">Waiting for a WebRTC audio track</string>
     <string name="web_call_remote_error">Incoming translation stopped. Check the call audio and try again.</string>
     <string name="web_call_sound">Sound</string>

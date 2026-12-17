@@ -23,6 +23,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -170,22 +171,32 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
         microphone.setTarget(settings.mic.code(), settings.voice, settings.echo);
         microphone.setLevels(settings.mic.original, settings.mic.translation);
         speaker.setLevels(settings.speaker.original, settings.speaker.translation);
-        if (speaker.enabled()) speaker.enable(settings.speaker.code());
+        speaker.setTarget(settings.speaker.code());
     }
 
     private void confirmSpeaker() {
         if (!visible || !microphone.ready() || speakerPrompt != null) return;
-        speakerPrompt = new AlertDialog.Builder(ui)
+        CheckBox separate = microphone.site == CallSite.ZOOM ? new CheckBox(ui) : null;
+        AlertDialog.Builder dialog = new AlertDialog.Builder(ui)
                 .setTitle(ui.getString(R.string.web_call_in_desc, settings.speaker.language()))
                 .setMessage(R.string.web_call_in_confirm)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.web_call_in_start, (dialog, which) -> {
-                    if (visible && microphone.ready() && dialog == speakerPrompt)
-                        speaker.enable(settings.speaker.code());
+                .setPositiveButton(R.string.web_call_in_start, (confirmed, which) -> {
+                    if (visible && microphone.ready() && confirmed == speakerPrompt)
+                        speaker.enable(settings.speaker.code(), separate != null && separate.isChecked());
                 })
-                .setOnDismissListener(dialog -> {
-                    if (dialog == speakerPrompt) speakerPrompt = null;
-                }).show();
+                .setOnDismissListener(dismissed -> {
+                    if (dismissed == speakerPrompt) speakerPrompt = null;
+                });
+        if (separate != null) {
+            LinearLayout options = new LinearLayout(ui);
+            int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+            options.setPadding(pad, 0, pad, 0);
+            separate.setText(R.string.web_call_zoom_opt_in);
+            options.addView(separate, new LinearLayout.LayoutParams(-1, -2));
+            dialog.setView(options);
+        }
+        speakerPrompt = dialog.show();
     }
 
     @Override public void onRemoteTrack(boolean present) {
@@ -214,8 +225,7 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
             status.setText(LiveTranslation.formatStatus(ui, ui.getString(micMessage, microphone.site.title),
                     microphone.sourceLanguage()));
         if (speakerMessage != 0)
-            speakerStatus.setText(LiveTranslation.formatStatus(ui,
-                    ui.getString(R.string.web_call_in_status, ui.getString(speakerMessage)), speaker.sourceLanguage()));
+            speakerStatus.setText(speaker.formatStatus(ui, speakerMessage));
     }
 
     private void loadCall() {

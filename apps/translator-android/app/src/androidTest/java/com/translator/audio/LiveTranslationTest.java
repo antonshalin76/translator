@@ -193,6 +193,47 @@ public final class LiveTranslationTest {
     }
 
     @Test
+    public void zoomRoutesSeparateWindowsAndEndsEachTurn() throws Exception {
+        BrokerClient broker = new BrokerClient(endpoint.resolve("/"), client);
+        ZoomVoices zoom = new ZoomVoices(activity, broker, client, endpoint, "fixture", "ru",
+                () -> 0, () -> {}, results::add);
+        var peers = new java.util.ArrayList<WebSocket>();
+        try {
+            for (String voice : new String[]{"fangjun", "leijun", "liudehua"}) {
+                server.enqueue(new MockResponse().setBody("{\"token\":\"auth_tokens/" + voice + "\"}"));
+                acceptWebSocket();
+                byte[] pcm = ZoomClassifierTest.sample(instrumentation, voice + "-sr-1.wav");
+                instrumentation.runOnMainSync(() -> {
+                    int size = LiveTranslation.REMOTE_FRAME_BYTES;
+                    for (int i = 0; i < pcm.length; i += size) {
+                        zoom.accept(java.util.Arrays.copyOfRange(pcm, i, i + size));
+                    }
+                });
+                WebSocket peer = connections.poll(5, TimeUnit.SECONDS);
+                assertNotNull(peer);
+                peers.add(peer);
+                assertEquals("/v1/live-token", server.takeRequest().getPath());
+                assertEquals("Token auth_tokens/" + voice, server.takeRequest().getHeader("Authorization"));
+                assertEquals("ru", request().getJSONObject("setup").getJSONObject("generationConfig")
+                        .getJSONObject("translationConfig").getString("targetLanguageCode"));
+                assertTrue(peer.send("{\"setupComplete\":{}}"));
+                JSONObject audio = request().getJSONObject("realtimeInput").getJSONObject("audio");
+                assertArrayEquals(pcm, Base64.decode(audio.getString("data"), Base64.DEFAULT));
+                assertTrue(request().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"));
+            }
+            assertTrue(results.isEmpty());
+            assertTrue(peers.get(0).close(1011, "fixture stop"));
+            assertNull(results.poll(300, TimeUnit.MILLISECONDS));
+            assertTrue(peers.get(1).close(1011, "fixture stop"));
+            assertTrue(peers.get(2).close(1011, "fixture stop"));
+            assertNotNull(results.poll(5, TimeUnit.SECONDS));
+            assertTrue(results.isEmpty());
+        } finally {
+            instrumentation.runOnMainSync(zoom::close);
+        }
+    }
+
+    @Test
     public void duplexSessionsKeepLanguagesAndAudioSeparateWhenMicStops() throws Exception {
         acceptWebSocket();
         acceptWebSocket();

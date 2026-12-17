@@ -230,12 +230,31 @@ final class LiveTranslation {
     }
 
     void submitRemoteAudio(byte[] samples) {
-        if (!remoteInput || !remoteReady || stopping || samples.length != REMOTE_FRAME_BYTES) return;
+        if (remoteInput && remoteReady && !stopping && samples.length == REMOTE_FRAME_BYTES) {
+            sendRemoteSamples(samples);
+        }
+    }
+
+    boolean submitRemoteWindow(byte[] samples) {
+        if (samples.length != ZoomClassifier.WINDOW_BYTES) return false;
+        if (!remoteInput || !remoteReady || stopping || socket.queueSize() > MAX_UNSENT_BYTES) return false;
+        return sendRemoteSamples(samples);
+    }
+
+    void endRemoteSpeech() {
+        if (remoteInput && remoteReady && !stopping && !socket.send("{\"realtimeInput\":{\"audioStreamEnd\":true}}")) {
+            stop(R.string.error_connection);
+        }
+    }
+
+    private boolean sendRemoteSamples(byte[] samples) {
         try {
-            if (!sendFrame(socket, samples)) stop(R.string.error_connection);
+            if (sendFrame(socket, samples)) return true;
+            stop(R.string.error_connection);
         } catch (JSONException e) {
             stop(R.string.error_protocol);
         }
+        return false;
     }
 
     void setCallLevels(int original, int translation) {
