@@ -136,7 +136,7 @@ final class ZoomVoices {
         worker.shutdown();
     }
 
-    private static final class Window {
+    static final class Window {
         final byte[] pcm;
         final long capturedAt;
         boolean end;
@@ -147,11 +147,11 @@ final class ZoomVoices {
         }
     }
 
-    private final class Voice implements LiveTranslation.Listener {
+    final class Voice implements LiveTranslation.Listener {
         final int id;
         final ArrayDeque<Window> pending = new ArrayDeque<>();
         final Runnable drain = this::send;
-        final Runnable gap = this::finishTurn;
+        final Runnable gap = this::endSpeech;
         int status = R.string.status_authorizing;
         long startedSpeaking;
         long latency;
@@ -189,12 +189,20 @@ final class ZoomVoices {
 
         void offer(Window window) {
             if (stopped) return;
-            if (pending.size() == MAX_PENDING_WINDOWS) pending.removeFirst();
+            if (pending.size() == MAX_PENDING_WINDOWS) dropOldest();
+            if (stopped) return;
             pending.addLast(window);
+            main.removeCallbacks(gap);
+            main.postDelayed(gap, WINDOW_MS + GAP_MS);
             if (ready) send();
         }
 
+        private void dropOldest() {
+            if (pending.removeFirst().end) finishTurn();
+        }
+
         void endSpeech() {
+            main.removeCallbacks(gap);
             Window window = pending.peekLast();
             if (window != null) window.end = true;
             else finishTurn();
@@ -210,7 +218,7 @@ final class ZoomVoices {
                 return;
             }
             if (now - window.capturedAt > WINDOW_MS * (MAX_PENDING_WINDOWS + 1)) {
-                pending.removeFirst();
+                dropOldest();
                 if (!pending.isEmpty()) main.post(drain);
                 return;
             }
@@ -221,9 +229,7 @@ final class ZoomVoices {
             pending.removeFirst();
             if (!hasAudio) startedSpeaking = window.capturedAt;
             hasAudio = true;
-            main.removeCallbacks(gap);
             if (window.end) finishTurn();
-            else main.postDelayed(gap, WINDOW_MS + GAP_MS);
             nextSend = now + SEND_INTERVAL_MS;
             if (!pending.isEmpty()) main.postDelayed(drain, SEND_INTERVAL_MS);
         }
@@ -231,7 +237,6 @@ final class ZoomVoices {
         void finishTurn() {
             if (!hasAudio) return;
             hasAudio = false;
-            main.removeCallbacks(gap);
             live.endRemoteSpeech();
         }
 

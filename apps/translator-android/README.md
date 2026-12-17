@@ -105,8 +105,8 @@ voice automatically reconnects the microphone. Cloud cloning asks for
 confirmation. Prepare the local model and voice sample before switching to it.
 Account changes and recording or replacing a voice sample require an idle mic.
 
-The broker permits two immediate sessions and refills one slot every 10 seconds.
-If both have been used, Translator can wait twice for a slot. When changing
+The broker permits four immediate sessions and refills one slot every 10 seconds.
+If all four have been used, Translator can wait twice for a slot. When changing
 language or repeat, the current stream continues during that wait. Changing
 the source app or voice stops the previous stream immediately. A newer
 selection supersedes the previous one. Stop cancels pending changes.

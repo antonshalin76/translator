@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.view.View;
 import android.widget.Switch;
@@ -190,6 +191,56 @@ public final class LiveTranslationTest {
         });
         assertEquals(Integer.valueOf(0), results.poll(5, TimeUnit.SECONDS));
         assertNull(requests.poll(100, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void zoomQueuesTurnEndBehindBlockedAudioAndRetainsItOnDrop() throws Exception {
+        acceptWebSocket();
+        ZoomVoices zoom = new ZoomVoices(activity, new BrokerClient(endpoint.resolve("/"), client),
+                client, endpoint, "fixture", "ru", () -> 0, () -> {}, results::add);
+        ZoomVoices.Voice voice = zoom.new Voice(1);
+        byte[] pcm = new byte[ZoomClassifier.WINDOW_BYTES];
+        try {
+            instrumentation.runOnMainSync(() -> {
+                session = LiveTranslation.forCallSpeaker(voice, () -> 0);
+                voice.live = session;
+                session.start("auth_tokens/voice", "ru", false, client, endpoint, null);
+            });
+            WebSocket peer = connections.poll(5, TimeUnit.SECONDS);
+            assertNotNull(peer);
+            assertTrue(request().has("setup"));
+            assertTrue(peer.send("{\"setupComplete\":{}}"));
+            for (String mode : new String[]{"drain", "expire", "evict"}) {
+                instrumentation.runOnMainSync(() -> voice.offer(new ZoomVoices.Window(pcm, SystemClock.elapsedRealtime())));
+                assertTrue(request().getJSONObject("realtimeInput").has("audio"));
+                instrumentation.runOnMainSync(() -> {
+                    long now = SystemClock.elapsedRealtime();
+                    // Hold the drain until after the incoming speech timeout.
+                    voice.nextSend = now + 30000;
+                    voice.offer(new ZoomVoices.Window(pcm, mode.equals("expire") ? now - 10000 : now));
+                    voice.gap.run();
+                });
+                assertNull(requests.poll(150, TimeUnit.MILLISECONDS));
+                instrumentation.runOnMainSync(() -> {
+                    if (mode.equals("evict")) {
+                        for (int i = 0; i < 3; i++) {
+                            voice.offer(new ZoomVoices.Window(pcm, SystemClock.elapsedRealtime()));
+                        }
+                    } else {
+                        voice.nextSend = 0;
+                        voice.send();
+                    }
+                });
+                if (mode.equals("drain")) assertTrue(request().getJSONObject("realtimeInput").has("audio"));
+                assertTrue(request().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"));
+            }
+            assertTrue(results.isEmpty());
+        } finally {
+            instrumentation.runOnMainSync(() -> {
+                voice.stop();
+                zoom.close();
+            });
+        }
     }
 
     @Test
