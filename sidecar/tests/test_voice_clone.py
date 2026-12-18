@@ -188,6 +188,55 @@ class _FakeLiveSession:
         await self._keep_open_event.wait()
 
 
+def test_cloud_clone_waits_for_slow_live_deltas_but_flushes_the_sentence() -> None:
+    async def run() -> None:
+        done = asyncio.Event()
+        pending: asyncio.Queue[str] = asyncio.Queue()
+
+        class Live(_FakeLiveSession):
+            async def receive(self) -> AsyncIterator[Any]:
+                while True:
+                    text = await pending.get()
+                    yield SimpleNamespace(server_content=SimpleNamespace(
+                        output_transcription=SimpleNamespace(text=text, finished=False)
+                    ))
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            yield Live([], keep_open_event=done)
+
+        calls: list[str] = []
+
+        async def synthesize(text, *args):
+            calls.append(text)
+            done.set()
+            yield bytes(GEMINI_OUTPUT_FRAME_BYTES)
+
+        async def publish(batch, commit):
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "test-key", "VOICE_ID": "voice_synthetic_test_id"},
+            session_factory=connect, tts_stream_factory=synthesize,
+        )
+        request = _open_request()
+        await provider.open_session(request, publish)
+        try:
+            pending.put_nowait("I")
+            await asyncio.sleep(1.20)
+            pending.put_nowait(" agree.")
+            await asyncio.wait_for(done.wait(), timeout=1)
+            assert calls == ["I agree."]
+        finally:
+            await provider.close_session(CloseProviderSession(
+                session_id=request.session_id, reason=CloseRequestReason.USER_STOP,
+            ))
+            await provider.wait_publications(request.session_id)
+
+    asyncio.run(run())
+
+
 def test_voice_clone_cascade_missing_voice_id_fails_closed() -> None:
     async def run() -> None:
         provider = GeminiLiveProvider(

@@ -56,6 +56,15 @@ public final class VoiceCloneQueueTest {
     }
 
     @Test
+    public void separatesPartialWordsFromDifferentTransports() throws Exception {
+        assertDrained((voice, errors) -> {
+            send(voice, "red", false, errors);
+            voice.finishTransport();
+            send(voice, "fox", true, errors);
+        }, Collections.singletonList("red fox"));
+    }
+
+    @Test
     public void preservesWhitespaceThatFlushesOnItsOwn() throws Exception {
         assertDrained((voice, errors) -> {
             send(voice, "red", false, errors);
@@ -68,7 +77,7 @@ public final class VoiceCloneQueueTest {
 
     private static void awaitIdleFlush() throws InterruptedException {
         CountDownLatch flushed = new CountDownLatch(1);
-        new Handler(Looper.getMainLooper()).postDelayed(flushed::countDown, 700);
+        new Handler(Looper.getMainLooper()).postDelayed(flushed::countDown, 1700);
         assertTrue(flushed.await(3, TimeUnit.SECONDS));
     }
 
@@ -96,7 +105,7 @@ public final class VoiceCloneQueueTest {
             server.setDispatcher(new Dispatcher() {
                 @Override
                 public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
-                    if (first.getAndSet(false) && !resume.await(5, TimeUnit.SECONDS)) {
+                    if (first.getAndSet(false) && !resume.await(8, TimeUnit.SECONDS)) {
                         return new MockResponse().setResponseCode(504);
                     }
                     return new MockResponse().setHeader("Content-Type", "audio/wav").setBody(new Buffer().write(wav));

@@ -1,0 +1,607 @@
+package com.translator.audio;
+
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.net.InetAddress;
+import java.net.ProtocolException;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.tls.HandshakeCertificates;
+import okhttp3.tls.HeldCertificate;
+import okio.ByteString;
+
+import static org.junit.Assert.*;
+
+public class LiveConnectionTest {
+    private static final String READY = "{\"setupComplete\":{}}";
+    private static final String AWAY = "{\"goAway\":{\"timeLeft\":\"5s\"}}";
+    private final MockWebServer server = new MockWebServer();
+    private final BlockingQueue<WebSocket> sockets = new LinkedBlockingQueue<>();
+    private final BlockingQueue<String> input = new LinkedBlockingQueue<>();
+    private final BlockingQueue<String> events = new LinkedBlockingQueue<>();
+    private final BlockingQueue<BrokerClient.Result> renewals = new LinkedBlockingQueue<>();
+    private final AtomicBoolean cancelled = new AtomicBoolean();
+    private LiveConnection live;
+    private WebSocket old;
+
+    @Before public void start() throws Exception {
+        HeldCertificate cert = new HeldCertificate.Builder().addSubjectAlternativeName("127.0.0.1").build();
+        HandshakeCertificates tls = new HandshakeCertificates.Builder().heldCertificate(cert).build();
+        HandshakeCertificates trust = new HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate()).build();
+        server.useHttps(tls.sslSocketFactory(), false);
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        OkHttpClient client = LiveTranslation.HTTP.newBuilder()
+                .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager()).build();
+        live = new LiveConnection(client, server.url("/live").newBuilder().host("127.0.0.1").build(),
+                "setup", "en", true, (language, echo, result) -> {
+                    events.add(language + ":" + echo);
+                    renewals.add(result);
+                    return () -> cancelled.set(true);
+                }, new LiveConnection.Listener() {
+                    public void ready() { events.add("ready"); }
+                    public void content(JSONObject content) { events.add(content.optString("label")); }
+                    public void failed(int error) { events.add("error:" + error); }
+                });
+        accept();
+        live.open("auth_tokens/one");
+        old = handshake("one");
+        assertTrue(old.send(READY));
+        assertEquals("ready", take(events));
+    }
+
+    @After public void stop() throws Exception {
+        if (live != null) live.close();
+        server.shutdown();
+    }
+
+    private void accept() {
+        server.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {
+            @Override public void onOpen(WebSocket socket, Response response) { sockets.add(socket); }
+            @Override public void onMessage(WebSocket socket, String message) { input.add(message); }
+        }));
+    }
+
+    private static <T> T take(BlockingQueue<T> q) throws InterruptedException {
+        T result = q.poll(5, TimeUnit.SECONDS);
+        assertNotNull(result);
+        return result;
+    }
+
+    private WebSocket handshake(String token) throws Exception {
+        WebSocket socket = take(sockets);
+        assertEquals("Token auth_tokens/" + token, server.takeRequest().getHeader("Authorization"));
+        assertEquals("setup", take(input));
+        return socket;
+    }
+
+    private BrokerClient.Result renewal() throws Exception {
+        assertEquals("en:true", take(events));
+        return take(renewals);
+    }
+
+    @Test public void warmHandoffKeepsOldAudioUntilSetupAndRejectsStaleEvents() throws Exception {
+        assertTrue(old.send(AWAY));
+        assertTrue(old.send(AWAY));
+        accept();
+        renewal().complete(null, 200, "auth_tokens/two");
+        WebSocket next = handshake("two");
+        assertTrue(live.send("first", true));
+        assertEquals("first", take(input));
+        assertTrue(next.send(READY));
+        assertNull(input.poll(250, TimeUnit.MILLISECONDS));
+        assertTrue(live.send("still speaking", true));
+        assertEquals("still speaking", take(input));
+        assertEquals(LiveConnection.END, take(input));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"tail\",\"outputTranscription\":{\"text\":\"part\"}}}"));
+        assertEquals("tail", take(events));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"interrupt\",\"interrupted\":true}}"));
+        assertEquals("interrupt", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"modelTurn\":{},\"label\":\"new\"}}"));
+        assertEquals("new", take(events));
+        assertTrue(live.send("second", true));
+        assertEquals("second", take(input));
+        assertNull(events.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void unexpectedCloseForwardsOnlyUnsentFramesAndTurnEndOnce() throws Exception {
+        assertTrue(live.send("sent", true));
+        assertEquals("sent", take(input));
+        assertTrue(old.close(1000, "ended"));
+        BrokerClient.Result refresh = renewal();
+        assertTrue(live.send("one", true));
+        assertTrue(live.send("two", true));
+        assertTrue(live.send(LiveConnection.END, false));
+        accept();
+        refresh.complete(null, 200, "auth_tokens/two");
+        WebSocket next = handshake("two");
+        assertTrue(next.send(READY));
+        assertEquals("one", take(input));
+        assertEquals("two", take(input));
+        assertEquals(LiveConnection.END, take(input));
+        assertNull(input.poll(200, TimeUnit.MILLISECONDS));
+        assertNull(events.poll());
+    }
+
+    @Test public void finishingOneZoomTurnDoesNotCancelAnotherOutstandingTurn() throws Exception {
+        for (String turn : new String[]{"one", "two"}) {
+            assertTrue(live.send(turn, true));
+            assertTrue(live.send(LiveConnection.END, false));
+            assertEquals(turn, take(input));
+            assertEquals(LiveConnection.END, take(input));
+        }
+        assertTrue(old.send(AWAY));
+        accept();
+        renewal().complete(null, 200, "auth_tokens/two");
+        WebSocket next = handshake("two");
+        assertTrue(next.send(READY));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"idle\",\"outputTranscription\":{}}}"));
+        assertEquals("idle", take(events));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"one\",\"turnComplete\":true}}"));
+        assertEquals("one", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"empty\",\"turnComplete\":true}}"));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"still idle\"}}"));
+        assertEquals("still idle", take(events));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"two\",\"modelTurn\":{}}}"));
+        assertEquals("two", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"three\",\"modelTurn\":{}}}"));
+        assertEquals("three", take(events));
+    }
+
+    @Test public void stopCancelsMintAndLateCompletionCannotReopen() throws Exception {
+        assertTrue(old.send(AWAY));
+        BrokerClient.Result result = renewal();
+        live.close();
+        assertTrue(cancelled.get());
+        result.complete(null, 200, "auth_tokens/late");
+        assertFalse(live.send("after stop", true));
+        assertNull(server.takeRequest(300, TimeUnit.MILLISECONDS));
+        assertNull(events.poll());
+    }
+
+    @Test public void quotaAfterLossDoesNotLoopOrReplayAudio() throws Exception {
+        assertTrue(old.close(1012, "restart"));
+        renewal().complete(null, 429, null);
+        assertEquals("error:" + R.string.error_broker_quota, take(events));
+        assertFalse(live.send("rejected", false));
+        assertNull(renewals.poll(300, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void unavailableUpgradeRetriesWhileTheOldSocketStillWorks() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(503));
+        assertTrue(old.send(AWAY));
+        renewal().complete(null, 200, "auth_tokens/unavailable");
+        assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
+        BrokerClient.Result warmRetry = renewal();
+        assertTrue(live.send("still active", true));
+        assertEquals("still active", take(input));
+
+        server.enqueue(new MockResponse().setResponseCode(503));
+        assertTrue(old.close(1000, "expired"));
+        warmRetry.complete(null, 200, "auth_tokens/recover");
+        assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
+        assertTrue(live.send("held", true));
+        accept();
+        renewal().complete(null, 200, "auth_tokens/restored");
+        WebSocket next = handshake("restored");
+        assertTrue(next.send(READY));
+        assertEquals("held", take(input));
+        assertNull(events.poll());
+    }
+
+    @Test public void refusedWarmRenewalCannotMintAgainOnClose() throws Exception {
+        assertTrue(old.send(AWAY));
+        renewal().complete(null, 429, null);
+        assertEquals("error:" + R.string.error_broker_quota, take(events));
+        assertEquals(R.string.error_broker_quota, live.sendError());
+        old.close(1000, "ended");
+        assertNull(renewals.poll(500, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void temporaryBrokerOutageAfterLossPreservesPendingSpeech() throws Exception {
+        assertTrue(old.close(1012, "restart"));
+        renewal().complete(null, BrokerClient.UNREACHABLE, null);
+        assertTrue(live.send("unsent", true));
+        accept();
+        renewal().complete(null, 200, "auth_tokens/two");
+        WebSocket next = handshake("two");
+        assertTrue(next.send(READY));
+        assertEquals("unsent", take(input));
+        assertNull(events.poll());
+    }
+
+    @Test public void ambiguousTokenPostIsNeverReplayed() throws Exception {
+        assertTrue(old.close(1012, "restart"));
+        renewal().complete(null, 0, null);
+        assertEquals("error:" + R.string.error_broker, take(events));
+        assertNull(renewals.poll(500, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void ambiguousWarmPostKeepsWorkingSocketWithoutAnotherMint() throws Exception {
+        assertTrue(old.send(AWAY));
+        renewal().complete(null, 502, null);
+        assertTrue(old.send(AWAY));
+        assertTrue(live.send("last turn", true));
+        assertEquals("last turn", take(input));
+        assertTrue(old.close(1000, "expired"));
+        assertEquals("error:" + R.string.error_broker, take(events));
+        assertNull(renewals.poll(750, TimeUnit.MILLISECONDS));
+    }
+
+    private WebSocket beginOverlap() throws Exception {
+        assertTrue(old.send(AWAY));
+        accept();
+        renewal().complete(null, 200, "auth_tokens/two");
+        WebSocket next = handshake("two");
+        assertTrue(next.send(READY));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"setup\"}}"));
+        assertEquals("setup", take(events));
+        return next;
+    }
+
+    @Test public void cancelledStagedTranscriptNeverReachesPlaybackOrFlushesOldSpeech() throws Exception {
+        WebSocket next = beginOverlap();
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"old\",\"modelTurn\":{}}}"));
+        assertEquals("old", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"cancelled\",\"outputTranscription\":{\"text\":\"wait\"}}}"));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"interrupt\",\"interrupted\":true}}"));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"after\"}}"));
+        assertEquals("after", take(events));
+        // The cancelled transcript's one-second hold must not retire the old socket.
+        assertNull(events.poll(1150, TimeUnit.MILLISECONDS));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"done\",\"turnComplete\":true}}"));
+        assertEquals("done", take(events));
+        assertNull(events.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void replacementPaddingDoesNotDisplaceSpeechOrTruncateItsTail() throws Exception {
+        WebSocket next = beginOverlap();
+        String padding = "{\"serverContent\":{\"label\":\"padding\",\"modelTurn\":{\"parts\":[{"
+                + "\"inlineData\":{\"mimeType\":\"audio/pcm\",\"data\":\"AAAAAAAA\"}}]}}}";
+        String speech = padding.replace("AAAAAAAA", "AD8APwA/").replace("padding", "speech");
+        assertTrue(old.send(speech));
+        assertEquals("speech", take(events));
+        for (int n = 0; n < 10; n++) assertTrue(next.send(padding));
+        assertTrue(next.send(speech.replace("speech", "next")));
+        for (int n = 0; n < 10; n++) assertTrue(next.send(padding));
+        assertTrue(next.send(padding.replace("\"modelTurn\"", "\"turnComplete\":true,\"modelTurn\"")
+                .replace("padding", "boundary")));
+        assertNull(events.poll(100, TimeUnit.MILLISECONDS));
+        assertTrue(old.send(padding));
+        assertTrue(old.send(speech.replace("speech", "tail")));
+        assertEquals("tail", take(events));
+        assertTrue(old.send(padding.replace("\"modelTurn\"", "\"turnComplete\":true,\"modelTurn\"")
+                .replace("padding", "done")));
+        assertEquals("done", take(events));
+        assertEquals("next", events.poll(500, TimeUnit.MILLISECONDS));
+        assertEquals("boundary", take(events));
+        assertNull(events.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void interruptionRetainsCompletedReplacementTurns() throws Exception {
+        WebSocket next = beginOverlap();
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"old\",\"modelTurn\":{}}}"));
+        assertEquals("old", take(events));
+        String text = "{\"serverContent\":{\"label\":\"kept\",\"outputTranscription\":{\"text\":\"Hi\"}}}";
+        assertTrue(next.send(text));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"boundary\",\"turnComplete\":true}}"));
+        assertTrue(next.send(text.replace("kept", "cancelled")));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"interrupt\",\"interrupted\":true}}"));
+        assertNull(events.poll(100, TimeUnit.MILLISECONDS));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"end\",\"turnComplete\":true}}"));
+        assertEquals("end", take(events));
+        assertEquals("kept", take(events));
+        assertEquals("boundary", take(events));
+        assertNull(events.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void transcriptFinalityDoesNotEndAudioOrPreventCancellation() throws Exception {
+        WebSocket next = beginOverlap();
+        String text = "{\"serverContent\":{\"label\":\"text\",\"outputTranscription\":{\"finished\":true}}}";
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"old\",\"modelTurn\":{}}}"));
+        assertEquals("old", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"partial\",\"modelTurn\":{}}}"));
+        assertTrue(next.send(text));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"generated\",\"generationComplete\":true}}"));
+        assertNull(events.poll(100, TimeUnit.MILLISECONDS));
+        assertTrue(old.send(text));
+        assertEquals("text", take(events));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"tail\",\"modelTurn\":{}}}"));
+        assertEquals("tail", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"interrupted\":true}}"));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"after\"}}"));
+        assertEquals("after", take(events));
+        assertNull(events.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void completedOldSpeechDoesNotDelayReplacementAfterInitialGrace() throws Exception {
+        WebSocket next = beginOverlap();
+        assertNull(events.poll(600, TimeUnit.MILLISECONDS));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"old\",\"modelTurn\":{}}}"));
+        assertEquals("old", take(events));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"done\",\"turnComplete\":true}}"));
+        assertEquals("done", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"next\",\"modelTurn\":{}}}"));
+        assertEquals("next", events.poll(500, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void lateOldReplyCanArriveAfterFirstNewFragment() throws Exception {
+        WebSocket next = beginOverlap();
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"new\",\"outputTranscription\":{\"text\":\"hi\"}}}"));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"pcm\",\"modelTurn\":{\"parts\":[{"
+                + "\"inlineData\":{\"mimeType\":\"audio/pcm\",\"data\":\"AD8APwA/\"}}]}}}"));
+        assertNull(events.poll(100, TimeUnit.MILLISECONDS));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"tail\",\"modelTurn\":{}}}"));
+        assertEquals("tail", take(events));
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"done\",\"turnComplete\":true}}"));
+        assertEquals("done", take(events));
+        assertEquals("new", take(events));
+        assertEquals("pcm", take(events));
+    }
+
+    @Test public void consecutiveHandoffsStageAtMostOneNewAudioPacketEach() throws Exception {
+        String speech = "{\"serverContent\":{\"label\":\"voice\",\"modelTurn\":{\"parts\":[{"
+                + "\"inlineData\":{\"mimeType\":\"audio/pcm\",\"data\":\"AD8APwA/\"}}]}}}";
+        for (String id : new String[]{"two", "three"}) {
+            assertTrue(old.send(AWAY));
+            accept();
+            renewal().complete(null, 200, "auth_tokens/" + id);
+            WebSocket next = handshake(id);
+            assertTrue(next.send(READY));
+            assertTrue(next.send("{\"serverContent\":{\"label\":\"ready\"}}"));
+            assertEquals("ready", take(events));
+            assertTrue(old.send(speech));
+            assertEquals("voice", take(events));
+            assertTrue(next.send(speech.replace("voice", "head")));
+            assertTrue(next.send(speech.replace("voice", "rest")));
+            assertEquals("head", events.poll(750, TimeUnit.MILLISECONDS));
+            assertEquals("rest", take(events));
+            old = next;
+        }
+    }
+
+    @Test public void hardClosePromotesPreparedSocketBeforeThePause() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, next);
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/two");
+        assertTrue(live.send("first", true));
+        assertEquals("first", take(first.received));
+        live.onMessage(next, READY);
+        assertTrue(first.received.isEmpty());
+        // A server-side close alone does not mean that OkHttp has delivered it yet.
+        live.onClosing(first, 1000, "no time left");
+        assertTrue(live.send("second", true));
+        assertEquals("second", next.received.poll());
+        assertNull(renewals.poll());
+    }
+
+    private static final class FakeSocket implements WebSocket {
+        final BlockingQueue<String> received = new LinkedBlockingQueue<>();
+        boolean reject;
+        volatile long queued;
+        public Request request() { throw new UnsupportedOperationException(); }
+        public long queueSize() { return queued; }
+        public boolean send(String text) { return !reject && received.offer(text); }
+        public boolean send(ByteString bytes) { throw new UnsupportedOperationException(); }
+        public boolean close(int code, String reason) { return true; }
+        public void cancel() { reject = true; }
+    }
+
+    private void startControlled(FakeSocket... sockets) throws Exception {
+        live.close();
+        var pool = new java.util.ArrayDeque<>(java.util.Arrays.asList(sockets));
+        live = new LiveConnection((request, listener) -> pool.removeFirst(), server.url("/live"),
+                "setup", "ru", false, (language, echo, result) -> {
+                    renewals.add(result);
+                    return () -> {};
+                }, new LiveConnection.Listener() {
+                    public void ready() { events.add("ready"); }
+                    public void content(JSONObject content) { fail(); }
+                    public void failed(int error) { events.add("error:" + error); }
+                });
+        live.open("auth_tokens/1");
+        live.onMessage(sockets[0], READY);
+        assertEquals("ready", take(events));
+    }
+
+    @Test public void backlogDrainsInOrderWithoutDuplicatingEndOnHandoff() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket second = new FakeSocket();
+        startControlled(first, second);
+        first.queued = 40_000;
+        assertTrue(live.send("one", true));
+        assertTrue(live.send("two", true));
+        assertTrue(live.send(LiveConnection.END, false));
+        assertTrue(first.received.isEmpty());
+        first.queued = 0;
+        assertEquals("one", take(first.received));
+        assertEquals("two", take(first.received));
+        assertEquals(LiveConnection.END, take(first.received));
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(second, READY);
+        assertTrue(live.send("next turn", true));
+        assertEquals("next turn", take(second.received));
+        assertTrue(first.received.isEmpty());
+        assertTrue(second.received.isEmpty());
+    }
+
+    @Test public void zoomOwnsItsWindowsUntilTheWriterActuallyAcceptsThem() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, next);
+        first.queued = 40_000;
+        assertFalse(live.send("expired", true, true));
+        first.queued = 0;
+        assertTrue(live.send("current", true, true));
+        assertEquals("current", first.received.remove());
+        first.reject = true;
+        assertFalse(live.send("rejected", true, true));
+        live.onClosing(first, 1000, "closed");
+        assertFalse(live.send("during setup", true, true));
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(next, READY);
+        assertTrue(next.received.isEmpty());
+        assertTrue(live.send("retried", true, true));
+        assertEquals("retried", next.received.remove());
+        assertTrue(next.received.isEmpty());
+    }
+
+    @Test public void stalledZoomEndDoesNotBlockTheNextTurnOnPreparedSocket() throws Exception {
+        checkStalledZoomEnd(false);
+        checkStalledZoomEnd(true);
+    }
+
+    private void checkStalledZoomEnd(boolean readyFirst) throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, next);
+        assertTrue(live.send("one", true, true));
+        first.queued = 40_000;
+        if (!readyFirst) assertTrue(live.send(LiveConnection.END, false));
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(next, READY);
+        if (readyFirst) assertTrue(live.send(LiveConnection.END, false));
+        assertTrue(live.send("two", true, true));
+        assertEquals("one", first.received.remove());
+        assertEquals(LiveConnection.END, first.received.remove());
+        assertTrue(first.received.isEmpty());
+        assertEquals("two", next.received.remove());
+        assertTrue(next.received.isEmpty());
+    }
+
+    @Test public void warmHandoffWaitsForQueuedTurnEvenAfterSilence() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, next);
+        assertTrue(live.send("prefix", false));
+        assertEquals("prefix", take(first.received));
+        first.queued = 40_000;
+        assertTrue(live.send("tail", false));
+        assertTrue(live.send(LiveConnection.END, false));
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(next, READY);
+        assertTrue(first.received.isEmpty());
+        assertTrue(live.send("new", true));
+        first.queued = 0;
+        assertEquals("tail", take(first.received));
+        assertEquals(LiveConnection.END, take(first.received));
+        assertEquals("new", take(next.received));
+        assertTrue(first.received.isEmpty());
+    }
+
+    @Test public void retiringStandbyNeverTakesOwnership() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket retiring = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, retiring, next);
+        assertTrue(live.send("one", true));
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(retiring, READY);
+        live.onMessage(retiring, AWAY);
+        assertTrue(retiring.reject);
+        assertTrue(live.send(LiveConnection.END, false));
+        take(renewals).complete(null, 200, "auth_tokens/3");
+        live.onMessage(next, READY);
+        assertTrue(live.send("two", true));
+        assertEquals("one", take(first.received));
+        assertEquals(LiveConnection.END, take(first.received));
+        assertEquals("two", take(next.received));
+        assertTrue(retiring.received.isEmpty());
+    }
+
+    @Test public void stalledWriterHandsUnsentBacklogToReadyReplacementBeforeOverflow() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, next);
+        assertTrue(live.send("sent", true));
+        first.queued = 40_000;
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/next");
+        live.onMessage(next, READY);
+        String frame = String.join("", java.util.Collections.nCopies(960, "a"));
+        for (int i = 0; i < 180; i++) assertTrue(live.send(frame + i, true));
+        assertTrue(live.send(LiveConnection.END, false));
+        assertEquals("sent", first.received.remove());
+        assertEquals(LiveConnection.END, first.received.remove());
+        for (int i = 0; i < 180; i++) assertEquals(frame + i, next.received.remove());
+        assertEquals(LiveConnection.END, next.received.remove());
+        assertTrue(next.received.isEmpty());
+    }
+
+    @Test public void idleExpiryRacingFirstFrameIsNotAnAuthRefusal() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startControlled(first, next);
+        first.reject = true;
+        assertTrue(live.send("new input", true));
+        live.onClosing(first, 1008, "Session closed due to client inactivity.");
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(next, READY);
+        assertEquals("new input", take(next.received));
+        live.onClosing(next, 1008, "policy violation");
+        assertEquals("error:" + R.string.error_auth, take(events));
+        assertTrue(renewals.isEmpty());
+    }
+
+    @Test public void intermittentFailedUpgradesHaveOneRecoveryBudget() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket[] attempts = {new FakeSocket(), new FakeSocket(), new FakeSocket()};
+        startControlled(first, attempts[0], attempts[1], attempts[2]);
+        live.onClosing(first, 1000, "expired");
+        assertTrue(live.send("unsent", true));
+        for (FakeSocket attempt : attempts) {
+            take(renewals).complete(null, 200, "auth_tokens/next");
+            live.onFailure(attempt, new java.io.IOException(), null);
+        }
+        assertEquals("error:" + R.string.error_connection, take(events));
+        assertTrue(renewals.isEmpty());
+    }
+
+    @Test public void rejectedSendPromotesStandbyAndProtocolFailureDoesNotRenew() throws Exception {
+        FakeSocket first = new FakeSocket();
+        FakeSocket spare = new FakeSocket();
+        FakeSocket replacement = new FakeSocket();
+        startControlled(first, spare, replacement);
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        assertTrue(live.send("before", true));
+        live.onMessage(spare, READY);
+        live.onClosing(spare, 1000, "closed during handoff");
+        assertTrue(live.send("after", true));
+        assertEquals("before", first.received.remove());
+        assertEquals("after", first.received.remove());
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/3");
+        assertTrue(live.send("speech", true));
+        live.onMessage(replacement, READY);
+        first.reject = true;
+        assertTrue(live.send("unsent", true));
+        assertTrue(replacement.received.isEmpty());
+        live.onClosing(first, 1000, "ended");
+        assertEquals("unsent", take(replacement.received));
+        live.onClosing(first, 1008, "stale");
+        replacement.reject = true;
+        assertTrue(live.send("never retry", true));
+        live.onFailure(replacement, new ProtocolException(), null);
+        assertEquals("error:" + R.string.error_protocol, take(events));
+        assertNull(renewals.poll(750, TimeUnit.MILLISECONDS));
+    }
+}

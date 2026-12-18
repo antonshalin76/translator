@@ -129,7 +129,8 @@ final class WebCallSpeaker {
             if (previous != null) previous.stop(0);
             languageChanged.run();
             try {
-                live.start(token, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null);
+                live.start(token, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null,
+                        broker.renewal(session, BrokerClient.SPEAKER));
             } catch (RuntimeException e) {
                 disable(R.string.error_connection);
             }

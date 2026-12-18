@@ -467,7 +467,8 @@ public final class MainActivity extends Activity implements LiveTranslation.List
 
         showStatus(R.string.status_connecting);
         session = new LiveTranslation(this, audio);
-        session.start(token, language, echoTarget, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice);
+        session.start(token, language, echoTarget, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice,
+                broker.renewal(brokerSession, mode.wire));
     }
 
     @Override

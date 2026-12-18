@@ -257,6 +257,14 @@ class TranslationSegmenter:
     def has_buffered_text(self) -> bool:
         return _has_speakable_text(self._buffer)
 
+    def cloud_idle_ms(self) -> int:
+        # Live Translate often emits one partial word group every 1–1.25 s.
+        tail = self._buffer.rstrip().rstrip("\"')]}»”’").rstrip()
+        if tail and tail[-1] in _SENTENCE_ENDINGS:
+            if len(tail) < 2 or tail[-1] != "." or not tail[-2].isdigit():
+                return 250
+        return 1600
+
     def mark_turn_boundary(self) -> None:
         if self._buffer and not self._buffer[-1].isspace():
             self._pending_space = True

@@ -326,7 +326,8 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
             controls.onState(R.string.status_connecting, true);
             live = LiveTranslation.forCall(this, this::resetPlayout);
             live.setCallLevels(originalLevel, translationLevel);
-            live.start(token, language, echo, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice);
+            live.start(token, language, echo, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice,
+                    broker.renewal(session, mode.wire));
         } catch (RuntimeException e) {
             pause(R.string.error_connection);
         }

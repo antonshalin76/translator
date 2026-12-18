@@ -29,11 +29,6 @@ import java.util.function.IntSupplier;
 
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.WebSocket;
-import okhttp3.WebSocketListener;
-import okio.ByteString;
 
 final class LiveTranslation {
     static final HttpUrl ENDPOINT = HttpUrl.get(
@@ -57,8 +52,6 @@ final class LiveTranslation {
     private static final int MAX_RESPONSE_CHUNKS = 24;
     // A 3 s renderer stall plus one full Gemini response, at 80 ms per chunk.
     private static final int CALL_BUFFER_CHUNKS = 64;
-    private static final long MAX_UNSENT_BYTES = 32_768;
-    private static final long SETUP_TIMEOUT_MS = 15_000;
     private static final int PCM = AudioFormat.ENCODING_PCM_16BIT;
 
     interface Listener {
@@ -90,8 +83,7 @@ final class LiveTranslation {
     private record PcmChunk(int generation, byte[] bytes) {}
 
     private final ArrayBlockingQueue<PcmChunk> output;
-    private final Runnable setupTimeout = () -> stop(R.string.error_timeout);
-    private WebSocket socket;
+    private LiveConnection connection;
     private VoiceClone voice;
     private Thread audioThread;
     private volatile boolean stopping;
@@ -147,116 +139,86 @@ final class LiveTranslation {
     // Start and stop are owned by the main thread. A stopped session is never reused.
     void start(String token, String language, boolean echo, OkHttpClient client, HttpUrl endpoint,
                VoiceClone voice) {
+        start(token, language, echo, client, endpoint, voice, null);
+    }
+
+    void start(String token, String language, boolean echo, OkHttpClient client, HttpUrl endpoint,
+               VoiceClone voice, BrokerClient.Renewal renewal) {
         this.voice = voice;
-        Request request = new Request.Builder().url(endpoint).header("Authorization", "Token " + token).build();
-        socket = client.newWebSocket(request, new WebSocketListener() {
-            private boolean ready;
-
-            @Override
-            public void onOpen(WebSocket connection, Response response) {
-                try {
-                    JSONObject translation = new JSONObject()
-                            .put("targetLanguageCode", language).put("echoTargetLanguage", echo);
-                    JSONObject generation = new JSONObject()
-                            .put("responseModalities", new JSONArray().put("AUDIO"))
-                            .put("translationConfig", translation);
-                    if (playbackVolume != null) {
-                        JSONObject preset = new JSONObject().put("voiceName", "Kore");
-                        JSONObject config = new JSONObject().put("prebuiltVoiceConfig", preset);
-                        generation.put("speechConfig", new JSONObject().put("voiceConfig", config));
-                    }
-                    JSONObject setup = new JSONObject().put("model", "models/gemini-4-live-translate")
-                            .put("inputAudioTranscription", new JSONObject())
-                            .put("generationConfig", generation);
-                    if (voice != null) {
-                        setup.put("outputAudioTranscription", new JSONObject());
-                    }
-                    if (!stopping && !connection.send(new JSONObject().put("setup", setup).toString())) {
-                        fail(R.string.error_connection);
-                    }
-                } catch (JSONException e) {
-                    fail(R.string.error_protocol);
-                }
+        try {
+            JSONObject translation = new JSONObject()
+                    .put("targetLanguageCode", language).put("echoTargetLanguage", echo);
+            JSONObject generation = new JSONObject()
+                    .put("responseModalities", new JSONArray().put("AUDIO"))
+                    .put("translationConfig", translation);
+            if (playbackVolume != null) {
+                JSONObject preset = new JSONObject().put("voiceName", "Kore");
+                JSONObject config = new JSONObject().put("prebuiltVoiceConfig", preset);
+                generation.put("speechConfig", new JSONObject().put("voiceConfig", config));
             }
-
-            @Override
-            public void onMessage(WebSocket connection, ByteString message) {
-                onMessage(connection, message.utf8());
+            JSONObject setup = new JSONObject().put("model", "models/gemini-4-live-translate")
+                    .put("inputAudioTranscription", new JSONObject())
+                    .put("generationConfig", generation);
+            if (voice != null) {
+                setup.put("outputAudioTranscription", new JSONObject());
             }
+            String handshake = new JSONObject().put("setup", setup).toString();
+            connection = new LiveConnection(client, endpoint, handshake, language, echo, renewal,
+                    new LiveConnection.Listener() {
+                        @Override public void ready() {
+                            main.post(LiveTranslation.this::startAudio);
+                        }
 
-            @Override
-            public void onMessage(WebSocket connection, String message) {
-                if (stopping) {
-                    return;
-                }
-                try {
-                    JSONObject event = new JSONObject(message);
-                    if (event.has("goAway")) {
-                        fail(R.string.error_session_ended);
-                        return;
-                    }
-                    if (event.optJSONObject("setupComplete") != null && !ready) {
-                        ready = true;
-                        main.post(() -> startAudio(connection));
-                    }
-                    JSONObject content = event.optJSONObject("serverContent");
-                    if (ready && content != null) {
-                        receiveLanguage(content.optJSONObject("inputTranscription"));
-                        receiveAudio(content);
-                    }
-                } catch (JSONException | IllegalArgumentException e) {
-                    fail(R.string.error_protocol);
-                }
-            }
+                        @Override public void content(JSONObject content) throws JSONException {
+                            if (stopping) return;
+                            receiveLanguage(content.optJSONObject("inputTranscription"));
+                            receiveAudio(content);
+                        }
 
-            @Override
-            public void onClosing(WebSocket connection, int code, String reason) {
-                fail(ready ? R.string.error_session_ended : R.string.error_auth);
-            }
+                        @Override public void failed(int error) {
+                            fail(error);
+                        }
 
-            @Override
-            public void onFailure(WebSocket connection, Throwable error, Response response) {
-                int code = response == null ? 0 : response.code();
-                fail(switch (code) {
-                    case 400, 401, 403 -> R.string.error_auth;
-                    case 429 -> R.string.error_quota;
-                    default -> R.string.error_connection;
-                });
-            }
-        });
-        main.postDelayed(setupTimeout, SETUP_TIMEOUT_MS);
+                        @Override public void boundary() {
+                            if (!stopping && voice != null) voice.finishTransport();
+                        }
+                    });
+            connection.open(token);
+        } catch (JSONException e) {
+            throw new IllegalArgumentException(e);
+        }
     }
 
     void startOriginalCall() {
-        if (flushCallAudio == null || socket != null || audioThread != null || stopping) {
+        if (flushCallAudio == null || connection != null || audioThread != null || stopping) {
             throw new IllegalStateException("Expected an unused call session");
         }
-        startAudio(null);
+        startAudio();
     }
 
     void submitRemoteAudio(byte[] samples) {
         if (remoteInput && remoteReady && !stopping && samples.length == REMOTE_FRAME_BYTES) {
-            sendRemoteSamples(samples);
+            sendRemoteSamples(samples, false);
         }
     }
 
     boolean trySubmitRemote(byte[] samples) {
         if (samples.length != REMOTE_FRAME_BYTES && samples.length != ZoomClassifier.WINDOW_BYTES
                 && samples.length != ZoomClassifier.HALF_BYTES) return false;
-        if (!remoteInput || !remoteReady || stopping || socket.queueSize() > MAX_UNSENT_BYTES) return false;
-        return sendRemoteSamples(samples);
+        if (!remoteInput || !remoteReady || stopping) return false;
+        return sendRemoteSamples(samples, true);
     }
 
     void endRemoteSpeech() {
-        if (remoteInput && remoteReady && !stopping && !socket.send("{\"realtimeInput\":{\"audioStreamEnd\":true}}")) {
-            stop(R.string.error_connection);
+        if (remoteInput && remoteReady && !stopping && !connection.send(LiveConnection.END, false)) {
+            stop(connection.sendError());
         }
     }
 
-    private boolean sendRemoteSamples(byte[] samples) {
+    private boolean sendRemoteSamples(byte[] samples, boolean retryable) {
         try {
-            if (sendFrame(socket, samples)) return true;
-            stop(R.string.error_connection);
+            if (sendFrame(samples, retryable)) return true;
+            if (!retryable) stop(connection.sendError());
         } catch (JSONException e) {
             stop(R.string.error_protocol);
         }
@@ -272,7 +234,7 @@ final class LiveTranslation {
     // Mix before crossing the WebView boundary. A zero original level never exports mic PCM.
     byte[] pollCallAudio() {
         if (stopping || flushCallAudio == null) return null;
-        if (socket == null) return pollTranslation();
+        if (connection == null) return pollTranslation();
         if (partial != null && partial.generation() != outputGeneration) partial = null;
         if (originalLevel == 0 && partial == null) {
             byte[] pcm = pollTranslation();
@@ -337,14 +299,13 @@ final class LiveTranslation {
     }
 
     void stop(int message) {
-        if (stopping || (socket == null && flushCallAudio == null)) {
+        if (stopping || (connection == null && flushCallAudio == null)) {
             return;
         }
         stopping = true;
         closeMessage = message;
-        main.removeCallbacks(setupTimeout);
-        if (socket != null) {
-            socket.cancel();
+        if (connection != null) {
+            connection.close();
         }
         if (voice != null) {
             voice.close();
@@ -362,7 +323,7 @@ final class LiveTranslation {
     }
 
     private void closed() {
-        socket = null;
+        connection = null;
         output.clear();
         if (originals != null) originals.clear();
         partial = null;
@@ -396,6 +357,31 @@ final class LiveTranslation {
         if (code.isEmpty()) return status;
         Locale display = ui.getResources().getConfiguration().getLocales().get(0);
         return ui.getString(R.string.speech_status, status, Locale.forLanguageTag(code).getDisplayLanguage(display));
+    }
+
+    private static byte[] decodePcm(JSONObject data) throws JSONException {
+        String type = data.getString("mimeType").replace(" ", "");
+        if (!type.equals("audio/pcm") && !type.equals("audio/pcm;rate=24000")) {
+            throw new IllegalArgumentException("Unexpected PCM format");
+        }
+        String encoded = data.getString("data");
+        if (encoded.length() > OUTPUT_CHUNK * MAX_RESPONSE_CHUNKS * 4 / 3) {
+            throw new IllegalArgumentException("Audio response exceeds buffer");
+        }
+        byte[] pcm = Base64.decode(encoded, Base64.DEFAULT);
+        if (pcm.length % 2 != 0) throw new IllegalArgumentException("Incomplete PCM sample");
+        return pcm;
+    }
+
+    // Only inspect overlap between transports. A new Live stream starts with paced quiet PCM.
+    static boolean padding(JSONObject turn) throws JSONException {
+        JSONArray parts = turn.optJSONArray("parts");
+        if (parts == null || parts.length() == 0) return false;
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject data = parts.getJSONObject(i).optJSONObject("inlineData");
+            if (data == null || ZoomClassifier.audible(decodePcm(data))) return false;
+        }
+        return true;
     }
 
     private void receiveAudio(JSONObject content) throws JSONException {
@@ -435,18 +421,7 @@ final class LiveTranslation {
             if (data == null) {
                 continue;
             }
-            String type = data.getString("mimeType").replace(" ", "");
-            if (!type.equals("audio/pcm") && !type.equals("audio/pcm;rate=24000")) {
-                throw new IllegalArgumentException("Unexpected PCM format");
-            }
-            String encoded = data.getString("data");
-            if (encoded.length() > OUTPUT_CHUNK * MAX_RESPONSE_CHUNKS * 4 / 3) {
-                throw new IllegalArgumentException("Audio response exceeds buffer");
-            }
-            byte[] pcm = Base64.decode(encoded, Base64.DEFAULT);
-            if (pcm.length % 2 != 0) {
-                throw new IllegalArgumentException("Incomplete PCM sample");
-            }
+            byte[] pcm = decodePcm(data);
             for (int offset = 0; offset < pcm.length; offset += OUTPUT_CHUNK) {
                 byte[] chunk = Arrays.copyOfRange(pcm, offset, Math.min(offset + OUTPUT_CHUNK, pcm.length));
                 PcmChunk frame = new PcmChunk(outputGeneration, chunk);
@@ -473,12 +448,11 @@ final class LiveTranslation {
         return false;
     }
 
-    private void startAudio(WebSocket connection) {
+    private void startAudio() {
         if (stopping) {
             return;
         }
-        main.removeCallbacks(setupTimeout);
-        audioThread = new Thread(() -> runAudio(connection), "translator-audio");
+        audioThread = new Thread(this::runAudio, "translator-audio");
         audioThread.start();
     }
 
@@ -491,7 +465,7 @@ final class LiveTranslation {
         });
     }
 
-    private void runAudio(WebSocket connection) {
+    private void runAudio() {
         AudioRecord record = null;
         AudioTrack track = null;
         SystemMicrophone virtualMicrophone = null;
@@ -571,7 +545,7 @@ final class LiveTranslation {
                     }
                 }
                 postStatus(R.string.status_listening);
-                error = transfer(record, track, connection, useVirtualMicrophone);
+                error = transfer(record, track, useVirtualMicrophone);
             }
         } catch (IOException e) {
             error = R.string.error_system_microphone;
@@ -622,14 +596,14 @@ final class LiveTranslation {
         }
     }
 
-    private static boolean sendFrame(WebSocket connection, byte[] input) throws JSONException {
+    private boolean sendFrame(byte[] input, boolean callerBuffers) throws JSONException {
         JSONObject audio = new JSONObject().put("mimeType", "audio/pcm;rate=16000")
                 .put("data", Base64.encodeToString(input, Base64.NO_WRAP));
         JSONObject frame = new JSONObject().put("realtimeInput", new JSONObject().put("audio", audio));
-        return connection.queueSize() <= MAX_UNSENT_BYTES && connection.send(frame.toString());
+        return connection.send(frame.toString(), ZoomClassifier.audible(input), callerBuffers);
     }
 
-    private int transfer(AudioRecord record, AudioTrack track, WebSocket connection, boolean keepMicrophoneOpen)
+    private int transfer(AudioRecord record, AudioTrack track, boolean keepMicrophoneOpen)
             throws JSONException, InterruptedException {
         byte[] input = new byte[INPUT_FRAME];
         byte[] silence = keepMicrophoneOpen ? new byte[OUTPUT_CHUNK] : null;
@@ -663,8 +637,8 @@ final class LiveTranslation {
                     // Bound latency of the unprocessed microphone to six frames.
                     if (output.size() >= 6) output.poll();
                     output.offer(new PcmChunk(0, input.clone()));
-                } else if (!sendFrame(connection, input)) {
-                    return R.string.error_connection;
+                } else if (!sendFrame(input, false)) {
+                    return connection.sendError();
                 } else if (originalLevel > 0) {
                     if (originals.remainingCapacity() == 0) originals.poll();
                     originals.offer(input.clone());

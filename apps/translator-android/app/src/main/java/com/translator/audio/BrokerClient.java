@@ -7,6 +7,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.Call;
@@ -22,6 +25,7 @@ final class BrokerClient {
     private static final MediaType JSON = MediaType.get("application/json");
     private static final int MAX_RESPONSE = 16_384;
     private static final String MINT_BUSY = "too many token requests";
+    static final int UNREACHABLE = -1;
 
     interface Result {
         void complete(Call call, int status, String value);
@@ -56,6 +60,14 @@ final class BrokerClient {
 
     interface PendingMint {
         void cancel();
+    }
+
+    interface Renewal {
+        PendingMint mint(String language, boolean echo, Result result);
+    }
+
+    Renewal renewal(String session, String mode) {
+        return (language, echo, result) -> mint(session, language, echo, mode, result);
     }
 
     static int translationError(int status, int defaultError) {
@@ -133,7 +145,10 @@ final class BrokerClient {
         call.enqueue(new Callback() {
             @Override
             public void onFailure(Call finished, IOException error) {
-                main.post(() -> result.complete(finished, 0, null));
+                // Only a failure before connecting is safe to retry for a single-use token.
+                boolean unsent = path.equals("v1/live-token") && (error instanceof UnknownHostException
+                        || error instanceof ConnectException || error instanceof NoRouteToHostException);
+                main.post(() -> result.complete(finished, unsent ? UNREACHABLE : 0, null));
             }
 
             @Override

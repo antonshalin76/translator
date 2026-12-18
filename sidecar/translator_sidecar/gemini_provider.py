@@ -46,7 +46,7 @@ class GeminiLiveConfig:
     api_version: str = GEMINI_API_VERSION
     input_batch_ms: int = 20
     input_idle_flush_ms: int = 20
-    voice_clone_idle_flush_ms: int = 500
+    voice_clone_idle_flush_ms: int | None = None
     voice_clone_turn_flush_ms: int = 250
     voice_clone_min_segment_chars: int = 16
     voice_clone_max_segment_chars: int = 480
@@ -66,7 +66,7 @@ class GeminiLiveConfig:
             raise ValueError("voice_clone_env_name_required")
         if not 20 <= self.input_batch_ms <= 500:
             raise ValueError("input_batch_ms must be between 20 and 500")
-        if not 50 <= self.voice_clone_idle_flush_ms <= 10000:
+        if self.voice_clone_idle_flush_ms is not None and not 50 <= self.voice_clone_idle_flush_ms <= 10000:
             raise ValueError("voice_clone_idle_flush_ms must be between 50 and 10000")
         if not 0 <= self.voice_clone_turn_flush_ms <= 10000:
             raise ValueError("voice_clone_turn_flush_ms must be between 0 and 10000")

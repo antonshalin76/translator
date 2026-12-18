@@ -279,7 +279,8 @@ final class ZoomVoices {
                         () -> volume.getAsInt() / Math.max(1, trackCount));
                 changed.run();
                 try {
-                    live.start(token, target, false, client, endpoint, null);
+                    live.start(token, target, false, client, endpoint, null,
+                            broker.renewal(session, BrokerClient.SPEAKER));
                 } catch (RuntimeException e) {
                     onClosed(R.string.error_connection);
                 }

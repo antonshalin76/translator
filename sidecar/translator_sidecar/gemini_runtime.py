@@ -1779,11 +1779,10 @@ class GeminiLiveProvider:
                 and not session.tts_fallback_active
                 and not stop_connection.is_set()
             ):
-                effective_ms = (
-                    self._config.voice_clone_idle_flush_ms
-                    if delay_ms is None
-                    else delay_ms
-                )
+                effective_ms = delay_ms if delay_ms is not None else self._config.voice_clone_idle_flush_ms
+                if effective_ms is None:
+                    local = self._effective_route_is_local(session, session.current_turn_id)
+                    effective_ms = 500 if local else segmenter.cloud_idle_ms()
                 idle_timer = loop.call_later(
                     effective_ms / 1000.0,
                     on_idle_flush,

@@ -33,6 +33,19 @@ final class VoicePhrases {
         pending.setLength(0);
     }
 
+    // Live Translate can leave 1–1.25 seconds between words, without a turn boundary.
+    int idleMillis() {
+        if (pending.length() == 0) return 0;
+        for (int i = pending.length() - 1; i >= 0; i--) {
+            char c = pending.charAt(i);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || "\"')]}»”’".indexOf(c) >= 0) continue;
+            if (c == '.' && i > 0 && Character.isDigit(pending.charAt(i - 1))) break;
+            if (".!?。！？".indexOf(c) >= 0) return 250;
+            break;
+        }
+        return 1600;
+    }
+
     private void drain(boolean finished, Consumer<String> emit) {
         while (pending.length() != 0) {
             int complete = pending.length();

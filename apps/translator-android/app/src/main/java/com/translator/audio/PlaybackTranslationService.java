@@ -232,7 +232,7 @@ public final class PlaybackTranslationService extends Service {
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                     .build();
             mintTranslation(broker, session, language, false, BrokerClient.SPEAKER,
-                    token -> startPlaybackTranslation(token, language, playback));
+                    token -> startPlaybackTranslation(token, language, playback, broker.renewal(session, BrokerClient.SPEAKER)));
         } catch (RuntimeException e) {
             finish(R.string.error_capture);
         }
@@ -314,7 +314,8 @@ public final class PlaybackTranslationService extends Service {
     }
 
     @RequiresApi(29)
-    private void startPlaybackTranslation(String token, String language, AudioPlaybackCaptureConfiguration playback) {
+    private void startPlaybackTranslation(String token, String language, AudioPlaybackCaptureConfiguration playback,
+                                          BrokerClient.Renewal renewal) {
         live = new LiveTranslation(translationListener(), (format, bufferBytes) -> {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 throw new SecurityException("Audio recording permission revoked");
@@ -326,7 +327,7 @@ public final class PlaybackTranslationService extends Service {
                     .build();
         }, () -> volume);
         update(new State(R.string.status_connecting, 0, true, false));
-        live.start(token, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null);
+        live.start(token, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null, renewal);
     }
 
     @RequiresApi(36)
@@ -336,7 +337,8 @@ public final class PlaybackTranslationService extends Service {
         try {
             live = new LiveTranslation(translationListener(), this, uid);
             update(new State(R.string.status_connecting, 0, true, false));
-            live.start(token, language, echo, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice);
+            live.start(token, language, echo, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, voice,
+                    broker.renewal(session, mode.wire));
         } catch (RuntimeException | LinkageError error) {
             if (voice != null) {
                 voice.close();

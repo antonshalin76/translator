@@ -23,7 +23,6 @@ import okhttp3.ResponseBody;
 
 final class VoiceClone {
     private static final int MAX_PENDING_PHRASES = 10;
-    private static final long TRANSCRIPT_IDLE_MS = 650;
     private static final String CLOSING_PUNCTUATION = ".!?。！？\"')]}»”’";
 
     interface Playback {
@@ -65,7 +64,8 @@ final class VoiceClone {
         if (finished) {
             separateNextPhrase = true;
         }
-        if (!finished && !delta.isEmpty()) {
+        int delay = phrases.idleMillis();
+        if (delay > 0 && !delta.isEmpty()) {
             idleFlush = new Runnable() {
                 @Override
                 public void run() {
@@ -78,7 +78,7 @@ final class VoiceClone {
                     }
                 }
             };
-            main.postDelayed(idleFlush, TRANSCRIPT_IDLE_MS);
+            main.postDelayed(idleFlush, delay);
         }
     }
 
@@ -131,6 +131,14 @@ final class VoiceClone {
 
     private static boolean isSpace(int code) {
         return Character.isWhitespace(code) || Character.isSpaceChar(code);
+    }
+
+    synchronized void finishTransport() {
+        if (idleFlush != null) {
+            main.removeCallbacks(idleFlush);
+            idleFlush.run();
+        }
+        separateNextPhrase = true;
     }
 
     private void cancelIdleFlush() {
