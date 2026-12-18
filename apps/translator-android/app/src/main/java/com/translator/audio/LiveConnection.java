@@ -112,7 +112,6 @@ final class LiveConnection extends WebSocketListener {
             if (socket == opening && event.has("goAway")) {
                 // Even a prepared standby can be retired for maintenance.
                 lost(socket, R.string.error_session_ended);
-                if (!closed && active != null && !idle()) schedule();
                 return;
             }
             if (socket == opening && event.optJSONObject("setupComplete") != null && !prepared) {
@@ -198,6 +197,7 @@ final class LiveConnection extends WebSocketListener {
         // a full second of paced audio at once can exhaust the speaker queue.
         if ((turn != null && nextReply.stream().anyMatch(reply -> reply.content().has("modelTurn"))) || nextReply.size() >= 16
                 || bytes > GAP_LIMIT - replyBytes) finishDrain();
+        if (closed) return;
         if (draining == null) listener.content(content);
         else {
             nextReply.addLast(new Staged(content, bytes, turnComplete));
@@ -481,11 +481,12 @@ final class LiveConnection extends WebSocketListener {
     private void fail(int error) {
         if (closed) return;
         terminalError = error;
-        closed = true;
+        close();
         listener.failed(error);
     }
 
     synchronized void close() {
+        if (closed) return;
         closed = true;
         main.removeCallbacksAndMessages(null);
         if (request != null) request.cancel();

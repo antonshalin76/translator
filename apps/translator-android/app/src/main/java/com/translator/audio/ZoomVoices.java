@@ -383,6 +383,7 @@ final class ZoomVoices {
 
         @Override public void onClosed(int message) {
             if (stopped) return;
+            if (message == R.string.error_sign_in_again) new SavedBrokerSession(context).clearIfCurrent(session);
             boolean transientFailure = message == R.string.error_connection || message == R.string.error_timeout;
             if (source != 0 && !retried && transientFailure) {
                 // Transfer only unsent PCM. Retire this listener before minting a new token.

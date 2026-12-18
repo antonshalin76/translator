@@ -52,7 +52,10 @@ public class LiveConnectionTest {
                     return () -> cancelled.set(true);
                 }, new LiveConnection.Listener() {
                     public void ready() { events.add("ready"); }
-                    public void content(JSONObject content) { events.add(content.optString("label")); }
+                    public void content(JSONObject content) {
+                        if (content.optBoolean("invalid")) throw new IllegalArgumentException();
+                        events.add(content.optString("label"));
+                    }
                     public void failed(int error) { events.add("error:" + error); }
                 });
         accept();
@@ -179,6 +182,24 @@ public class LiveConnectionTest {
         assertNull(renewals.poll(300, TimeUnit.MILLISECONDS));
     }
 
+    @Test public void terminalFailureCancelsPendingMintBeforeOwnerStops() throws Exception {
+        assertTrue(old.send(AWAY));
+        BrokerClient.Result late = renewal();
+        assertTrue(old.close(1008, "policy violation"));
+        assertEquals("error:" + R.string.error_auth, take(events));
+        assertTrue(cancelled.get());
+        late.complete(null, 200, "auth_tokens/late");
+        assertNull(server.takeRequest(300, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void rejectedRenewalRequestsSignInWithoutAnotherMint() throws Exception {
+        assertTrue(old.send(AWAY));
+        renewal().complete(null, 401, null);
+        assertEquals("error:" + R.string.error_sign_in_again, take(events));
+        assertFalse(live.send("after rejection", true));
+        assertTrue(renewals.isEmpty());
+    }
+
     @Test public void unavailableUpgradeRetriesWhileTheOldSocketStillWorks() throws Exception {
         server.enqueue(new MockResponse().setResponseCode(503));
         assertTrue(old.send(AWAY));
@@ -264,6 +285,16 @@ public class LiveConnectionTest {
         assertTrue(old.send("{\"serverContent\":{\"label\":\"done\",\"turnComplete\":true}}"));
         assertEquals("done", take(events));
         assertNull(events.poll(200, TimeUnit.MILLISECONDS));
+    }
+
+    @Test public void invalidStagedReplyStopsDeliveryOfThePacketReleasingIt() throws Exception {
+        WebSocket next = beginOverlap();
+        assertTrue(old.send("{\"serverContent\":{\"label\":\"old\",\"modelTurn\":{}}}"));
+        assertEquals("old", take(events));
+        assertTrue(next.send("{\"serverContent\":{\"invalid\":true,\"modelTurn\":{}}}"));
+        assertTrue(next.send("{\"serverContent\":{\"label\":\"later\",\"modelTurn\":{}}}"));
+        assertEquals("error:" + R.string.error_protocol, take(events));
+        assertNull(events.poll(300, TimeUnit.MILLISECONDS));
     }
 
     @Test public void replacementPaddingDoesNotDisplaceSpeechOrTruncateItsTail() throws Exception {

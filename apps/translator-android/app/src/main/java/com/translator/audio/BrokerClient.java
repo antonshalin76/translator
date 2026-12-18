@@ -98,20 +98,26 @@ final class BrokerClient {
         class Mint implements PendingMint, Runnable {
             private Call current;
             private int waits;
+            private boolean cancelled;
 
-            @Override public void run() {
+            @Override public synchronized void run() {
+                if (cancelled) return;
                 current = send("POST", "v1/live-token", session, body, "token", (finished, code, token) -> {
-                    if (finished != current) return;
-                    current = null;
-                    if (code == 429 && MINT_BUSY.equals(token) && waits++ < 2) {
-                        main.postDelayed(this, 10_100);
-                    } else {
-                        result.complete(finished, code, code == 200 ? token : null);
+                    synchronized (this) {
+                        if (finished != current) return;
+                        current = null;
+                        if (code == 429 && MINT_BUSY.equals(token) && waits++ < 2) {
+                            main.postDelayed(this, 10_100);
+                            return;
+                        }
                     }
+                    // A WebSocket callback can hold the connection lock while cancelling.
+                    result.complete(finished, code, code == 200 ? token : null);
                 });
             }
 
-            @Override public void cancel() {
+            @Override public synchronized void cancel() {
+                cancelled = true;
                 main.removeCallbacks(this);
                 if (current != null) current.cancel();
                 current = null;

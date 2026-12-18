@@ -121,7 +121,9 @@ final class WebCallSpeaker {
                 }
 
                 @Override public void onClosed(int message) {
-                    if (live == stream) disable(message == 0 ? R.string.error_audio : message);
+                    if (live != stream) return;
+                    if (message == R.string.error_sign_in_again) new SavedBrokerSession(context).clearIfCurrent(session);
+                    disable(message == 0 ? R.string.error_audio : message);
                 }
             };
             LiveTranslation previous = live;

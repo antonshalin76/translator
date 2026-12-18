@@ -167,6 +167,12 @@ final class SavedBrokerSession {
         }
     }
 
+    void clearIfCurrent(String rejectedSession) {
+        synchronized (LOCK) {
+            if (rejectedSession.equals(load())) clear();
+        }
+    }
+
     boolean clear() {
         synchronized (LOCK) {
             delete(stagingFile());
