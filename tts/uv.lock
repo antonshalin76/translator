@@ -1513,7 +1513,7 @@ wheels = [
 
 [[package]]
 name = "translator-tts"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "faster-qwen3-tts" },
