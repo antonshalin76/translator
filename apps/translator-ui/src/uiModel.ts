@@ -16,7 +16,7 @@ export const SUPPORTED_VOICE_CLONE_TTS_MODELS = [
   ["gemini-3.8-flash-lite-tts", "Flash Lite TTS · быстрее (облако)"],
   ["gemini-3.8-flash-tts", "Flash TTS · выше качество (облако)"],
   [LOCAL_QWEN3_TTS_1_7B_MODEL, "Qwen3-TTS 1.7B · локально GPU"],
-  [LOCAL_POCKET_TTS_MODEL, "Pocket TTS · локально CPU · только английский"],
+  [LOCAL_POCKET_TTS_MODEL, "Pocket TTS · локально CUDA/CPU · только английский"],
 ] as const;
 
 export type VoiceCloneTtsModel =

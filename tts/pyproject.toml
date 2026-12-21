@@ -1,7 +1,7 @@
 [project]
 name = "translator-tts"
 version = "0.6.0"
-description = "Local voice cloning with Qwen3-TTS 1.7B on GPU and Pocket TTS English on CPU"
+description = "Local voice cloning with Qwen3-TTS 1.7B on GPU and Pocket TTS English on CUDA or CPU"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch==2.11.0+cu128",

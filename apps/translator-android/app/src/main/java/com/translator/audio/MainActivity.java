@@ -49,6 +49,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     private static final int PERMISSION_REQUEST = 1;
     private static final int PLAYBACK_PERMISSION_REQUEST = 3;
     private static final int PLAYBACK_CAPTURE_REQUEST = 4;
+    private static final int WEB_CALL_REQUEST = 5;
     private static final String INTERFACE_LANGUAGE = "interface_language";
     private static final int PAPER = 0xfff6f4ee;
     private static final int INK = 0xff172d25;
@@ -172,11 +173,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         super.onStart();
         visible = true;
         if (broker != null) savedSession.revokePrevious(broker::signOut);
-        language = preferences.getInt("language", 0);
-        incomingLanguage = preferences.getInt("incoming_language", 1);
-        target.setText(LANGUAGES[language]);
-        echo.setChecked(preferences.getBoolean("echo", false));
-        refreshControls();
+        refreshCallSettings();
         if (Build.VERSION.SDK_INT >= 31) {
             AudioManager.OnModeChangedListener listener = this::onAudioModeChanged;
             audio.addOnModeChangedListener(this::runOnUiThread, listener);
@@ -229,7 +226,20 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         super.onActivityResult(request, result, data);
         if (request == PLAYBACK_CAPTURE_REQUEST) {
             onCapturePermissionResult(result, data);
+        } else if (request == WEB_CALL_REQUEST && result == RESULT_OK && data != null) {
+            for (VoiceMode mode : VoiceMode.values()) {
+                if (mode.name().equals(data.getStringExtra("voice"))) voiceMode = mode;
+            }
+            refreshCallSettings();
         }
+    }
+
+    private void refreshCallSettings() {
+        language = preferences.getInt("language", 0);
+        incomingLanguage = preferences.getInt("incoming_language", 1);
+        target.setText(LANGUAGES[language]);
+        echo.setChecked(preferences.getBoolean("echo", false));
+        refreshControls();
     }
 
     @Override
@@ -384,6 +394,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         if (!visible || brokerSession == null) {
             return;
         }
+        if (!voiceMode.supported(ui, LANGUAGE_CODES[language])) return;
         if (microphoneInUseByCall()) {
             return;
         }
@@ -1045,7 +1056,9 @@ public final class MainActivity extends Activity implements LiveTranslation.List
     }
 
     private void openCall(CallSite site, String url, String locale) {
-        startActivity(WebCallActivity.intent(this, site, url, voiceMode, echo.isChecked(), locale));
+        if (!voiceMode.supported(ui, LANGUAGE_CODES[language])) return;
+        startActivityForResult(WebCallActivity.intent(this, site, url, voiceMode, echo.isChecked(), locale),
+                WEB_CALL_REQUEST);
     }
 
     private void selectDirection(boolean incoming) {

@@ -3851,18 +3851,18 @@ def test_pocket_tentative_exact_once_confirm_and_duplicate_phrase_in_separate_tu
     asyncio.run(run())
 
 
-def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_not_poison() -> None:
+def test_pocket_extension_drains_cleanly_but_draft_worker_failure_stops_output() -> None:
     async def run() -> None:
         client = _FakeLocalClient()
         draft1_chunk1 = asyncio.Event()
         send_extension1 = asyncio.Event()
         draft2_failed = asyncio.Event()
-        send_extension2 = asyncio.Event()
+        closed = asyncio.Event()
         send_turn2 = asyncio.Event()
         drained_cleanly: list[str] = []
         closed_early: list[str] = []
         published: list[object] = []
-        audio_count_events = [asyncio.Event(), asyncio.Event()]
+        first_audio = asyncio.Event()
 
         async def synth(model_id: str, text: str, lang: str):
             completed = False
@@ -3872,6 +3872,7 @@ def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_
                     yield b"\x11" * GEMINI_OUTPUT_FRAME_BYTES
                     yield b"\x12" * GEMINI_OUTPUT_FRAME_BYTES
                 elif text == "Oops.":
+                    client.ready = False  # The worker client stops the subprocess on a synthesis error.
                     draft2_failed.set()
                     raise LocalTtsError("bad_draft")
                 elif text == "Hello. How are you?":
@@ -3893,11 +3894,9 @@ def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_
                 yield _live_msg(text="Hello.")
                 await send_extension1.wait()
                 yield _live_msg(text=" How are you?", turn_complete=True)
-                # Turn 1: short draft raises LocalTtsError before confirmation, then extended.
+                # Turn 1: the worker dies before the draft can be confirmed.
                 await send_turn2.wait()
                 yield _live_msg(text="Oops.")
-                await send_extension2.wait()
-                yield _live_msg(text=" Never mind, all good.", turn_complete=True)
                 await asyncio.Event().wait()
 
         @contextlib.asynccontextmanager
@@ -3906,11 +3905,11 @@ def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_
 
         async def publish(batch, commit):
             published.extend(batch)
-            audio_count = sum(1 for e in published if isinstance(e, ProviderAudioDelta))
-            for idx, ev in enumerate(audio_count_events, start=1):
-                if audio_count >= idx:
-                    ev.set()
             commit()
+            if any(isinstance(e, ProviderAudioDelta) for e in batch):
+                first_audio.set()
+            if any(isinstance(e, ProviderSessionClosed) for e in batch):
+                closed.set()
 
         provider = GeminiLiveProvider(
             GeminiLiveConfig(connect_timeout_s=1.0),
@@ -3926,7 +3925,7 @@ def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_
             await asyncio.sleep(0.03)
             assert [e for e in published if isinstance(e, ProviderAudioDelta)] == []
             send_extension1.set()
-            await asyncio.wait_for(audio_count_events[0].wait(), timeout=1.0)
+            await asyncio.wait_for(first_audio.wait(), timeout=1.0)
 
             assert closed_early == []
             assert "Hello." in drained_cleanly
@@ -3937,22 +3936,19 @@ def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_
             await asyncio.sleep(0.02)
             send_turn2.set()
             await asyncio.wait_for(draft2_failed.wait(), timeout=0.2)
-            await asyncio.sleep(0.03)
-            send_extension2.set()
-            await asyncio.wait_for(audio_count_events[1].wait(), timeout=1.0)
+            await asyncio.wait_for(closed.wait(), timeout=1.0)
 
             assert [
-                e for e in published if isinstance(e, PrivacySafeProviderError)
-            ] == []
+                (e.code, e.retryable) for e in published if isinstance(e, PrivacySafeProviderError)
+            ] == [(SafeErrorCode.PROVIDER_UNAVAILABLE, False)]
+            assert client.started_models == [LOCAL_POCKET_TTS_MODEL]
             assert [e.pcm for e in published if isinstance(e, ProviderAudioDelta)] == [
                 b"\x22" * GEMINI_OUTPUT_FRAME_BYTES,
-                b"\x33" * GEMINI_OUTPUT_FRAME_BYTES,
             ]
             assert client.calls == [
                 (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
                 (LOCAL_POCKET_TTS_MODEL, "Hello. How are you?", "en"),
                 (LOCAL_POCKET_TTS_MODEL, "Oops.", "en"),
-                (LOCAL_POCKET_TTS_MODEL, "Oops. Never mind, all good.", "en"),
             ]
         finally:
             await provider.shutdown()

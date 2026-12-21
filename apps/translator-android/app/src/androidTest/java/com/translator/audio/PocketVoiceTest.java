@@ -1,8 +1,12 @@
 package com.translator.audio;
 
+import android.app.Activity;
+import android.app.Instrumentation;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.View;
 
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -10,6 +14,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -20,6 +25,48 @@ public class PocketVoiceTest {
     private static final String[] PROMPTS = {"I ordered 50 tickets.", "We received 47 applications.",
             "We sold 40 books.", "We need 88 tables.", "I have 60 questions.",
             "The train leaves tomorrow morning.", "Please send 13 letters.", "Thank you."};
+
+    @Test public void webCallReturnsVoiceTogetherWithLanguage() {
+        assumeTrue("true".equals(InstrumentationRegistry.getArguments().getString("pocket")));
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context app = instrumentation.getTargetContext();
+        var preferences = app.getSharedPreferences("audio_preferences", Context.MODE_PRIVATE);
+        int original = preferences.getInt("language", 0);
+        boolean saved = preferences.contains("language");
+        Activity main = instrumentation.startActivitySync(new Intent(app, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            for (VoiceMode mode : new VoiceMode[]{VoiceMode.POCKET, VoiceMode.NATIVE}) {
+                var result = new Instrumentation.ActivityResult(Activity.RESULT_OK,
+                        new Intent().putExtra("voice", mode.name()));
+                var monitor = instrumentation.addMonitor(WebCallActivity.class.getName(), result, true);
+                try {
+                    instrumentation.runOnMainSync(() -> {
+                        var buttons = new ArrayList<View>();
+                        main.getWindow().getDecorView().findViewsWithText(
+                                buttons, CallSite.TELEGRAM.title, View.FIND_VIEWS_WITH_TEXT);
+                        assertEquals(1, buttons.size());
+                        assertTrue(buttons.get(0).performClick());
+                        preferences.edit().putInt("language", mode == VoiceMode.POCKET ? 0 : 1).apply();
+                    });
+                    instrumentation.waitForIdleSync();
+                    assertEquals(1, monitor.getHits());
+                    instrumentation.runOnMainSync(() -> {
+                        var matches = new ArrayList<View>();
+                        main.getWindow().getDecorView().findViewsWithText(
+                                matches, "Pocket TTS", View.FIND_VIEWS_WITH_TEXT);
+                        assertEquals(mode == VoiceMode.POCKET ? 1 : 0, matches.size());
+                    });
+                } finally {
+                    instrumentation.removeMonitor(monitor);
+                }
+            }
+        } finally {
+            if (saved) preferences.edit().putInt("language", original).apply();
+            else preferences.edit().remove("language").apply();
+            instrumentation.runOnMainSync(main::finish);
+        }
+    }
 
     @Test public void fullOfflineProfileStreamsAndInterrupts() throws Exception {
         assumeTrue("true".equals(InstrumentationRegistry.getArguments().getString("pocket")));

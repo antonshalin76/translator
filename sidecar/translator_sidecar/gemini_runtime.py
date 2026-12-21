@@ -1237,8 +1237,7 @@ class GeminiLiveProvider:
         segment: _TtsSegment,
     ) -> None:
         emitted_any_audio = False
-        tentative = segment.confirm_future is not None
-        confirmed = not tentative
+        confirmed = segment.confirm_future is None
         discarded = False
         local_stream: Any = None
         try:
@@ -1280,17 +1279,6 @@ class GeminiLiveProvider:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if tentative and not confirmed:
-                await _aclose_if_possible(local_stream)
-                local_stream = None
-                if (
-                    discarded
-                    or session.close_requested
-                    or self._segment_stale(session, segment)
-                ):
-                    return
-                if not await self._await_segment_confirmation(session, segment):
-                    return
             if not session.close_requested and not self._segment_stale(session, segment):
                 if emitted_any_audio:
                     await self._flush_tts_tail(session, mapper, segment)

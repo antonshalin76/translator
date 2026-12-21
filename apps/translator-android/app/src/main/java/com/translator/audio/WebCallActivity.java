@@ -173,6 +173,7 @@ public final class WebCallActivity extends Activity implements WebCallMicrophone
     }
 
     private void applySettings() {
+        setResult(RESULT_OK, new Intent().putExtra("voice", settings.voice.name()));
         translate.setText(ui.getString(R.string.web_call_out, settings.mic.code().toUpperCase(Locale.ROOT)));
         incoming.setText(ui.getString(R.string.web_call_in, settings.speaker.code().toUpperCase(Locale.ROOT)));
         translate.setContentDescription(ui.getString(R.string.web_call_out_desc, settings.mic.language()));
