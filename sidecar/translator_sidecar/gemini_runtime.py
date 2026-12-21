@@ -111,6 +111,7 @@ class _TtsSegment:
     utterance_id: UUID
     turn_id: int = 0
     fallback_epoch: int = 0
+    confirm_future: asyncio.Future[bool] | None = None
 
 
 async def _aclose_if_possible(ait: Any) -> None:
@@ -167,6 +168,7 @@ class _GeminiSession:
     pinned_utterance_id: UUID | None = None
     runner_task: asyncio.Task[None] | None = None
     tts_queue: asyncio.Queue[_TtsSegment] | None = None
+    tts_pending_segments: deque[_TtsSegment] = field(default_factory=deque)
     tts_worker_task: asyncio.Task[None] | None = None
     tts_error: BaseException | None = None
     tts_failed_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -799,11 +801,57 @@ class GeminiLiveProvider:
         )
 
     @staticmethod
+    def _segment_discarded(segment: _TtsSegment) -> bool:
+        fut = segment.confirm_future
+        return fut is not None and fut.done() and (
+            fut.cancelled() or fut.exception() is not None or not fut.result()
+        )
+
+    async def _await_segment_confirmation(
+        self,
+        session: _GeminiSession,
+        segment: _TtsSegment,
+    ) -> bool:
+        confirm_future = segment.confirm_future
+        if confirm_future is None:
+            return True
+        if session.close_requested or self._segment_stale(session, segment):
+            return False
+        if confirm_future.done():
+            return (
+                not confirm_future.cancelled()
+                and confirm_future.exception() is None
+                and bool(confirm_future.result())
+            )
+        close_task = asyncio.create_task(session.close_requested_event.wait())
+        fallback_task = asyncio.create_task(session.tts_fallback_event.wait())
+        try:
+            await asyncio.wait(
+                (confirm_future, close_task, fallback_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (close_task, fallback_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(close_task, fallback_task, return_exceptions=True)
+        if session.close_requested or self._segment_stale(session, segment):
+            return False
+        return (
+            confirm_future.done()
+            and not confirm_future.cancelled()
+            and confirm_future.exception() is None
+            and bool(confirm_future.result())
+        )
+
+    @staticmethod
     def _can_coalesce_segments(
         session: _GeminiSession,
         left: _TtsSegment,
         right: _TtsSegment,
     ) -> bool:
+        if left.confirm_future is not None or right.confirm_future is not None:
+            return False
         if (
             left.stream_id != right.stream_id
             or left.utterance_id != right.utterance_id
@@ -844,6 +892,7 @@ class GeminiLiveProvider:
                     items.append(tts_queue.get_nowait())
                 except asyncio.QueueEmpty:
                     break
+            items = [item for item in items if not self._segment_discarded(item)]
             items.append(segment)
             compacted: list[_TtsSegment] = []
             for item in items:
@@ -926,6 +975,8 @@ class GeminiLiveProvider:
         segment: _TtsSegment,
         pending_segments: deque[_TtsSegment] | None = None,
     ) -> tuple[_TtsSegment, _TtsSegment | None]:
+        if segment.confirm_future is not None:
+            return segment, None
         while True:
             if pending_segments:
                 nxt = pending_segments.popleft()
@@ -1186,17 +1237,29 @@ class GeminiLiveProvider:
         segment: _TtsSegment,
     ) -> None:
         emitted_any_audio = False
-        local_stream = self._local_tts_client.synthesize_stream(
-            model_id=session.voice_clone_tts_model,
-            text=segment.text,
-            target_language_code=session.request.target_language_code,
-        )
+        tentative = segment.confirm_future is not None
+        confirmed = not tentative
+        discarded = False
+        local_stream: Any = None
         try:
+            local_stream = self._local_tts_client.synthesize_stream(
+                model_id=session.voice_clone_tts_model,
+                text=segment.text,
+                target_language_code=session.request.target_language_code,
+            )
             async for raw_pcm in local_stream:
                 if session.close_requested or self._segment_stale(session, segment):
                     return
-                if not raw_pcm:
+                if not raw_pcm or discarded:
                     continue
+                if not confirmed:
+                    confirmed = await self._await_segment_confirmation(session, segment)
+                    if session.close_requested or self._segment_stale(session, segment):
+                        return
+                    if not confirmed:
+                        # Drain obsolete stream to completion so the local worker stays alive.
+                        discarded = True
+                        continue
                 if await self._publish_tts_chunk(session, mapper, segment, raw_pcm):
                     emitted_any_audio = True
                 elif (
@@ -1208,11 +1271,26 @@ class GeminiLiveProvider:
                     # select Case B on subsequent stall so we pad the tail instead of
                     # discarding it and replaying the segment on cloud TTS.
                     emitted_any_audio = True
-            if not session.close_requested and not self._segment_stale(session, segment):
+            if (
+                confirmed
+                and not session.close_requested
+                and not self._segment_stale(session, segment)
+            ):
                 await self._flush_tts_tail(session, mapper, segment)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if tentative and not confirmed:
+                await _aclose_if_possible(local_stream)
+                local_stream = None
+                if (
+                    discarded
+                    or session.close_requested
+                    or self._segment_stale(session, segment)
+                ):
+                    return
+                if not await self._await_segment_confirmation(session, segment):
+                    return
             if not session.close_requested and not self._segment_stale(session, segment):
                 if emitted_any_audio:
                     await self._flush_tts_tail(session, mapper, segment)
@@ -1463,7 +1541,8 @@ class GeminiLiveProvider:
                 )
             )
         )
-        pending_segments: deque[_TtsSegment] = deque()
+        pending_segments = session.tts_pending_segments
+        pending_segments.clear()
         prefetch_slot: list[_CloudPrefetch | None] = [None]
 
         async def _cancel_prefetch(*, requeue_front: bool = False) -> None:
@@ -1510,7 +1589,14 @@ class GeminiLiveProvider:
                         if active_prefetch is not None:
                             await active_prefetch.cancel()
                         await _purge_stale_work()
-                        session.tts_in_flight = False
+                        session.tts_in_flight = (
+                            bool(pending_segments) or prefetch_slot[0] is not None
+                        )
+                        continue
+                    if self._segment_discarded(segment):
+                        session.tts_in_flight = (
+                            bool(pending_segments) or prefetch_slot[0] is not None
+                        )
                         continue
 
                     session.tts_in_flight = True
@@ -1574,6 +1660,13 @@ class GeminiLiveProvider:
                                     )
                                     await _purge_stale_work()
                                     continue
+                        elif (
+                            segment.confirm_future is not None
+                            and not await self._await_segment_confirmation(
+                                session, segment
+                            )
+                        ):
+                            continue
 
                         # If local Qwen3-TTS failed initial startup or exited between segments
                         # while idle, schedule bounded recovery in the background while routing
@@ -1736,6 +1829,7 @@ class GeminiLiveProvider:
                 session.tts_failed_event.set()
         finally:
             await _cancel_prefetch()
+            pending_segments.clear()
             session.tts_in_flight = False
             mapper.reset_partial_audio()
             mapper.rollback_audio_sequence(session.committed_audio_sequence)
@@ -1778,6 +1872,7 @@ class GeminiLiveProvider:
             return None
         idle_timer: asyncio.TimerHandle | None = None
         segmenter_turn_id: int | None = None
+        tentative_draft: _TtsSegment | None = None
 
         def cancel_idle_timer() -> None:
             nonlocal idle_timer
@@ -1785,21 +1880,95 @@ class GeminiLiveProvider:
                 idle_timer.cancel()
                 idle_timer = None
 
+        def discard_tentative_draft() -> None:
+            nonlocal tentative_draft
+            draft = tentative_draft
+            tentative_draft = None
+            if (
+                draft is not None
+                and draft.confirm_future is not None
+                and not draft.confirm_future.done()
+            ):
+                draft.confirm_future.set_result(False)
+
+        def tentative_draft_matches(text: str | None, owner_turn_id: int) -> bool:
+            return (
+                tentative_draft is not None
+                and text is not None
+                and tentative_draft.confirm_future is not None
+                and not tentative_draft.confirm_future.done()
+                and tentative_draft.text == text
+                and tentative_draft.stream_id == session.stream_id
+                and tentative_draft.utterance_id == session.utterance_id
+                and tentative_draft.turn_id == owner_turn_id
+                and tentative_draft.fallback_epoch == session.tts_fallback_epoch
+            )
+
+        def maybe_prepare_tentative_draft() -> None:
+            nonlocal tentative_draft
+            if (
+                tentative_draft is not None
+                or segmenter is None
+                or session.tts_queue is None
+                or session.close_requested
+                or session.tts_fallback_active
+                or stop_connection.is_set()
+                or not is_local_pocket_tts_model(session.voice_clone_tts_model)
+                or not session.local_language_supported
+                or session.tts_in_flight
+                or not session.tts_queue.empty()
+                or bool(session.tts_pending_segments)
+                or segmenter.cloud_idle_ms() != 250
+            ):
+                return
+            draft_text = segmenter.peek()
+            if not draft_text:
+                return
+            owner_turn_id = (
+                segmenter_turn_id
+                if segmenter_turn_id is not None
+                else session.current_turn_id
+            )
+            if not self._effective_route_is_local(session, owner_turn_id):
+                return
+            draft = _TtsSegment(
+                text=draft_text,
+                stream_id=session.stream_id,
+                utterance_id=session.utterance_id,
+                turn_id=owner_turn_id,
+                fallback_epoch=session.tts_fallback_epoch,
+                confirm_future=loop.create_future(),
+            )
+            try:
+                session.tts_queue.put_nowait(draft)
+            except asyncio.QueueFull:
+                return
+            tentative_draft = draft
+
         def clear_segmenter() -> None:
             nonlocal segmenter_turn_id
+            discard_tentative_draft()
             if segmenter is not None:
                 segmenter.clear()
             segmenter_turn_id = None
 
         def flush_segmenter(fallback_turn_id: int) -> None:
-            nonlocal segmenter_turn_id
+            nonlocal segmenter_turn_id, tentative_draft
             if segmenter is None:
+                discard_tentative_draft()
                 return
             flushed = segmenter.flush()
             owner_turn_id = (
                 segmenter_turn_id if segmenter_turn_id is not None else fallback_turn_id
             )
             segmenter_turn_id = None
+            if flushed and tentative_draft_matches(flushed, owner_turn_id):
+                draft = tentative_draft
+                tentative_draft = None
+                assert draft is not None and draft.confirm_future is not None
+                draft.confirm_future.set_result(True)
+                return
+            discard_tentative_draft()
             if flushed:
                 self._enqueue_tts_segment(session, flushed, turn_id=owner_turn_id)
 
@@ -1812,10 +1981,15 @@ class GeminiLiveProvider:
                 or session.tts_fallback_active
                 or stop_connection.is_set()
             ):
+                discard_tentative_draft()
                 return
             flush_segmenter(session.current_turn_id)
 
-        def arm_idle_timer(delay_ms: int | None = None) -> None:
+        def arm_idle_timer(
+            delay_ms: int | None = None,
+            *,
+            allow_tentative: bool = True,
+        ) -> None:
             nonlocal idle_timer
             cancel_idle_timer()
             if (
@@ -1836,6 +2010,8 @@ class GeminiLiveProvider:
                     effective_ms / 1000.0,
                     on_idle_flush,
                 )
+                if allow_tentative and delay_ms is None:
+                    maybe_prepare_tentative_draft()
 
         async def send_pending() -> None:
             if not session.pending_input_batch:
@@ -1873,7 +2049,7 @@ class GeminiLiveProvider:
                 if len(session.pending_input_batch) >= max_batch_bytes:
                     await send_pending()
 
-        async def receiver() -> None:
+        async def receive_messages() -> None:
             nonlocal go_away_seen, healthy_traffic, segmenter_turn_id
             mapper = session.mapper
             assert mapper is not None
@@ -1891,6 +2067,26 @@ class GeminiLiveProvider:
                         go_away_seen = True
                     server_content = getattr(message, "server_content", None)
                     turn_done = _is_interaction_complete(server_content)
+                    pocket_tts = (
+                        segmenter is not None
+                        and is_local_pocket_tts_model(session.voice_clone_tts_model)
+                    )
+                    out_text, out_finished = (
+                        extract_output_transcription(message)
+                        if segmenter is not None
+                        else ("", False)
+                    )
+                    # Cancel/clear pending Pocket text before any await can fire its old idle timer.
+                    discard_output = pocket_tts and (
+                        bool(getattr(server_content, "interrupted", False))
+                        or (go_away_seen and not turn_done and not out_finished)
+                    )
+                    if discard_output:
+                        cancel_idle_timer()
+                        clear_segmenter()
+                        out_text, out_finished = "", False
+                    elif pocket_tts and (out_text or out_finished or turn_done):
+                        cancel_idle_timer()
                     language = extract_source_language(server_content)
                     if language and language != session.source_language:
                         async with session.publish_lock:
@@ -1961,7 +2157,6 @@ class GeminiLiveProvider:
 
                         if not handled_in_fallback:
                             msg_turn_id = session.current_turn_id
-                            out_text, out_finished = extract_output_transcription(message)
                             if out_text:
                                 healthy_traffic = True
                                 cancel_idle_timer()
@@ -1980,11 +2175,20 @@ class GeminiLiveProvider:
                                     if segmenter_turn_id is None
                                     else max(segmenter_turn_id, msg_turn_id)
                                 )
-                                for seg in segmenter.push(
+                                pushed = segmenter.push(
                                     out_text,
                                     min_chars=effective_min_chars(),
                                     clause_min_chars=effective_clause_min_chars(),
+                                )
+                                if tentative_draft is not None and (
+                                    pushed
+                                    or not tentative_draft_matches(
+                                        segmenter.peek(), segmenter_turn_id
+                                    )
+                                    or segmenter.cloud_idle_ms() != 250
                                 ):
+                                    discard_tentative_draft()
+                                for seg in pushed:
                                     self._enqueue_tts_segment(
                                         session, seg, turn_id=segmenter_turn_id
                                     )
@@ -1992,7 +2196,11 @@ class GeminiLiveProvider:
                                         segmenter_turn_id = msg_turn_id
                                 if not segmenter.has_buffered_text():
                                     segmenter_turn_id = None
-                                arm_idle_timer()
+                                arm_idle_timer(
+                                    allow_tentative=not (
+                                        go_away_seen or out_finished or turn_done
+                                    )
+                                )
                             if go_away_seen:
                                 cancel_idle_timer()
                                 flush_segmenter(msg_turn_id)
@@ -2021,6 +2229,7 @@ class GeminiLiveProvider:
                                         healthy_traffic = True
                                         await self._publish_batch_events(session, mapped)
                             if turn_done:
+                                discard_tentative_draft()
                                 async with session.publish_lock:
                                     session.current_turn_id += 1
                                     session.current_turn_suppressed_native_audio = False
@@ -2050,6 +2259,12 @@ class GeminiLiveProvider:
                         interaction_complete = True
                 if not yielded_any or not interaction_complete:
                     return
+
+        async def receiver() -> None:
+            try:
+                await receive_messages()
+            finally:
+                cancel_idle_timer()
 
         async def watch_reload() -> None:
             nonlocal config_reload_seen
@@ -2084,7 +2299,11 @@ class GeminiLiveProvider:
             stop_connection.set()
             cancel_idle_timer()
             if segmenter is not None:
-                if not session.close_requested and not session.tts_fallback_active:
+                if (
+                    not is_local_pocket_tts_model(session.voice_clone_tts_model)
+                    and not session.close_requested
+                    and not session.tts_fallback_active
+                ):
                     flush_segmenter(session.current_turn_id)
                 clear_segmenter()
             for task in tasks:

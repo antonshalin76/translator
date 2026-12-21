@@ -7,6 +7,7 @@ import java.util.function.Consumer;
 
 final class VoicePhrases {
     static final int MAX_BYTES = 240;
+    static final int TERMINAL_IDLE_MS = 250;
     private static final int SOFT_BYTES = 160;
 
     private final StringBuilder pending = new StringBuilder();
@@ -29,6 +30,10 @@ final class VoicePhrases {
         }
     }
 
+    String pendingText() {
+        return pending.toString();
+    }
+
     void clear() {
         pending.setLength(0);
     }
@@ -40,7 +45,7 @@ final class VoicePhrases {
             char c = pending.charAt(i);
             if (Character.isWhitespace(c) || Character.isSpaceChar(c) || "\"')]}»”’".indexOf(c) >= 0) continue;
             if (c == '.' && i > 0 && Character.isDigit(pending.charAt(i - 1))) break;
-            if (".!?。！？".indexOf(c) >= 0) return 250;
+            if (".!?。！？".indexOf(c) >= 0) return TERMINAL_IDLE_MS;
             break;
         }
         return 1600;

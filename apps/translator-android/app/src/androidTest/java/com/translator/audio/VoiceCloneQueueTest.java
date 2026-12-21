@@ -11,10 +11,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.OkHttpClient;
 import okhttp3.HttpUrl;
@@ -26,6 +28,7 @@ import okhttp3.tls.HandshakeCertificates;
 import okhttp3.tls.HeldCertificate;
 import okio.Buffer;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -73,6 +76,178 @@ public final class VoiceCloneQueueTest {
             awaitIdleFlush();
             send(voice, "fox", true, errors);
         }, Collections.singletonList("red fox"));
+    }
+
+    @Test
+    public void pocketSpeculativeDraftOverlapsIdleWindowAndConfirms() throws Exception {
+        List<String> runs = new CopyOnWriteArrayList<>();
+        CountDownLatch reachedSink = new CountDownLatch(1);
+        BlockingQueue<byte[]> played = new LinkedBlockingQueue<>();
+        BlockingQueue<Integer> errors = new LinkedBlockingQueue<>();
+        VoiceClone voice = new VoiceClone(new VoiceClone.LocalVoice() {
+            @Override public int error(String language) { return 0; }
+            @Override public void run(int turn, String text, VoicePcm.Sink sink) throws InterruptedException {
+                runs.add(text);
+                reachedSink.countDown();
+                assertTrue(sink.play(new byte[]{1, 2}));
+            }
+            @Override public void cancel(int next, boolean closing) {}
+        });
+        try {
+            voice.accept(transcript("Hello.", false), (generation, pcm) -> {
+                assertEquals(0, generation);
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            // Synthesis must start before the 250 ms confirmation window expires, without playing early.
+            assertTrue(reachedSink.await(150, TimeUnit.MILLISECONDS));
+            assertNull(played.poll(50, TimeUnit.MILLISECONDS));
+            byte[] emitted = played.poll(2, TimeUnit.SECONDS);
+            assertNotNull(emitted);
+            assertArrayEquals(new byte[]{1, 2}, emitted);
+            assertNull(played.poll(150, TimeUnit.MILLISECONDS));
+            assertEquals(Collections.singletonList("Hello."), runs);
+            assertNull(errors.poll());
+        } finally {
+            voice.close();
+        }
+    }
+
+    @Test
+    public void pocketEmptyTurnCompleteConfirmsDraftWithoutDoubleSynthesis() throws Exception {
+        List<String> runs = new CopyOnWriteArrayList<>();
+        CountDownLatch reachedSink = new CountDownLatch(1);
+        BlockingQueue<byte[]> played = new LinkedBlockingQueue<>();
+        BlockingQueue<Integer> errors = new LinkedBlockingQueue<>();
+        VoiceClone voice = new VoiceClone(new VoiceClone.LocalVoice() {
+            @Override public int error(String language) { return 0; }
+            @Override public void run(int turn, String text, VoicePcm.Sink sink) throws InterruptedException {
+                runs.add(text);
+                reachedSink.countDown();
+                assertTrue(sink.play(new byte[]{3, 4}));
+            }
+            @Override public void cancel(int next, boolean closing) {}
+        });
+        try {
+            voice.accept(transcript("Hello.", false), (generation, pcm) -> {
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            assertTrue(reachedSink.await(150, TimeUnit.MILLISECONDS));
+            voice.accept(new JSONObject().put("turnComplete", true), (generation, pcm) -> {
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            byte[] emitted = played.poll(2, TimeUnit.SECONDS);
+            assertNotNull(emitted);
+            assertArrayEquals(new byte[]{3, 4}, emitted);
+            assertNull(played.poll(350, TimeUnit.MILLISECONDS));
+            assertEquals(Collections.singletonList("Hello."), runs);
+            assertNull(errors.poll());
+        } finally {
+            voice.close();
+        }
+    }
+
+    @Test
+    public void pocketNewTextInvalidatesDraftDrainsSilentlyAndPlaysUpdatedPhrase() throws Exception {
+        List<String> runs = new CopyOnWriteArrayList<>();
+        CountDownLatch reachedSink = new CountDownLatch(1);
+        CountDownLatch staleDrained = new CountDownLatch(1);
+        AtomicBoolean staleSinkTrue = new AtomicBoolean();
+        AtomicInteger cancels = new AtomicInteger();
+        BlockingQueue<byte[]> played = new LinkedBlockingQueue<>();
+        BlockingQueue<Integer> errors = new LinkedBlockingQueue<>();
+        VoiceClone voice = new VoiceClone(new VoiceClone.LocalVoice() {
+            @Override public int error(String language) { return 0; }
+            @Override public void run(int turn, String text, VoicePcm.Sink sink) throws InterruptedException {
+                runs.add(text);
+                if ("Hello.".equals(text)) {
+                    reachedSink.countDown();
+                    staleSinkTrue.set(sink.play(new byte[]{1, 0}) && sink.play(new byte[]{2, 0}));
+                    staleDrained.countDown();
+                } else {
+                    assertTrue(sink.play(new byte[]{9, 8}));
+                }
+            }
+            @Override public void cancel(int next, boolean closing) {
+                cancels.incrementAndGet();
+            }
+        });
+        try {
+            voice.accept(transcript("Hello.", false), (generation, pcm) -> {
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            assertTrue(reachedSink.await(150, TimeUnit.MILLISECONDS));
+            voice.accept(transcript(" World.", false), (generation, pcm) -> {
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            assertTrue(staleDrained.await(2, TimeUnit.SECONDS));
+            assertTrue(staleSinkTrue.get());
+            assertEquals(0, cancels.get());
+            byte[] emitted = played.poll(2, TimeUnit.SECONDS);
+            assertNotNull(emitted);
+            assertArrayEquals(new byte[]{9, 8}, emitted);
+            assertEquals(List.of("Hello.", "Hello. World."), runs);
+            assertEquals(0, cancels.get());
+            assertNull(errors.poll());
+        } finally {
+            voice.close();
+        }
+    }
+
+    @Test
+    public void pocketFinishTransportDiscardsUnconfirmedDraftAndAllowsRepeat() throws Exception {
+        List<String> runs = new CopyOnWriteArrayList<>();
+        CountDownLatch reachedSink = new CountDownLatch(1);
+        CountDownLatch staleDrained = new CountDownLatch(1);
+        AtomicBoolean staleSinkTrue = new AtomicBoolean();
+        BlockingQueue<byte[]> played = new LinkedBlockingQueue<>();
+        BlockingQueue<Integer> errors = new LinkedBlockingQueue<>();
+        VoiceClone voice = new VoiceClone(new VoiceClone.LocalVoice() {
+            @Override public int error(String language) { return 0; }
+            @Override public void run(int turn, String text, VoicePcm.Sink sink) throws InterruptedException {
+                runs.add(text);
+                if (runs.size() == 1) {
+                    reachedSink.countDown();
+                    staleSinkTrue.set(sink.play(new byte[]{1, 0}));
+                    staleDrained.countDown();
+                } else {
+                    assertTrue(sink.play(new byte[]{5, 6}));
+                }
+            }
+            @Override public void cancel(int next, boolean closing) {}
+        });
+        try {
+            voice.accept(transcript("Hello.", false), (generation, pcm) -> {
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            assertTrue(reachedSink.await(150, TimeUnit.MILLISECONDS));
+            voice.finishTransport();
+            assertTrue(staleDrained.await(2, TimeUnit.SECONDS));
+            assertTrue(staleSinkTrue.get());
+            assertNull(played.poll(350, TimeUnit.MILLISECONDS));
+
+            voice.accept(transcript("Hello.", true), (generation, pcm) -> {
+                played.add(pcm);
+                return true;
+            }, errors::add);
+            byte[] emitted = played.poll(2, TimeUnit.SECONDS);
+            assertNotNull(emitted);
+            assertArrayEquals(new byte[]{5, 6}, emitted);
+            assertEquals(List.of("Hello.", "Hello."), runs);
+            assertNull(errors.poll());
+        } finally {
+            voice.close();
+        }
+    }
+
+    private static JSONObject transcript(String text, boolean finished) throws Exception {
+        return new JSONObject().put("outputTranscription",
+                new JSONObject().put("text", text).put("finished", finished));
     }
 
     private static void awaitIdleFlush() throws InterruptedException {

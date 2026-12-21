@@ -91,12 +91,18 @@ def _live_msg(
     native_pcm: bytes | None = None,
     turn_complete: bool = False,
     finished: bool = False,
+    source_language: str | None = None,
 ) -> Any:
     model_turn = (
         SimpleNamespace(
             parts=[SimpleNamespace(inline_data=SimpleNamespace(data=native_pcm))]
         )
         if native_pcm is not None
+        else None
+    )
+    in_tr = (
+        SimpleNamespace(language_code=source_language)
+        if source_language is not None
         else None
     )
     out_tr = (
@@ -107,7 +113,7 @@ def _live_msg(
     return SimpleNamespace(
         server_content=SimpleNamespace(
             model_turn=model_turn,
-            input_transcription=None,
+            input_transcription=in_tr,
             output_transcription=out_tr,
             turn_complete=turn_complete,
         )
@@ -3627,5 +3633,694 @@ for line in sys.stdin:
             await asyncio.wait_for(outer, timeout=3.0)
         assert cleanup_reached_after_stop is True
         assert c3._proc is None
+
+    asyncio.run(run())
+
+
+# --- Pocket tentative pre-synthesis during 250ms final-punctuation idle window ---
+
+
+def test_pocket_tentative_starts_before_idle_and_publishes_only_after_confirm() -> None:
+    seg = TranslationSegmenter(min_chars=16, max_chars=480)
+    assert seg.peek() is None
+    assert seg.push("...") == []
+    assert seg.peek() is None
+    assert seg.flush() is None
+    assert seg.push("Hello.") == []
+    assert seg.peek() == "Hello."
+    assert seg.peek() == "Hello."  # peek must not consume buffer
+    assert seg.flush() == "Hello."
+    assert seg.peek() is None
+
+    async def run() -> None:
+        client = _FakeLocalClient()
+        synth_started = asyncio.Event()
+        audio_published = asyncio.Event()
+        published: list[object] = []
+        chunk1 = b"\x51" * (GEMINI_OUTPUT_FRAME_BYTES // 2)
+        chunk2 = b"\x52" * (GEMINI_OUTPUT_FRAME_BYTES // 2 + 20)
+
+        async def synth(model_id: str, text: str, lang: str):
+            synth_started.set()
+            yield chunk1
+            yield chunk2
+
+        client.synth_handler = synth
+
+        class Live:
+            async def receive(self):
+                yield _live_msg(text="Hello.")
+                await asyncio.Event().wait()
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            yield Live()
+
+        async def publish(batch, commit):
+            published.extend(batch)
+            commit()
+            if any(isinstance(e, ProviderAudioDelta) for e in batch):
+                audio_published.set()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=1.0),
+            environ={"GEMINI_API_KEY": "fake-key"},
+            session_factory=connect,
+            local_tts_client=client,  # type: ignore[arg-type]
+        )
+        try:
+            req = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            await provider.open_session(req, publish)
+            started_at = time.monotonic()
+            await asyncio.wait_for(synth_started.wait(), timeout=0.15)
+            # Synthesis started before the 250ms idle timer, yet nothing may be published yet.
+            await asyncio.sleep(0.08)
+            assert [e for e in published if isinstance(e, ProviderAudioDelta)] == []
+            assert time.monotonic() - started_at < 0.24
+
+            await asyncio.wait_for(audio_published.wait(), timeout=1.0)
+            await asyncio.sleep(0.05)
+            raw_expected = chunk1 + chunk2
+            expected_frames = [
+                raw_expected[:GEMINI_OUTPUT_FRAME_BYTES],
+                raw_expected[GEMINI_OUTPUT_FRAME_BYTES:].ljust(
+                    GEMINI_OUTPUT_FRAME_BYTES, b"\0"
+                ),
+            ]
+            assert [
+                e.pcm for e in published if isinstance(e, ProviderAudioDelta)
+            ] == expected_frames
+            assert client.calls == [(LOCAL_POCKET_TTS_MODEL, "Hello.", "en")]
+        finally:
+            await provider.shutdown()
+
+        # Guard: Qwen and non-final punctuation (1600ms) must NOT pre-synthesize before idle.
+        for model_id, text in (
+            (LOCAL_QWEN3_TTS_1_7B_MODEL, "Hello."),
+            (LOCAL_POCKET_TTS_MODEL, "Hello"),
+        ):
+            guard_client = _FakeLocalClient()
+            guard_started = asyncio.Event()
+
+            async def guard_synth(*args):
+                guard_started.set()
+                yield b"\x53" * GEMINI_OUTPUT_FRAME_BYTES
+
+            guard_client.synth_handler = guard_synth
+
+            class GuardLive:
+                async def receive(self):
+                    yield _live_msg(text=text)
+                    await asyncio.Event().wait()
+
+            @contextlib.asynccontextmanager
+            async def guard_connect(*args):
+                yield GuardLive()
+
+            async def guard_publish(batch, commit):
+                commit()
+
+            guard_prov = GeminiLiveProvider(
+                GeminiLiveConfig(connect_timeout_s=1.0),
+                environ={"GEMINI_API_KEY": "fake-key"},
+                session_factory=guard_connect,
+                local_tts_client=guard_client,  # type: ignore[arg-type]
+            )
+            try:
+                await guard_prov.open_session(
+                    _open_local_request(voice_clone_tts_model=model_id),
+                    guard_publish,
+                )
+                await asyncio.sleep(0.12)
+                assert not guard_started.is_set()
+                assert guard_client.calls == []
+            finally:
+                await guard_prov.shutdown()
+
+    asyncio.run(run())
+
+
+def test_pocket_tentative_exact_once_confirm_and_duplicate_phrase_in_separate_turns() -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        turn0_started = asyncio.Event()
+        turn0_finish = asyncio.Event()
+        turn1_send = asyncio.Event()
+        turn1_started = asyncio.Event()
+        turn1_finish = asyncio.Event()
+        published_audio: list[bytes] = []
+        audio_events = [asyncio.Event(), asyncio.Event()]
+        call_index = 0
+
+        async def synth(model_id: str, text: str, lang: str):
+            nonlocal call_index
+            idx = call_index
+            call_index += 1
+            if idx == 0:
+                turn0_started.set()
+                yield b"\x61" * GEMINI_OUTPUT_FRAME_BYTES
+            else:
+                turn1_started.set()
+                yield b"\x62" * GEMINI_OUTPUT_FRAME_BYTES
+
+        client.synth_handler = synth
+
+        class Live:
+            async def receive(self):
+                # Turn 0: confirm via finished/turn_complete before 250ms idle.
+                yield _live_msg(text="Hello.")
+                await turn0_finish.wait()
+                yield _live_msg(finished=True, turn_complete=True)
+                # Turn 1: same phrase, confirm via 250ms idle, then late turn_complete.
+                await turn1_send.wait()
+                yield _live_msg(text="Hello.")
+                await turn1_finish.wait()
+                yield _live_msg(turn_complete=True)
+                await asyncio.Event().wait()
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            yield Live()
+
+        async def publish(batch, commit):
+            for event in batch:
+                if isinstance(event, ProviderAudioDelta):
+                    published_audio.append(event.pcm)
+                    if len(published_audio) <= len(audio_events):
+                        audio_events[len(published_audio) - 1].set()
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=1.0),
+            environ={"GEMINI_API_KEY": "fake-key"},
+            session_factory=connect,
+            local_tts_client=client,  # type: ignore[arg-type]
+        )
+        try:
+            req = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            await provider.open_session(req, publish)
+
+            await asyncio.wait_for(turn0_started.wait(), timeout=0.2)
+            await asyncio.sleep(0.05)
+            assert published_audio == []
+            turn0_finish.set()
+            await asyncio.wait_for(audio_events[0].wait(), timeout=1.0)
+            await asyncio.sleep(0.05)
+            assert published_audio == [b"\x61" * GEMINI_OUTPUT_FRAME_BYTES]
+
+            turn1_send.set()
+            await asyncio.wait_for(turn1_started.wait(), timeout=0.2)
+            await asyncio.sleep(0.05)
+            assert len(published_audio) == 1
+            # Let the 250ms idle timer confirm turn 1, then send turn_complete.
+            await asyncio.wait_for(audio_events[1].wait(), timeout=1.0)
+            turn1_finish.set()
+            await asyncio.sleep(0.08)
+
+            assert published_audio == [
+                b"\x61" * GEMINI_OUTPUT_FRAME_BYTES,
+                b"\x62" * GEMINI_OUTPUT_FRAME_BYTES,
+            ]
+            assert client.calls == [
+                (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
+                (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
+            ]
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+def test_pocket_tentative_extension_drains_cleanly_and_invalid_draft_error_does_not_poison() -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        draft1_chunk1 = asyncio.Event()
+        send_extension1 = asyncio.Event()
+        draft2_failed = asyncio.Event()
+        send_extension2 = asyncio.Event()
+        send_turn2 = asyncio.Event()
+        drained_cleanly: list[str] = []
+        closed_early: list[str] = []
+        published: list[object] = []
+        audio_count_events = [asyncio.Event(), asyncio.Event()]
+
+        async def synth(model_id: str, text: str, lang: str):
+            completed = False
+            try:
+                if text == "Hello.":
+                    draft1_chunk1.set()
+                    yield b"\x11" * GEMINI_OUTPUT_FRAME_BYTES
+                    yield b"\x12" * GEMINI_OUTPUT_FRAME_BYTES
+                elif text == "Oops.":
+                    draft2_failed.set()
+                    raise LocalTtsError("bad_draft")
+                elif text == "Hello. How are you?":
+                    yield b"\x22" * GEMINI_OUTPUT_FRAME_BYTES
+                else:
+                    yield b"\x33" * GEMINI_OUTPUT_FRAME_BYTES
+                completed = True
+            finally:
+                if completed:
+                    drained_cleanly.append(text)
+                elif text == "Hello.":
+                    closed_early.append(text)
+
+        client.synth_handler = synth
+
+        class Live:
+            async def receive(self):
+                # Turn 0: short draft extended before 250ms timeout.
+                yield _live_msg(text="Hello.")
+                await send_extension1.wait()
+                yield _live_msg(text=" How are you?", turn_complete=True)
+                # Turn 1: short draft raises LocalTtsError before confirmation, then extended.
+                await send_turn2.wait()
+                yield _live_msg(text="Oops.")
+                await send_extension2.wait()
+                yield _live_msg(text=" Never mind, all good.", turn_complete=True)
+                await asyncio.Event().wait()
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            yield Live()
+
+        async def publish(batch, commit):
+            published.extend(batch)
+            audio_count = sum(1 for e in published if isinstance(e, ProviderAudioDelta))
+            for idx, ev in enumerate(audio_count_events, start=1):
+                if audio_count >= idx:
+                    ev.set()
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=1.0),
+            environ={"GEMINI_API_KEY": "fake-key"},
+            session_factory=connect,
+            local_tts_client=client,  # type: ignore[arg-type]
+        )
+        try:
+            req = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            await provider.open_session(req, publish)
+
+            await asyncio.wait_for(draft1_chunk1.wait(), timeout=0.2)
+            await asyncio.sleep(0.03)
+            assert [e for e in published if isinstance(e, ProviderAudioDelta)] == []
+            send_extension1.set()
+            await asyncio.wait_for(audio_count_events[0].wait(), timeout=1.0)
+
+            assert closed_early == []
+            assert "Hello." in drained_cleanly
+            assert [e.pcm for e in published if isinstance(e, ProviderAudioDelta)] == [
+                b"\x22" * GEMINI_OUTPUT_FRAME_BYTES
+            ]
+
+            await asyncio.sleep(0.02)
+            send_turn2.set()
+            await asyncio.wait_for(draft2_failed.wait(), timeout=0.2)
+            await asyncio.sleep(0.03)
+            send_extension2.set()
+            await asyncio.wait_for(audio_count_events[1].wait(), timeout=1.0)
+
+            assert [
+                e for e in published if isinstance(e, PrivacySafeProviderError)
+            ] == []
+            assert [e.pcm for e in published if isinstance(e, ProviderAudioDelta)] == [
+                b"\x22" * GEMINI_OUTPUT_FRAME_BYTES,
+                b"\x33" * GEMINI_OUTPUT_FRAME_BYTES,
+            ]
+            assert client.calls == [
+                (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
+                (LOCAL_POCKET_TTS_MODEL, "Hello. How are you?", "en"),
+                (LOCAL_POCKET_TTS_MODEL, "Oops.", "en"),
+                (LOCAL_POCKET_TTS_MODEL, "Oops. Never mind, all good.", "en"),
+            ]
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "disconnect",
+        "go_away",
+        "interrupt",
+        "interrupt_complete",
+        "partial_disconnect",
+        "extended_disconnect",
+    ],
+)
+def test_pocket_tentative_disconnect_before_confirm_discards_and_reconnect_speaks_once(
+    boundary: str,
+) -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        confirmed_done = asyncio.Event()
+        draft_started = asyncio.Event()
+        draft_drained = asyncio.Event()
+        reconnected = asyncio.Event()
+        reconnect_spoken = asyncio.Event()
+        allow_reconnect_text = asyncio.Event()
+        published_audio: list[bytes] = []
+        hello_attempt = 0
+        closed_early = False
+
+        async def synth(model_id: str, text: str, lang: str):
+            nonlocal hello_attempt, closed_early
+            if text == "Already confirmed first sentence.":
+                yield b"\x21" * GEMINI_OUTPUT_FRAME_BYTES
+                return
+            if text != "Hello.":
+                yield b"\x77" * GEMINI_OUTPUT_FRAME_BYTES
+                return
+            attempt = hello_attempt
+            hello_attempt += 1
+            completed = False
+            try:
+                if attempt == 0 and boundary != "partial_disconnect":
+                    draft_started.set()
+                    yield b"\x33" * GEMINI_OUTPUT_FRAME_BYTES
+                    yield b"\x34" * GEMINI_OUTPUT_FRAME_BYTES
+                else:
+                    yield b"\x44" * GEMINI_OUTPUT_FRAME_BYTES
+                completed = True
+            finally:
+                if attempt == 0 and boundary != "partial_disconnect":
+                    if completed:
+                        draft_drained.set()
+                    else:
+                        closed_early = True
+
+        client.synth_handler = synth
+        conn_num = 0
+
+        class Live1:
+            async def receive(self):
+                yield _live_msg(text="Already confirmed first sentence.")
+                await confirmed_done.wait()
+                await asyncio.sleep(0.02)
+                if boundary == "partial_disconnect":
+                    yield _live_msg(text="I didn't agree to")
+                    await asyncio.sleep(0.03)
+                    raise ConnectionError("abrupt_disconnect_partial")
+                yield _live_msg(text="Hello.")
+                await asyncio.wait_for(draft_started.wait(), timeout=0.15)
+                if boundary == "extended_disconnect":
+                    yield _live_msg(text=" additional")
+                    await asyncio.wait_for(draft_drained.wait(), timeout=0.5)
+                    await asyncio.sleep(0.03)
+                    raise ConnectionError("abrupt_disconnect_after_extension")
+                await asyncio.sleep(0.03)
+                if boundary == "disconnect":
+                    raise ConnectionError("abrupt_disconnect_before_idle")
+                if boundary == "go_away":
+                    yield SimpleNamespace(go_away=object(), server_content=None)
+                    return
+                interrupted = _live_msg(turn_complete=boundary == "interrupt_complete")
+                interrupted.server_content.interrupted = True
+                yield interrupted
+                await allow_reconnect_text.wait()
+                yield _live_msg(text="Hello.")
+                await asyncio.Event().wait()
+
+        class Live2:
+            async def receive(self):
+                reconnected.set()
+                await allow_reconnect_text.wait()
+                yield _live_msg(text="Hello.")
+                await asyncio.Event().wait()
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            nonlocal conn_num
+            conn_num += 1
+            yield Live1() if conn_num == 1 else Live2()
+
+        async def publish(batch, commit):
+            for event in batch:
+                if isinstance(event, ProviderAudioDelta):
+                    published_audio.append(event.pcm)
+                    if event.pcm == b"\x21" * GEMINI_OUTPUT_FRAME_BYTES:
+                        confirmed_done.set()
+                    elif event.pcm == b"\x44" * GEMINI_OUTPUT_FRAME_BYTES:
+                        reconnect_spoken.set()
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(
+                connect_timeout_s=1.0,
+                reconnect_backoff_base_s=0.02,
+            ),
+            environ={"GEMINI_API_KEY": "fake-key"},
+            session_factory=connect,
+            local_tts_client=client,  # type: ignore[arg-type]
+        )
+        try:
+            req = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            await provider.open_session(req, publish)
+
+            if boundary in {"partial_disconnect", "extended_disconnect"}:
+                await asyncio.wait_for(reconnected.wait(), timeout=1.0)
+            if boundary != "partial_disconnect":
+                await asyncio.wait_for(draft_drained.wait(), timeout=1.0)
+            assert not closed_early
+            # Unconfirmed text must NOT be flushed by finally on disconnect; confirmed audio stays.
+            assert published_audio == [b"\x21" * GEMINI_OUTPUT_FRAME_BYTES]
+
+            allow_reconnect_text.set()
+            await asyncio.wait_for(reconnect_spoken.wait(), timeout=1.0)
+            await asyncio.sleep(0.05)
+            assert published_audio == [
+                b"\x21" * GEMINI_OUTPUT_FRAME_BYTES,
+                b"\x44" * GEMINI_OUTPUT_FRAME_BYTES,
+            ]
+            expected_calls = [
+                (LOCAL_POCKET_TTS_MODEL, "Already confirmed first sentence.", "en"),
+                (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
+            ]
+            if boundary != "partial_disconnect":
+                expected_calls.append((LOCAL_POCKET_TTS_MODEL, "Hello.", "en"))
+            assert client.calls == expected_calls
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "extension",
+        "confirm_finished",
+        "confirm_turn_done",
+        "unrelated_language",
+        "interrupt",
+        "unconfirmed_go_away",
+    ],
+)
+def test_pocket_tentative_receive_timer_guard_across_blocked_health_publish(
+    case: str,
+) -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        draft_started = asyncio.Event()
+        draft_drained = asyncio.Event()
+        health_blocked = asyncio.Event()
+        release_health = asyncio.Event()
+        audio_published = asyncio.Event()
+        published_audio: list[bytes] = []
+        closed_early = False
+
+        async def synth(model_id: str, text: str, lang: str):
+            nonlocal closed_early
+            completed = False
+            try:
+                if text == "Hello.":
+                    draft_started.set()
+                    yield b"\x33" * GEMINI_OUTPUT_FRAME_BYTES
+                elif text == "Hello. additional":
+                    yield b"\x44" * GEMINI_OUTPUT_FRAME_BYTES
+                else:
+                    yield b"\x55" * GEMINI_OUTPUT_FRAME_BYTES
+                completed = True
+            finally:
+                if text == "Hello.":
+                    if completed:
+                        draft_drained.set()
+                    else:
+                        closed_early = True
+
+        client.synth_handler = synth
+
+        class Live:
+            async def receive(self):
+                yield _live_msg(text="Hello.")
+                await asyncio.wait_for(draft_started.wait(), timeout=0.15)
+                await asyncio.sleep(0.03)
+                if case == "extension":
+                    yield _live_msg(
+                        text=" additional",
+                        turn_complete=True,
+                        source_language="ru",
+                    )
+                elif case == "confirm_finished":
+                    yield _live_msg(finished=True, source_language="ru")
+                elif case == "confirm_turn_done":
+                    yield _live_msg(turn_complete=True, source_language="ru")
+                elif case == "unrelated_language":
+                    yield _live_msg(source_language="ru")
+                elif case == "interrupt":
+                    msg = _live_msg(source_language="ru")
+                    msg.server_content.interrupted = True
+                    yield msg
+                else:
+                    msg = _live_msg(source_language="ru")
+                    msg.go_away = object()
+                    yield msg
+                await asyncio.Event().wait()
+
+        conn_num = 0
+
+        class IdleLive:
+            async def receive(self):
+                await asyncio.Event().wait()
+                if False:
+                    yield None
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            nonlocal conn_num
+            conn_num += 1
+            yield Live() if conn_num == 1 else IdleLive()
+
+        async def publish(batch, commit):
+            if any(
+                isinstance(e, ProviderHealth) and e.source_language == "ru"
+                for e in batch
+            ):
+                health_blocked.set()
+                await release_health.wait()
+            for event in batch:
+                if isinstance(event, ProviderAudioDelta):
+                    published_audio.append(event.pcm)
+                    audio_published.set()
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(
+                connect_timeout_s=1.0,
+                reconnect_backoff_base_s=0.02,
+            ),
+            environ={"GEMINI_API_KEY": "fake-key"},
+            session_factory=connect,
+            local_tts_client=client,  # type: ignore[arg-type]
+        )
+        try:
+            req = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            await provider.open_session(req, publish)
+
+            await asyncio.wait_for(health_blocked.wait(), timeout=0.5)
+            if case == "unrelated_language":
+                # Unrelated message must preserve the 250ms idle timer.
+                release_health.set()
+                await asyncio.wait_for(audio_published.wait(), timeout=0.6)
+                assert published_audio == [b"\x33" * GEMINI_OUTPUT_FRAME_BYTES]
+                assert client.calls == [(LOCAL_POCKET_TTS_MODEL, "Hello.", "en")]
+                return
+
+            if case in {"interrupt", "unconfirmed_go_away"}:
+                # Pending text must clear synchronously before the blocked health await.
+                await asyncio.wait_for(draft_drained.wait(), timeout=0.15)
+                await asyncio.sleep(0.30)
+                assert published_audio == []
+                release_health.set()
+                await asyncio.sleep(0.08)
+                assert not closed_early
+                assert published_audio == []
+                assert client.calls == [(LOCAL_POCKET_TTS_MODEL, "Hello.", "en")]
+                return
+
+            # Block health publish past the 250ms idle window: old timer must NOT fire.
+            await asyncio.sleep(0.32)
+            assert published_audio == []
+            release_health.set()
+
+            await asyncio.wait_for(audio_published.wait(), timeout=1.0)
+            await asyncio.sleep(0.05)
+            assert not closed_early
+            if case == "extension":
+                assert published_audio == [b"\x44" * GEMINI_OUTPUT_FRAME_BYTES]
+                assert client.calls == [
+                    (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
+                    (LOCAL_POCKET_TTS_MODEL, "Hello. additional", "en"),
+                ]
+            else:
+                assert published_audio == [b"\x33" * GEMINI_OUTPUT_FRAME_BYTES]
+                assert client.calls == [(LOCAL_POCKET_TTS_MODEL, "Hello.", "en")]
+        finally:
+            release_health.set()
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+def test_pocket_tentative_close_before_confirm_does_not_hang_or_publish() -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        chunk_yielded = asyncio.Event()
+        published: list[object] = []
+
+        async def synth(model_id: str, text: str, lang: str):
+            chunk_yielded.set()
+            yield b"\x66" * GEMINI_OUTPUT_FRAME_BYTES
+            await asyncio.Event().wait()
+
+        client.synth_handler = synth
+
+        class Live:
+            async def receive(self):
+                yield _live_msg(text="Hello.")
+                await asyncio.Event().wait()
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            yield Live()
+
+        async def publish(batch, commit):
+            published.extend(batch)
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=1.0),
+            environ={"GEMINI_API_KEY": "fake-key"},
+            session_factory=connect,
+            local_tts_client=client,  # type: ignore[arg-type]
+        )
+        try:
+            req = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            await provider.open_session(req, publish)
+            await asyncio.wait_for(chunk_yielded.wait(), timeout=0.2)
+            await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(
+                provider.close_session(
+                    CloseProviderSession(
+                        session_id=req.session_id,
+                        reason=CloseRequestReason.USER_STOP,
+                    )
+                ),
+                timeout=1.0,
+            )
+            await asyncio.wait_for(provider.wait_publications(req.session_id), timeout=1.0)
+
+            assert [e for e in published if isinstance(e, ProviderAudioDelta)] == []
+            assert [
+                e.reason
+                for e in published
+                if isinstance(e, ProviderSessionClosed)
+            ] == [SessionCloseReason.USER_STOP]
+        finally:
+            await provider.shutdown()
 
     asyncio.run(run())

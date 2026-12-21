@@ -8,6 +8,13 @@ The private reference, voice state and synthesized PCM stay on the device
 until the call sends the translated audio to its participants. The incoming
 direction continues using its own language, volume and Kore voice.
 
+When the local voice is idle, it can start synthesizing during the existing
+250 ms wait after sentence punctuation. Audio stays private until the text
+is confirmed. New text, an interruption or a broken connection invalidates
+the draft. The worker drains superseded audio without playing it. Incomplete
+phrases still wait up to 1.6 seconds. The Android jitter buffer retains its
+320 ms minimum.
+
 ## Linux
 
 Use the existing TTS environment and the same local WAV as Qwen. Install the
@@ -29,8 +36,12 @@ tts/.venv/bin/hf download kyutai/pocket-tts-without-voice-cloning languages/engl
 
 After the daemon restarts, choose English in the microphone panel, select
 Pocket TTS and enable Voice Clone. Record or import a reference if needed.
-The worker uses four CPU threads, prepares the voice in memory and reuses it
-until the reference changes. Changing to a different language while Pocket
+On Linux the worker prefers CUDA on the measured NVIDIA GeForce RTX 4080
+Laptop GPU. Other devices use four CPU threads. If CUDA fails during startup
+or before the first audio chunk, the worker loads a fresh CPU model from
+the same local cache. After audio starts, an error ends synthesis to avoid
+replaying words. The worker prepares the voice in memory and reuses it until
+the reference changes. Changing to a different language while Pocket
 is active asks for confirmation to turn off the clone. Cancelling leaves
 English and the clone selected. Returning to English allows enabling it again.
 
@@ -116,3 +127,7 @@ Each device timing row gives the phrase index, milliseconds to buffered PCM,
 elapsed synthesis time, audio duration, maximum producer delay relative to
 playback in milliseconds, peak magnitude, and clipped sample count. A timing
 test alone cannot establish perceived voice similarity or live call quality.
+Add `-e latency true` to measure the time from terminal punctuation to the
+first buffered frame. The test alternates an already confirmed phrase
+supplied after 250 ms with the same phrase supplied immediately and confirmed
+by the live idle timer. It reports both timings in milliseconds.

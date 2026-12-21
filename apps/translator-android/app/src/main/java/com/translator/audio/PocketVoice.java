@@ -13,7 +13,7 @@ import okio.BufferedSource;
 import okio.Okio;
 
 /** One offline worker per outgoing translation. Only the voice queue reads or writes its pipes. */
-final class PocketVoice {
+final class PocketVoice implements VoiceClone.LocalVoice {
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Process process;
@@ -47,11 +47,11 @@ final class PocketVoice {
         return 0;
     }
 
-    int error(String target) {
+    @Override public int error(String target) {
         return error(context, target);
     }
 
-    synchronized void cancel(int next, boolean closing) {
+    @Override public synchronized void cancel(int next, boolean closing) {
         generation = next;
         if (closing || activeTimeout != null) discard();
     }
@@ -69,7 +69,7 @@ final class PocketVoice {
     }
 
     // A null phrase preloads the profile while the translation connection opens.
-    void run(int turn, String text, VoicePcm.Sink sink) throws IOException, InterruptedException {
+    @Override public void run(int turn, String text, VoicePcm.Sink sink) throws IOException, InterruptedException {
         boolean starting;
         Runnable timeout = new Runnable() {
             @Override public void run() {

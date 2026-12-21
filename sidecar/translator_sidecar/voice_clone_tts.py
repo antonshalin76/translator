@@ -306,11 +306,15 @@ class TranslationSegmenter:
                 segments.append(chunk)
         return segments
 
-    def flush(self) -> str | None:
+    def peek(self) -> str | None:
         chunk = self._buffer.strip()
+        return chunk if _has_speakable_text(chunk) else None
+
+    def flush(self) -> str | None:
+        chunk = self.peek()
         self._buffer = ""
         self._pending_space = False
-        return chunk if _has_speakable_text(chunk) else None
+        return chunk
 
     def _find_split_index(
         self,

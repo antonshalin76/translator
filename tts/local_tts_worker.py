@@ -1,4 +1,4 @@
-"""Isolated local voice-clone TTS worker (Qwen3-TTS 1.7B GPU and Pocket TTS 4.0.1 CPU).
+"""Isolated local voice-clone TTS worker (Qwen3-TTS 1.7B GPU and Pocket TTS 4.0.1 CUDA/CPU).
 
 Protocol:
   - stdin:  NDJSON commands:
@@ -26,7 +26,7 @@ import stat
 import struct
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, TextIO
 
@@ -49,6 +49,24 @@ LOCAL_POCKET_TTS_EN_MODEL = "local-pocket-tts-en"
 POCKET_TTS_LANGUAGE = "english"
 POCKET_NUM_THREADS = 4
 POCKET_OUTPUT_GAIN_F32 = np.float32(10.0 ** (-3.0 / 20.0))
+POCKET_CUDA_CONFIRMED_DEVICES: frozenset[str] = frozenset({
+    "NVIDIA GeForce RTX 4080 Laptop GPU",
+})
+_POCKET_GPU_ERROR_MARKERS: tuple[str, ...] = (
+    "cuda",
+    "cublas",
+    "cudnn",
+    "cufft",
+    "cusolver",
+    "cusparse",
+    "nvrtc",
+    "nccl",
+    "nvidia",
+    "no kernel image is available",
+    "device-side assert",
+    "expected all tensors to be on the same device",
+    "accelerator",
+)
 
 MODEL_ID_TO_HF_REPO: dict[str, str] = {
     LOCAL_QWEN3_TTS_1_7B_MODEL: "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
@@ -252,19 +270,100 @@ def pocket_spoken_text(text: str) -> str:
     return _CARDINAL.sub(lambda match: num2words(int(match[0]), lang="en"), text)
 
 
+def _can_use_pocket_cuda(torch_mod: Any) -> bool:
+    # Opt in only on measured hardware. PyTorch tests kernel compatibility
+    # when we transfer and warm the actual model.
+    try:
+        return bool(
+            sys.platform.startswith("linux")
+            and torch_mod.version.cuda
+            and not torch_mod.version.hip
+            and torch_mod.cuda.is_available()
+            and torch_mod.cuda.get_device_name().strip() in POCKET_CUDA_CONFIRMED_DEVICES
+        )
+    except (RuntimeError, OSError, AssertionError):
+        return False
+
+
+def _is_pocket_gpu_error(exc: BaseException) -> bool:
+    import torch
+
+    if isinstance(exc, (torch.AcceleratorError, torch.OutOfMemoryError)):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _POCKET_GPU_ERROR_MARKERS)
+
+
+def _configure_pocket_offline_env(cache_dir: str | None) -> None:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    if cache_dir:
+        os.environ["HF_HOME"] = cache_dir
+        os.environ.pop("HUGGINGFACE_HUB_CACHE", None)
+        os.environ.pop("HF_HUB_CACHE", None)
+
+
+def _validate_pocket_sample_rate(model: Any) -> int:
+    sample_rate = int(getattr(model, "sample_rate", 0))
+    if sample_rate != TARGET_SAMPLE_RATE_HZ:
+        raise RuntimeError(f"unexpected_sample_rate:{sample_rate}")
+    return sample_rate
+
+
+def _load_pocket_ref_prompt(ref_audio: str, sample_rate: int) -> Any:
+    from pocket_tts.data.audio import audio_read
+    from pocket_tts.data.audio_utils import convert_audio
+
+    samples, rate = audio_read(Path(ref_audio))
+    samples = convert_audio(samples, rate, sample_rate, 1)
+    peak = float(samples.abs().max())
+    if not 0 < peak <= 2:
+        raise ValueError("invalid_reference_level")
+    # Quiet recordings degrade consonants and numbers. Set the prompt
+    # peak to -3 dBFS in memory, leaving the shared Qwen WAV untouched.
+    return samples * (float(POCKET_OUTPUT_GAIN_F32) / peak)
+
+
 class PocketVoiceCloneAdapter:
     """Adapter exposing Kyutai Pocket TTS 4.0.1 through StreamingVoiceCloneModel."""
 
     model_id = LOCAL_POCKET_TTS_EN_MODEL
 
-    def __init__(self, model: Any) -> None:
-        sample_rate = int(getattr(model, "sample_rate", 0))
-        if sample_rate != TARGET_SAMPLE_RATE_HZ:
-            raise RuntimeError(f"unexpected_sample_rate:{sample_rate}")
+    def __init__(
+        self,
+        model: Any,
+        *,
+        device: str = "cpu",
+        cpu_model_loader: Callable[[], Any] | None = None,
+    ) -> None:
+        self._sample_rate = _validate_pocket_sample_rate(model)
         self._model = model
-        self._sample_rate = sample_rate
+        self._device = device
+        self._cpu_model_loader = cpu_model_loader
         self._cached_ref_key: tuple[str, int, int, int, int, int] | None = None
         self._cached_state: Any = None
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def _can_fallback_to_cpu(self) -> bool:
+        return self._device == "cuda" and self._cpu_model_loader is not None
+
+    def _fallback_to_cpu(self) -> None:
+        loader = self._cpu_model_loader
+        if loader is None:
+            raise RuntimeError("cpu_fallback_unavailable")
+        self._cached_state = None
+        self._cached_ref_key = None
+        self._model = None
+        self._device = "cpu"
+        self._cpu_model_loader = None
+        _clear_cuda_cache()
+        cpu_model = loader()
+        self._sample_rate = _validate_pocket_sample_rate(cpu_model)
+        self._model = cpu_model
 
     def _get_or_build_state(self, ref_audio: str) -> Any:
         ref_key = _stat_safe_regular_ref_file(ref_audio)
@@ -273,31 +372,51 @@ class PocketVoiceCloneAdapter:
         if self._cached_state is None or self._cached_ref_key != ref_key:
             self._cached_state = None
             self._cached_ref_key = None
-            from pocket_tts.data.audio import audio_read
-            from pocket_tts.data.audio_utils import convert_audio
-
-            samples, rate = audio_read(Path(ref_audio))
-            samples = convert_audio(samples, rate, self._sample_rate, 1)
-            peak = float(samples.abs().max())
-            if not 0 < peak <= 2:
-                raise ValueError("invalid_reference_level")
-            # Quiet recordings degrade consonants and numbers. Set the prompt
-            # peak to -3 dBFS in memory, leaving the shared Qwen WAV untouched.
-            self._cached_state = self._model.get_state_for_audio_prompt(
-                samples * (float(POCKET_OUTPUT_GAIN_F32) / peak)
-            )
+            prompt = _load_pocket_ref_prompt(ref_audio, self._sample_rate)
+            self._cached_state = self._model.get_state_for_audio_prompt(prompt)
             self._cached_ref_key = ref_key
         return self._cached_state
+
+    def _warmup_once(self, ref_audio: str) -> None:
+        state = self._get_or_build_state(ref_audio)
+        stream = self._model.generate_audio_stream(state, "Hello.")
+        try:
+            # Exhaust the iterator so Pocket joins both decoder threads before READY.
+            total = sum(_pocket_chunk_to_mono_f32(chunk).size for chunk in stream)
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+        if total == 0:
+            raise ValueError("empty_audio")
 
     def warmup(self, ref_audio: str | None) -> None:
         if not ref_audio or not _is_safe_regular_ref_file(ref_audio):
             return
+        try:
+            self._warmup_once(ref_audio)
+            return
+        except Exception as exc:
+            if not self._can_fallback_to_cpu() or not _is_pocket_gpu_error(exc):
+                raise
+        self._fallback_to_cpu()
+        self._warmup_once(ref_audio)
+
+    def _stream_once(
+        self, ref_audio: str, spoken_text: str
+    ) -> Iterator[tuple[np.ndarray, int, dict[str, Any]]]:
         state = self._get_or_build_state(ref_audio)
-        # Exhaust the iterator so Pocket joins both decoder threads before READY.
-        total = sum(_pocket_chunk_to_mono_f32(chunk).size
-                    for chunk in self._model.generate_audio_stream(state, "Hello."))
-        if total == 0:
-            raise ValueError("empty_audio")
+        stream = self._model.generate_audio_stream(state, spoken_text)
+        try:
+            for chunk in stream:
+                samples = _pocket_chunk_to_mono_f32(chunk)
+                if samples.size == 0:
+                    continue
+                yield samples * POCKET_OUTPUT_GAIN_F32, self._sample_rate, {}
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
 
     def generate_voice_clone_streaming(
         self,
@@ -313,18 +432,18 @@ class PocketVoiceCloneAdapter:
         del ref_text, xvec_only, chunk_size, max_new_tokens
         if language not in ("en", POCKET_TTS_LANGUAGE):
             raise UnsupportedLanguageError("unsupported_language")
-        state = self._get_or_build_state(ref_audio)
-        stream = self._model.generate_audio_stream(state, pocket_spoken_text(text))
+        spoken_text = pocket_spoken_text(text)
+        emitted_any = False
         try:
-            for chunk in stream:
-                samples = _pocket_chunk_to_mono_f32(chunk)
-                if samples.size == 0:
-                    continue
-                yield samples * POCKET_OUTPUT_GAIN_F32, self._sample_rate, {}
-        finally:
-            close = getattr(stream, "close", None)
-            if callable(close):
-                close()
+            for item in self._stream_once(ref_audio, spoken_text):
+                emitted_any = True
+                yield item
+            return
+        except Exception as exc:
+            if emitted_any or not self._can_fallback_to_cpu() or not _is_pocket_gpu_error(exc):
+                raise
+        self._fallback_to_cpu()
+        yield from self._stream_once(ref_audio, spoken_text)
 
 
 def run_worker_loop(
@@ -494,22 +613,42 @@ def _load_and_warmup_pocket_model(
 ) -> tuple[PocketVoiceCloneAdapter, float, float]:
     # Pocket TTS must stay strictly offline and resolve HF_HOME from --cache-dir
     # before lazy imports initialize huggingface_hub constants.
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    if cache_dir:
-        os.environ["HF_HOME"] = cache_dir
-        os.environ.pop("HUGGINGFACE_HUB_CACHE", None)
-        os.environ.pop("HF_HUB_CACHE", None)
+    _configure_pocket_offline_env(cache_dir)
 
     import torch
     from pocket_tts import TTSModel
 
     torch.set_num_threads(POCKET_NUM_THREADS)
 
+    def _load_clean_cpu_model() -> Any:
+        _configure_pocket_offline_env(cache_dir)
+        raw = TTSModel.load_model(language=POCKET_TTS_LANGUAGE)
+        if not raw.has_voice_cloning:
+            raise RuntimeError("voice_cloning_unavailable")
+        return raw
+
     t0 = time.perf_counter()
-    raw_model = TTSModel.load_model(language=POCKET_TTS_LANGUAGE)
-    if not raw_model.has_voice_cloning:
-        raise RuntimeError("voice_cloning_unavailable")
-    adapter = PocketVoiceCloneAdapter(raw_model)
+    raw_model = _load_clean_cpu_model()
+    _validate_pocket_sample_rate(raw_model)
+    if _can_use_pocket_cuda(torch):
+        gpu_transfer_failed = False
+        try:
+            adapter = PocketVoiceCloneAdapter(
+                raw_model.to("cuda"),
+                device="cuda",
+                cpu_model_loader=_load_clean_cpu_model,
+            )
+        except Exception as exc:
+            if not _is_pocket_gpu_error(exc):
+                raise
+            gpu_transfer_failed = True
+        del raw_model
+        if gpu_transfer_failed:
+            _clear_cuda_cache()
+            adapter = PocketVoiceCloneAdapter(_load_clean_cpu_model(), device="cpu")
+    else:
+        adapter = PocketVoiceCloneAdapter(raw_model, device="cpu")
+        del raw_model
     load_ms = (time.perf_counter() - t0) * 1000.0
 
     t1 = time.perf_counter()
