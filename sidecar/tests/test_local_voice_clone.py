@@ -3851,7 +3851,10 @@ def test_pocket_tentative_exact_once_confirm_and_duplicate_phrase_in_separate_tu
     asyncio.run(run())
 
 
-def test_pocket_extension_drains_cleanly_but_draft_worker_failure_stops_output() -> None:
+@pytest.mark.parametrize("before_dispatch", [True, False])
+def test_pocket_extension_drains_cleanly_but_draft_worker_failure_stops_output(
+    before_dispatch: bool,
+) -> None:
     async def run() -> None:
         client = _FakeLocalClient()
         draft1_chunk1 = asyncio.Event()
@@ -3897,6 +3900,14 @@ def test_pocket_extension_drains_cleanly_but_draft_worker_failure_stops_output()
                 # Turn 1: the worker dies before the draft can be confirmed.
                 await send_turn2.wait()
                 yield _live_msg(text="Oops.")
+                if before_dispatch:
+                    client.ready = False
+                    draft2_failed.set()
+                    # Let the queued draft reach dispatch, then invalidate it.
+                    await asyncio.sleep(0)
+                    interrupted = _live_msg()
+                    interrupted.server_content.interrupted = True
+                    yield interrupted
                 await asyncio.Event().wait()
 
         @contextlib.asynccontextmanager
@@ -3948,8 +3959,7 @@ def test_pocket_extension_drains_cleanly_but_draft_worker_failure_stops_output()
             assert client.calls == [
                 (LOCAL_POCKET_TTS_MODEL, "Hello.", "en"),
                 (LOCAL_POCKET_TTS_MODEL, "Hello. How are you?", "en"),
-                (LOCAL_POCKET_TTS_MODEL, "Oops.", "en"),
-            ]
+            ] + ([] if before_dispatch else [(LOCAL_POCKET_TTS_MODEL, "Oops.", "en")])
         finally:
             await provider.shutdown()
 

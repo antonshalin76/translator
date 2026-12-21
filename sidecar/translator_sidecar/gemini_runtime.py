@@ -1648,14 +1648,6 @@ class GeminiLiveProvider:
                                     )
                                     await _purge_stale_work()
                                     continue
-                        elif (
-                            segment.confirm_future is not None
-                            and not await self._await_segment_confirmation(
-                                session, segment
-                            )
-                        ):
-                            continue
-
                         # If local Qwen3-TTS failed initial startup or exited between segments
                         # while idle, schedule bounded recovery in the background while routing
                         # this segment through cloud or native fallback.
