@@ -131,12 +131,18 @@ Gemini quota errors are reported immediately.
 | --- | --- |
 | Live · match speaker tone | Gemini Live Translate, directly from the microphone |
 | Gemini voice clone | Gemini TTS on the Translator server, using the configured saved voice |
+| Pocket TTS · my voice on device (EN) | Full English model on ARM64, with a private WAV. See [setup and checks](../../docs/pocket-tts.md). |
 
 When translating, the microphone stream goes directly to Gemini. In the Gemini voice clone mode,
 the app also sends translated text to the Translator server for synthesis.
 The updated [broker](../translator-token-broker/README.md) streams the result.
 The app prebuffers at least 320 ms when the stream can keep up, or waits
 for the end of a short phrase. Incoming translation always uses Kore.
+
+For Pocket, choose English as the microphone target, then select Pocket TTS.
+To change to another target, select a different voice first. Changing the
+incoming language independently is always allowed. A Pocket fault stops that
+direction without sending the reference or requesting cloud voice synthesis.
 
 The Android build no longer offers Qwen3-TTS 1.7B. On a POCO X3 Pro it
 took 15.68 seconds to render 1.84 seconds of speech even after warmup.

@@ -43,7 +43,6 @@ from .provider_contract import (
     CloseRequestReason,
     ComputeDevice,
     DEFAULT_VOICE_CLONE_TTS_MODEL,
-    LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES,
     ModelHealth,
     ModelKind,
     ModelState,
@@ -64,6 +63,8 @@ from .provider_contract import (
     SampleFormat,
     SessionCloseReason,
     UpdateDebugText,
+    is_local_pocket_tts_model,
+    is_local_voice_clone_target_language_supported,
     is_local_voice_clone_tts_model,
     make_provider_error,
 )
@@ -96,6 +97,10 @@ class GeminiProviderProtocolError(ValueError):
 
 
 class _PartialAudioEmittedError(Exception):
+    pass
+
+
+class _PocketTtsUnavailableError(Exception):
     pass
 
 
@@ -248,8 +253,14 @@ class GeminiLiveProvider:
             request.voice_clone_enabled
             and is_local_voice_clone_tts_model(request.voice_clone_tts_model)
         )
-        local_language_supported = (
-            request.target_language_code in LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES
+        pocket_model_selected = (
+            request.voice_clone_enabled
+            and is_local_pocket_tts_model(request.voice_clone_tts_model)
+        )
+        local_language_supported = not local_model_selected or (
+            is_local_voice_clone_target_language_supported(
+                request.voice_clone_tts_model, request.target_language_code
+            )
         )
         local_tts_requested = local_model_selected and local_language_supported
         cloud_tts_model = (
@@ -260,14 +271,42 @@ class GeminiLiveProvider:
         initial_fallback = False
         initial_fallback_code = SafeErrorCode.RATE_LIMITED
         a3_initial_cloud_dispatch_pending = False
+        remaining_open_timeout = self._config.connect_timeout_s
 
         if request.voice_clone_enabled:
             if request.direction_id is not AudioDirection.MICROPHONE:
                 raise GeminiProviderProtocolError("voice_clone_unsupported_direction")
-            voice_id = (
-                self._environ.get(self._config.voice_clone_env_name, "").strip() or None
-            )
-            if local_model_selected:
+            # Pocket TTS must never route utterances to Gemini cloud voice cloning.
+            if not pocket_model_selected:
+                voice_id = (
+                    self._environ.get(self._config.voice_clone_env_name, "").strip()
+                    or None
+                )
+            if pocket_model_selected:
+                if not local_language_supported:
+                    raise GeminiProviderProtocolError(
+                        SafeErrorCode.UNSUPPORTED_LANGUAGE.value
+                    )
+                started = time.monotonic()
+                try:
+                    await self._local_tts_client.wait_until_ready(
+                        request.voice_clone_tts_model,
+                        timeout_s=remaining_open_timeout,
+                    )
+                except LocalTtsError:
+                    raise GeminiProviderProtocolError(
+                        SafeErrorCode.PROVIDER_UNAVAILABLE.value
+                    ) from None
+                if self._closed:
+                    raise GeminiProviderProtocolError("provider_closed")
+                if request.session_id in self._sessions:
+                    raise GeminiProviderProtocolError("duplicate_session")
+                remaining_open_timeout -= time.monotonic() - started
+                if remaining_open_timeout <= 0.0:
+                    raise GeminiProviderProtocolError(
+                        SafeErrorCode.PROVIDER_UNAVAILABLE.value
+                    )
+            elif local_model_selected:
                 if local_language_supported:
                     if not self._local_tts_client.is_configured():
                         await self._local_tts_client.stop_worker()
@@ -350,7 +389,7 @@ class GeminiLiveProvider:
         try:
             await asyncio.wait_for(
                 session.ready_event.wait(),
-                timeout=self._config.connect_timeout_s,
+                timeout=remaining_open_timeout,
             )
         except asyncio.TimeoutError:
             await self._abort_opening_session(session)
@@ -605,7 +644,7 @@ class GeminiLiveProvider:
                     if resumption_handle is not None:
                         session.resumption_handle = None
                     code = classify_gemini_error(exc)
-                    if code in {
+                    if isinstance(exc, _PocketTtsUnavailableError) or code in {
                         SafeErrorCode.PROVIDER_AUTH_FAILED,
                         SafeErrorCode.UNSUPPORTED_LANGUAGE,
                     }:
@@ -721,6 +760,7 @@ class GeminiLiveProvider:
     def _schedule_local_restart(self, session: _GeminiSession) -> None:
         if (
             not session.local_tts_requested
+            or is_local_pocket_tts_model(session.voice_clone_tts_model)
             or session.local_tts_permanently_failed
             or session.close_requested
             or not self._local_tts_client.is_configured()
@@ -1011,6 +1051,8 @@ class GeminiLiveProvider:
                 )
             ):
                 return
+            if is_local_pocket_tts_model(session.voice_clone_tts_model):
+                raise _PocketTtsUnavailableError
             session.tts_fallback_active = True
             session.tts_fallback_epoch += 1
             session.tts_fallback_event.set()
@@ -1409,16 +1451,16 @@ class GeminiLiveProvider:
         assert tts_queue is not None
         assert mapper is not None
         factory_ctx = (
-            contextlib.nullcontext(self._tts_stream_factory)
-            if self._tts_stream_factory is not None
+            contextlib.nullcontext(None)
+            if session.voice_id is None
             else (
-                open_default_tts_stream_factory(
+                contextlib.nullcontext(self._tts_stream_factory)
+                if self._tts_stream_factory is not None
+                else open_default_tts_stream_factory(
                     api_key=session.api_key,
                     api_version=self._config.api_version,
                     prewarm_model=session.cloud_tts_model,
                 )
-                if session.voice_id is not None
-                else contextlib.nullcontext(None)
             )
         )
         pending_segments: deque[_TtsSegment] = deque()
@@ -1686,7 +1728,11 @@ class GeminiLiveProvider:
             raise
         except Exception as exc:
             if not session.close_requested:
-                session.tts_error = exc
+                session.tts_error = (
+                    _PocketTtsUnavailableError()
+                    if is_local_pocket_tts_model(session.voice_clone_tts_model)
+                    else exc
+                )
                 session.tts_failed_event.set()
         finally:
             await _cancel_prefetch()
@@ -1782,7 +1828,10 @@ class GeminiLiveProvider:
                 effective_ms = delay_ms if delay_ms is not None else self._config.voice_clone_idle_flush_ms
                 if effective_ms is None:
                     local = self._effective_route_is_local(session, session.current_turn_id)
-                    effective_ms = 500 if local else segmenter.cloud_idle_ms()
+                    # Live may pause for over a second after a single word.
+                    # Pocket needs the whole phrase to preserve its prosody.
+                    qwen = local and not is_local_pocket_tts_model(session.voice_clone_tts_model)
+                    effective_ms = 500 if qwen else segmenter.cloud_idle_ms()
                 idle_timer = loop.call_later(
                     effective_ms / 1000.0,
                     on_idle_flush,

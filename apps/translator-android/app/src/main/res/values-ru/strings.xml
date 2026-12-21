@@ -121,4 +121,7 @@
     <string name="error_call_mic_busy">Микрофон занят звонком в другом приложении. Завершите его и выберите сервис в разделе «Звонок с переводом».</string>
     <string name="error_focus">Звук был прерван. Запустите перевод снова, когда он станет доступен.</string>
     <string name="error_protocol">Gemini прислал неожиданный аудиоответ. Попробуйте снова.</string>
+    <string name="voice_pocket">Pocket TTS · мой голос на телефоне (EN)</string>
+    <string name="error_pocket_language">Pocket TTS говорит только по-английски. Выберите English или другой голос.</string>
+    <string name="error_pocket">Локальная озвучка недоступна. Проверьте модель Pocket TTS и образец голоса на телефоне.</string>
 </resources>

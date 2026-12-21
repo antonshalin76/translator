@@ -892,8 +892,9 @@ async fn main() -> ExitCode {
         .map(VoiceCloneReferenceStore::inspect_status);
     let local_ref_info = local_ref_status.map(|(info, _)| info);
     let local_ref_error = local_ref_status.and_then(|(_, err)| err);
-    store.set_local_voice_clone_state_with_deletable(
+    store.set_local_voice_clone_runtimes_state(
         local_tts_paths.local_runtime_available(),
+        local_tts_paths.local_pocket_runtime_available().await,
         local_ref_info.is_some_and(|info| info.present),
         local_ref_info.is_some_and(|info| info.deletable),
         local_ref_info.and_then(|info| info.duration_ms),
@@ -1065,11 +1066,15 @@ async fn main() -> ExitCode {
     }
 }
 
+const POCKET_TTS_MODEL_CACHE_REL_PATH: &str = "hub/models--kyutai--pocket-tts/snapshots/db04f0e653473e5c7333c69686ac92b7460b0c1d/languages/english/model.safetensors";
+const POCKET_TTS_TOKENIZER_CACHE_REL_PATH: &str = "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english/tokenizer.json";
+
 struct LocalTtsPaths {
     tts_root: std::path::PathBuf,
     tts_python: std::path::PathBuf,
     voice_clone_dir: Option<std::path::PathBuf>,
     tts_cache_dir: Option<std::path::PathBuf>,
+    pocket_tts_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl LocalTtsPaths {
@@ -1077,6 +1082,26 @@ impl LocalTtsPaths {
         self.voice_clone_dir.is_some()
             && self.tts_python.is_file()
             && self.tts_root.join("local_tts_worker.py").is_file()
+    }
+
+    async fn local_pocket_runtime_available(&self) -> bool {
+        let Some(cache) = &self.pocket_tts_cache_dir else {
+            return false;
+        };
+        if !self.local_runtime_available()
+            || !cache.join(POCKET_TTS_MODEL_CACHE_REL_PATH).is_file()
+            || !cache.join(POCKET_TTS_TOKENIZER_CACHE_REL_PATH).is_file()
+        {
+            return false;
+        }
+        // An older Qwen environment can share this cache but lack the Pocket worker dependencies.
+        let mut probe = tokio::process::Command::new(&self.tts_python);
+        probe.kill_on_drop(true).args(["-I", "-c",
+            "from importlib.util import find_spec; import sys; sys.exit(not all(find_spec(m) for m in ('pocket_tts', 'num2words', 'torch')))"])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        matches!(tokio::time::timeout(std::time::Duration::from_secs(3), probe.status()).await,
+            Ok(Ok(status)) if status.success())
     }
 
     fn sidecar_env(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -1099,6 +1124,12 @@ impl LocalTtsPaths {
         if let Some(dir) = &self.tts_cache_dir {
             env.push((
                 std::ffi::OsString::from("TRANSLATOR_TTS_CACHE_DIR"),
+                dir.as_os_str().to_os_string(),
+            ));
+        }
+        if let Some(dir) = &self.pocket_tts_cache_dir {
+            env.push((
+                std::ffi::OsString::from("TRANSLATOR_POCKET_TTS_CACHE_DIR"),
                 dir.as_os_str().to_os_string(),
             ));
         }
@@ -1141,12 +1172,25 @@ fn non_empty_env_path(name: &str) -> Option<std::path::PathBuf> {
     resolve_env_path_value(std::env::var_os(name), cwd.as_deref())
 }
 
+fn resolve_pocket_tts_cache_dir(
+    env_override: Option<std::ffi::OsString>,
+    cwd: Option<&std::path::Path>,
+    state_parent: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    resolve_env_path_value(env_override, cwd)
+        .or_else(|| state_parent.map(|parent| parent.join("translator").join("pocket-tts")))
+}
+
 fn resolve_local_tts_paths() -> LocalTtsPaths {
+    let cwd = std::env::current_dir().ok();
     let tts_root = non_empty_env_path("TRANSLATOR_TTS_ROOT")
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tts"));
     let tts_python = non_empty_env_path("TRANSLATOR_TTS_PYTHON")
         .unwrap_or_else(|| tts_root.join(".venv/bin/python"));
-    let state_base = user_state_parent().map(|parent| parent.join("translator"));
+    let state_parent = user_state_parent();
+    let state_base = state_parent
+        .as_ref()
+        .map(|parent| parent.join("translator"));
     let voice_clone_dir = non_empty_env_path("TRANSLATOR_VOICE_CLONE_DIR").or_else(|| {
         state_base
             .as_ref()
@@ -1157,11 +1201,17 @@ fn resolve_local_tts_paths() -> LocalTtsPaths {
             .as_ref()
             .map(|base| base.join("qwen3-tts").join("hf_cache"))
     });
+    let pocket_tts_cache_dir = resolve_pocket_tts_cache_dir(
+        std::env::var_os("TRANSLATOR_POCKET_TTS_CACHE_DIR"),
+        cwd.as_deref(),
+        state_parent.as_deref(),
+    );
     LocalTtsPaths {
         tts_root,
         tts_python,
         voice_clone_dir,
         tts_cache_dir,
+        pocket_tts_cache_dir,
     }
 }
 
@@ -1316,14 +1366,22 @@ async fn watcher_loop(
     }
 }
 
-fn user_state_parent() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
+fn resolve_user_state_parent(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    xdg_state_home
+        .filter(|raw| !raw.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
+            home.filter(|raw| !raw.is_empty())
                 .map(std::path::PathBuf::from)
                 .map(|home| home.join(".local/state"))
         })
+}
+
+fn user_state_parent() -> Option<std::path::PathBuf> {
+    resolve_user_state_parent(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
 }
 
 fn run_audio_graph_smoke() -> ExitCode {
@@ -2336,11 +2394,13 @@ mod tests {
 
         let raw_vc_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/vc-\xff/voice-clone"));
         let raw_cache_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/cache-\xfe"));
+        let raw_pocket_cache_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/pocket-\xfd"));
         let paths = super::LocalTtsPaths {
             tts_root: PathBuf::from("/tmp/tts"),
             tts_python: PathBuf::from("/tmp/tts/.venv/bin/python"),
             voice_clone_dir: Some(raw_vc_dir.clone()),
             tts_cache_dir: Some(raw_cache_dir.clone()),
+            pocket_tts_cache_dir: Some(raw_pocket_cache_dir.clone()),
         };
         let env = paths.sidecar_env();
         let vc_val = env
@@ -2351,8 +2411,13 @@ mod tests {
             .iter()
             .find(|(k, _)| k == OsStr::new("TRANSLATOR_TTS_CACHE_DIR"))
             .map(|(_, v)| v.as_bytes());
+        let pocket_cache_val = env
+            .iter()
+            .find(|(k, _)| k == OsStr::new("TRANSLATOR_POCKET_TTS_CACHE_DIR"))
+            .map(|(_, v)| v.as_bytes());
         assert_eq!(vc_val, Some(b"/tmp/vc-\xff/voice-clone".as_slice()));
         assert_eq!(cache_val, Some(b"/tmp/cache-\xfe".as_slice()));
+        assert_eq!(pocket_cache_val, Some(b"/tmp/pocket-\xfd".as_slice()));
 
         // Empty env values fall back to None; relative paths resolve against daemon CWD without canonicalize.
         assert_eq!(
@@ -2383,5 +2448,98 @@ mod tests {
             ),
             Some(PathBuf::from("/abs/vc"))
         );
+    }
+
+    #[tokio::test]
+    async fn pocket_tts_readiness_requires_worker_and_both_cache_files_without_affecting_qwen() {
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        let xdg_parent = super::resolve_user_state_parent(
+            Some(OsString::from("/xdg-state")),
+            Some(OsString::from("/home/user")),
+        );
+        assert_eq!(xdg_parent, Some(PathBuf::from("/xdg-state")));
+        let home_parent = super::resolve_user_state_parent(
+            Some(OsString::from("")),
+            Some(OsString::from("/home/user")),
+        );
+        assert_eq!(home_parent, Some(PathBuf::from("/home/user/.local/state")));
+
+        assert_eq!(
+            super::resolve_pocket_tts_cache_dir(
+                Some(OsString::from("custom/pocket")),
+                Some(Path::new("/work")),
+                xdg_parent.as_deref(),
+            ),
+            Some(PathBuf::from("/work/custom/pocket"))
+        );
+        assert_eq!(
+            super::resolve_pocket_tts_cache_dir(
+                None,
+                Some(Path::new("/work")),
+                xdg_parent.as_deref(),
+            ),
+            Some(PathBuf::from("/xdg-state/translator/pocket-tts"))
+        );
+        assert_eq!(
+            super::resolve_pocket_tts_cache_dir(
+                Some(OsString::from("")),
+                Some(Path::new("/work")),
+                home_parent.as_deref(),
+            ),
+            Some(PathBuf::from(
+                "/home/user/.local/state/translator/pocket-tts"
+            ))
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let tts_root = temp.path().join("tts");
+        let tts_python = tts_root.join(".venv/bin/python");
+        let worker = tts_root.join("local_tts_worker.py");
+        let vc_dir = temp.path().join("voice-clone");
+        let pocket_cache = temp.path().join("pocket-tts");
+        std::fs::create_dir_all(tts_python.parent().unwrap()).unwrap();
+        std::fs::write(&tts_python, b"").unwrap();
+        std::fs::write(&worker, b"").unwrap();
+
+        let paths = super::LocalTtsPaths {
+            tts_root: tts_root.clone(),
+            tts_python: tts_python.clone(),
+            voice_clone_dir: Some(vc_dir),
+            tts_cache_dir: None,
+            pocket_tts_cache_dir: Some(pocket_cache.clone()),
+        };
+
+        // Worker exists, no Pocket cache yet -> Qwen ready, Pocket NOT ready.
+        assert!(paths.local_runtime_available());
+        assert!(!paths.local_pocket_runtime_available().await);
+
+        // Only model.safetensors present (tokenizer missing) -> Pocket STILL not ready.
+        let model_file = pocket_cache.join(super::POCKET_TTS_MODEL_CACHE_REL_PATH);
+        std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
+        std::fs::write(&model_file, b"weights").unwrap();
+        assert!(paths.local_runtime_available());
+        assert!(!paths.local_pocket_runtime_available().await);
+
+        // Cached weights cannot compensate for a missing interpreter or package.
+        let tokenizer_file = pocket_cache.join(super::POCKET_TTS_TOKENIZER_CACHE_REL_PATH);
+        std::fs::create_dir_all(tokenizer_file.parent().unwrap()).unwrap();
+        std::fs::write(&tokenizer_file, b"{}").unwrap();
+        assert!(paths.local_runtime_available());
+        assert!(!paths.local_pocket_runtime_available().await);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &tts_python,
+            b"#!/bin/sh\ncase \"$3\" in *pocket_tts*num2words*) exit 0;; *) exit 1;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tts_python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(paths.local_pocket_runtime_available().await);
+
+        // Worker script removed -> neither Qwen nor Pocket is ready.
+        std::fs::remove_file(&worker).unwrap();
+        assert!(!paths.local_runtime_available());
+        assert!(!paths.local_pocket_runtime_available().await);
     }
 }

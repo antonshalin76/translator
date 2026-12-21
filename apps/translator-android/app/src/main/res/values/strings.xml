@@ -121,4 +121,7 @@
     <string name="error_call_mic_busy">Another app is using the microphone for a call. End the call, then choose a service under Call with translation.</string>
     <string name="error_focus">Audio was interrupted. Start again when it is available.</string>
     <string name="error_protocol">Gemini sent an unexpected audio response. Try again.</string>
+    <string name="voice_pocket">Pocket TTS · my voice on device (EN)</string>
+    <string name="error_pocket_language">Pocket TTS speaks English only. Choose English or another voice.</string>
+    <string name="error_pocket">Local speech unavailable. Check the Pocket TTS model and voice sample on this device.</string>
 </resources>

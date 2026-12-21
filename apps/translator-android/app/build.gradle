@@ -5,6 +5,15 @@ plugins {
 def brokerUrl = providers.environmentVariable('TRANSLATOR_BROKER_URL').orElse('')
 def googleClientId = providers.environmentVariable('TRANSLATOR_GOOGLE_WEB_CLIENT_ID').orElse('')
 def systemSdk = providers.environmentVariable('TRANSLATOR_ANDROID_SYSTEM_JAR')
+def pocket = providers.gradleProperty('pocket').isPresent()
+if (pocket) {
+    def preparePocket = tasks.register('preparePocket', Exec) {
+        commandLine '../pocket/build.sh'
+    }
+    tasks.configureEach {
+        if (name == 'preBuild') dependsOn preparePocket
+    }
+}
 def zoomAssets = file('../../translator-zoom/.model-cache')
 def prepareZoom = tasks.register('prepareZoom', Exec) {
     commandLine '../../../scripts/translator-zoom-assets', '--android'
@@ -42,6 +51,11 @@ android {
     }
 
     sourceSets.main.assets.srcDir new File(zoomAssets, 'model')
+    if (pocket) {
+        sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('pocket')
+        packaging.jniLibs.useLegacyPackaging = true
+        packaging.jniLibs.keepDebugSymbols += ['**/libtranslator_pocket.so']
+    }
     sourceSets.androidTest.assets.srcDir new File(zoomAssets, 'samples')
     androidResources { noCompress += 'onnx' }
     if (systemSdk.isPresent()) {

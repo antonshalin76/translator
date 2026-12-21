@@ -10,6 +10,17 @@ import okio.Buffer;
 import static org.junit.Assert.*;
 
 public class VoicePcmTest {
+    @Test public void localWorkerReusesPipeWithoutConsumingNextPhrase() throws Exception {
+        Buffer wire = new Buffer().writeInt(2).writeShort(42).writeInt(0)
+                .writeInt(2).writeShort(17).writeInt(0);
+        Buffer out = new Buffer();
+        for (int sample : new int[]{42, 17}) {
+            assertTrue(new VoicePcm(frame -> { out.write(frame); return true; }).readPhrase(wire, false));
+            assertEquals(sample, out.readShort());
+        }
+        assertTrue(wire.exhausted());
+    }
+
     @Test public void preservesEverySampleAtArbitraryNetworkBoundaries() throws Exception {
         Random random = new Random(260560L);
         for (int trial = 0; trial < 100; trial++) {

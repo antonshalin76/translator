@@ -333,7 +333,7 @@ public final class PlaybackTranslationService extends Service {
     @RequiresApi(36)
     private void startMicrophoneTranslation(BrokerClient broker, String session, String token, String language,
                                             boolean echo, VoiceMode mode, int uid) {
-        VoiceClone voice = mode.createVoice(broker, session);
+        VoiceClone voice = mode.createVoice(this, broker, session);
         try {
             live = new LiveTranslation(translationListener(), this, uid);
             update(new State(R.string.status_connecting, 0, true, false));

@@ -24,11 +24,13 @@ import {
   formatProviderHealth,
   formatVoiceCloneHint,
   isLocalVoiceCloneModel,
+  isLocalVoiceCloneRuntimeAvailable,
   isVoiceCloneModelAvailable,
   labelLanguage,
   labelSourceLanguage,
   lifecycleEventClearsDebugText,
   roundTripControlState,
+  supportsVoiceCloneTarget,
   voiceCloneDeleteIntent,
   voiceCloneRecordIntent,
   voiceCloneUploadIntent,
@@ -750,8 +752,9 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
     direction.target_language,
     SUPPORTED_TARGET_LANGUAGES.map(([code, label]) => [code, `${code.toUpperCase()} · ${label}`]),
     (targetLanguage) => {
-      const intent = directionTargetIntent(directionId, targetLanguage);
-      void invokeAction(intent.command, intent.args, `${directionId}-target`);
+      if (!changeTarget(directionId, targetLanguage, `${directionId}-target`)) {
+        targetSelect.value = directionState(directionId).target_language;
+      }
     },
   );
   targetSelect.setAttribute("data-control", "target-language");
@@ -797,6 +800,7 @@ function createDirectionPanel(directionId: AudioDirection): MountedDirectionPane
         const targetAvailable = isVoiceCloneModelAvailable(
           state.snapshot,
           voiceCloneTtsModel,
+          directionState("microphone").target_language,
         );
         const intent = directionVoiceCloneModelIntent(
           "microphone",
@@ -1065,9 +1069,12 @@ function updateDirectionPanel(
     const selectedModelAvailable = isVoiceCloneModelAvailable(
       state.snapshot,
       voiceCloneModel,
+      direction.target_language,
     );
     const localSelected = isLocalVoiceCloneModel(voiceCloneModel);
-    const localRuntimeAvailable = Boolean(vc?.local_runtime_available);
+    const anyLocalRuntimeAvailable = Boolean(
+      vc?.local_runtime_available || vc?.local_pocket_runtime_available,
+    );
     const localRefPresent = Boolean(vc?.local_reference_present);
     const recordingActive = Boolean(vc?.recording_active);
     const voiceCloneEnabled =
@@ -1085,18 +1092,22 @@ function updateDirectionPanel(
     if (panel.voiceCloneModelSelect.value !== voiceCloneModel) {
       panel.voiceCloneModelSelect.value = voiceCloneModel;
     }
+    const running = state.snapshot.translation_running;
+    let hasSelectableOption = false;
     // Selecting a model for setup disables the previous clone. Only offer ready voices live.
     for (const child of Array.from(panel.voiceCloneModelSelect.children)) {
       const option = child as HTMLOptionElement;
-      const unavailable = state.snapshot.translation_running &&
-        !isVoiceCloneModelAvailable(state.snapshot, option.value as VoiceCloneTtsModel);
+      const model = option.value as VoiceCloneTtsModel;
+      const unavailable = running
+        ? !isVoiceCloneModelAvailable(state.snapshot, model, direction.target_language)
+        : !supportsVoiceCloneTarget(model, direction.target_language);
       if (option.disabled !== unavailable) option.disabled = unavailable;
+      hasSelectableOption ||= !unavailable;
     }
     const cloudAvailable = Boolean(
       vc ? vc.cloud_available : state.snapshot.voice_clone_available,
     );
-    const canChooseModel = cloudAvailable ||
-      (localRuntimeAvailable && (!state.snapshot.translation_running || localRefPresent));
+    const canChooseModel = running ? hasSelectableOption : cloudAvailable || anyLocalRuntimeAvailable;
     const modelDisabled = controlsLocked || recordingActive || !canChooseModel;
     if (panel.voiceCloneModelSelect.disabled !== modelDisabled) {
       panel.voiceCloneModelSelect.disabled = modelDisabled;
@@ -1110,13 +1121,13 @@ function updateDirectionPanel(
     ) {
       const localRefDeletable =
         localRefPresent || Boolean(vc?.local_reference_deletable);
-      const showRecordAndUpload = localSelected && localRuntimeAvailable;
+      const showRecordAndUpload = isLocalVoiceCloneRuntimeAvailable(vc, voiceCloneModel);
       const showDelete =
-        localRefDeletable && (localSelected || !localRuntimeAvailable);
+        localRefDeletable && (localSelected || !anyLocalRuntimeAvailable);
       const showRefControls = showRecordAndUpload || showDelete;
       panel.voiceCloneRefControls.hidden = !showRefControls;
       // Changing reference files requires an exclusive audio operation in the daemon.
-      const refButtonsDisabled = controlsLocked || recordingActive || state.snapshot.translation_running;
+      const refButtonsDisabled = controlsLocked || recordingActive || running;
       panel.voiceCloneRecordButton.hidden = !showRecordAndUpload;
       panel.voiceCloneRecordButton.disabled = refButtonsDisabled;
       setTextIfChanged(
@@ -1284,6 +1295,7 @@ function voiceCloneToggle(): { label: HTMLElement; input: HTMLInputElement } {
   input.type = "checkbox";
   input.setAttribute("data-control", "voice-clone-enabled");
   input.addEventListener("change", () => {
+    if (input.disabled) return;
     const intent = directionVoiceCloneIntent("microphone", input.checked);
     void invokeAction(intent.command, intent.args, "microphone-voice-clone");
   });
@@ -1374,6 +1386,18 @@ function syncSelectOptions(
   return nextKey;
 }
 
+function changeTarget(id: AudioDirection, target: TargetLanguageCode, action: string): boolean {
+  const current = directionState(id);
+  const disableClone = id === "microphone" && current.voice_clone_enabled &&
+    !supportsVoiceCloneTarget(current.voice_clone_tts_model ?? DEFAULT_VOICE_CLONE_TTS_MODEL, target);
+  if (disableClone && !window.confirm(
+    "Pocket TTS поддерживает только английский язык. Сменить язык и продолжить голосом Gemini Live без клона?",
+  )) return false;
+  const intent = directionTargetIntent(id, target);
+  void invokeAction(intent.command, disableClone ? { ...intent.args, voiceCloneEnabled: false } : intent.args, action);
+  return true;
+}
+
 function quickTargetButton(
   directionId: AudioDirection,
   targetLanguage: TargetLanguageCode,
@@ -1382,8 +1406,7 @@ function quickTargetButton(
   button.type = "button";
   button.textContent = `→ ${targetLanguage.toUpperCase()}`;
   button.addEventListener("click", () => {
-    const intent = directionTargetIntent(directionId, targetLanguage);
-    void invokeAction(intent.command, intent.args, `${directionId}-direction`);
+    changeTarget(directionId, targetLanguage, `${directionId}-direction`);
   });
   return button;
 }

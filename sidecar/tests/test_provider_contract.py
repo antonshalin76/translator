@@ -6,6 +6,7 @@ from pydantic import ValidationError
 import pytest
 
 from translator_sidecar.provider_contract import (
+    LOCAL_POCKET_TTS_MODEL,
     SAFE_ERROR_MESSAGES,
     AudioDirection,
     CloseProviderSession,
@@ -181,6 +182,11 @@ def test_lifecycle_messages_use_distinct_versions_and_stable_identity() -> None:
     )
     assert mic_cloned.voice_clone_enabled is True
     assert mic_cloned.voice_clone_tts_model == "gemini-3.8-flash-tts"
+
+    mic_pocket = OpenProviderSession.model_validate(
+        {**golden, "voice_clone_enabled": True, "voice_clone_tts_model": LOCAL_POCKET_TTS_MODEL}
+    )
+    assert mic_pocket.model_dump(mode="json")["voice_clone_tts_model"] == "local-pocket-tts-en"
 
     with pytest.raises(ValidationError):
         OpenProviderSession.model_validate(

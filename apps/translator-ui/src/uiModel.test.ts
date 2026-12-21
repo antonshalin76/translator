@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   BusyTracker,
   DEFAULT_GEMINI_MODEL_ID,
+  LOCAL_POCKET_TTS_MODEL,
   LOCAL_QWEN3_TTS_1_7B_MODEL,
   SUPPORTED_TARGET_LANGUAGES,
   SUPPORTED_VOICE_CLONE_TTS_MODELS,
@@ -282,8 +283,10 @@ describe("direction controls", () => {
       "gemini-3.8-flash-lite-tts",
       "gemini-3.8-flash-tts",
       LOCAL_QWEN3_TTS_1_7B_MODEL,
+      LOCAL_POCKET_TTS_MODEL,
     ]);
     expect(isLocalVoiceCloneModel(LOCAL_QWEN3_TTS_1_7B_MODEL)).toBe(true);
+    expect(isLocalVoiceCloneModel(LOCAL_POCKET_TTS_MODEL)).toBe(true);
     expect(isLocalVoiceCloneModel("gemini-3.8-flash-lite-tts")).toBe(false);
     expect(voiceCloneRecordIntent()).toEqual({
       command: "translator_record_voice_reference",
@@ -311,8 +314,8 @@ describe("direction controls", () => {
         recording_active: false,
       },
     };
-    expect(isVoiceCloneModelAvailable(localOnlySnap, LOCAL_QWEN3_TTS_1_7B_MODEL)).toBe(true);
-    expect(isVoiceCloneModelAvailable(localOnlySnap, "gemini-3.8-flash-lite-tts")).toBe(false);
+    expect(isVoiceCloneModelAvailable(localOnlySnap, LOCAL_QWEN3_TTS_1_7B_MODEL, "en")).toBe(true);
+    expect(isVoiceCloneModelAvailable(localOnlySnap, "gemini-3.8-flash-lite-tts", "en")).toBe(false);
 
     const plHintNoCloud = formatVoiceCloneHint(localOnlySnap, {
       direction_id: "microphone",
@@ -445,6 +448,43 @@ describe("direction controls", () => {
         voiceCloneEnabled: false,
       },
     });
+  });
+
+  test("Pocket needs its own runtime, a shared reference and an English target", () => {
+    const voiceClone = {
+      cloud_available: true,
+      local_runtime_available: true,
+      local_reference_present: true,
+      recording_active: false,
+    };
+    const legacy = { ...baseSnapshot, voice_clone: voiceClone };
+    const ready = {
+      ...baseSnapshot,
+      voice_clone: { ...voiceClone, local_pocket_runtime_available: true },
+    };
+    const noReference = {
+      ...ready,
+      voice_clone: { ...ready.voice_clone, local_reference_present: false },
+    };
+    const mic = {
+      direction_id: "microphone",
+      target_language: "en",
+      echo_target_language: false,
+      enabled: true,
+      voice_clone_enabled: true,
+      voice_clone_tts_model: LOCAL_POCKET_TTS_MODEL,
+    } as const;
+
+    expect(isVoiceCloneModelAvailable(legacy, LOCAL_POCKET_TTS_MODEL, "en")).toBe(false);
+    expect(isVoiceCloneModelAvailable(noReference, LOCAL_POCKET_TTS_MODEL, "en")).toBe(false);
+    expect(isVoiceCloneModelAvailable(ready, LOCAL_POCKET_TTS_MODEL, "en")).toBe(true);
+    expect(isVoiceCloneModelAvailable(ready, LOCAL_POCKET_TTS_MODEL, "ru")).toBe(false);
+    expect(formatVoiceCloneHint(legacy, mic)).toContain("кеш Pocket TTS");
+    expect(formatVoiceCloneHint(noReference, mic)).toContain("загрузите WAV");
+    expect(formatVoiceCloneHint(ready, mic)).toContain("Pocket TTS активен");
+    expect(formatVoiceCloneHint(ready, { ...mic, target_language: "ru" })).toBe(
+      "Pocket TTS поддерживает только английский язык",
+    );
   });
 
   test("provider health reflects runtime provider_ready and offline state", () => {

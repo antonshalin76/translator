@@ -6,6 +6,8 @@ An [audio-only Android app](apps/translator-android/README.md) also supports liv
 
 The microphone uses [Live Translate voice replication](https://ai.google.dev/gemini-api/docs/live-translate#choosing-a-voice) by default. It follows the speaker's intonation in one session. Selecting a saved clone adds a separate synthesis step. Incoming sessions use the preset Kore voice.
 
+[Pocket TTS English](docs/pocket-tts.md) can speak outgoing translations in your own voice on Linux or ARM64 Android. The reference and synthesis stay on the device. Gemini Live still needs the network for translation.
+
 With both directions enabled, the first ready direction can start while the other connects. If one desktop direction exhausts its retries, the other continues. Toggle the failed direction to reconnect it. A shared sidecar failure can still affect both directions.
 
 See the [latency measurements and remaining acceptance checks](docs/duplex-latency.md).

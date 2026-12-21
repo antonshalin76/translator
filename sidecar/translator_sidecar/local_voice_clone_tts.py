@@ -1,4 +1,4 @@
-"""Async client managing the isolated local Qwen3-TTS 1.7B GPU worker subprocess."""
+"""Async client managing isolated local voice-clone TTS worker subprocesses."""
 
 from __future__ import annotations
 
@@ -9,10 +9,13 @@ import os
 import stat
 import struct
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .provider_contract import is_local_pocket_tts_model
 
 FRAME_HEADER = struct.Struct("<BII")
 KIND_READY = 1
@@ -96,6 +99,26 @@ def resolve_local_reference(voice_clone_dir: Path) -> LocalReferenceInfo | None:
     )
 
 
+def _resolve_state_home(env: Mapping[str, str]) -> Path:
+    xdg = env.get("XDG_STATE_HOME", "").strip()
+    if xdg:
+        return Path(xdg)
+    home = env.get("HOME", "").strip()
+    if home:
+        return Path(home) / ".local/state"
+    return Path.home() / ".local/state"
+
+
+def resolve_pocket_tts_cache_dir_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    env = environ if environ is not None else os.environ
+    explicit = env.get("TRANSLATOR_POCKET_TTS_CACHE_DIR", "")
+    if explicit:
+        return Path(explicit)
+    return _resolve_state_home(env) / "translator/pocket-tts"
+
+
 def resolve_local_tts_paths_from_env(
     environ: Mapping[str, str] | None = None,
 ) -> tuple[Path, Path, Path, Path]:
@@ -103,9 +126,7 @@ def resolve_local_tts_paths_from_env(
     default_tts_root = Path(__file__).resolve().parents[2] / "tts"
     tts_root = Path(env.get("TRANSLATOR_TTS_ROOT") or default_tts_root)
     tts_python = Path(env.get("TRANSLATOR_TTS_PYTHON") or (tts_root / ".venv/bin/python"))
-    state_home = Path(
-        env.get("XDG_STATE_HOME") or (Path.home() / ".local/state")
-    )
+    state_home = _resolve_state_home(env)
     voice_clone_dir = Path(
         env.get("TRANSLATOR_VOICE_CLONE_DIR") or (state_home / "translator/voice-clone")
     )
@@ -116,7 +137,7 @@ def resolve_local_tts_paths_from_env(
 
 
 class LocalTtsWorkerClient:
-    """Manages a single warm local GPU TTS worker process with bounded timeouts."""
+    """Manages a single warm local TTS worker process with bounded timeouts."""
 
     def __init__(
         self,
@@ -125,6 +146,7 @@ class LocalTtsWorkerClient:
         worker_script: Path,
         voice_clone_dir: Path,
         cache_dir: Path,
+        pocket_cache_dir: Path | None = None,
         startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S,
         first_chunk_timeout_s: float = DEFAULT_FIRST_CHUNK_TIMEOUT_S,
         chunk_timeout_s: float = DEFAULT_CHUNK_TIMEOUT_S,
@@ -135,6 +157,7 @@ class LocalTtsWorkerClient:
         self._worker_script = worker_script
         self._voice_clone_dir = voice_clone_dir
         self._cache_dir = cache_dir
+        self._pocket_cache_dir = pocket_cache_dir or resolve_pocket_tts_cache_dir_from_env()
         self._startup_timeout_s = startup_timeout_s
         self._first_chunk_timeout_s = first_chunk_timeout_s
         self._chunk_timeout_s = chunk_timeout_s
@@ -147,6 +170,7 @@ class LocalTtsWorkerClient:
         self._proc: asyncio.subprocess.Process | None = None
         self._startup_task: asyncio.Task[None] | None = None
         self._startup_tasks: set[asyncio.Task[None]] = set()
+        self._startup_waiters: Counter[asyncio.Task[None]] = Counter()
         self._worker_key: tuple[str, tuple[int, int | None]] | None = None
         self._ready = False
         self._failed_error: LocalTtsError | None = None
@@ -161,11 +185,13 @@ class LocalTtsWorkerClient:
         worker_python, worker_script, voice_clone_dir, cache_dir = (
             resolve_local_tts_paths_from_env(environ)
         )
+        pocket_cache_dir = resolve_pocket_tts_cache_dir_from_env(environ)
         return cls(
             worker_python=worker_python,
             worker_script=worker_script,
             voice_clone_dir=voice_clone_dir,
             cache_dir=cache_dir,
+            pocket_cache_dir=pocket_cache_dir,
         )
 
     def is_configured(self) -> bool:
@@ -233,6 +259,43 @@ class LocalTtsWorkerClient:
         self._startup_tasks.add(task)
         task.add_done_callback(self._startup_tasks.discard)
 
+    async def wait_until_ready(
+        self,
+        model_id: str,
+        *,
+        timeout_s: float,
+    ) -> None:
+        """Start or warm-reuse the worker and wait boundedly until ready."""
+        if self._closed:
+            raise LocalTtsError("worker_closed")
+        self.ensure_started(model_id)
+        if self.is_ready(model_id):
+            return
+        if self._failed_error is not None:
+            raise self._failed_error
+        task = self._startup_task
+        assert task is not None
+        self._startup_waiters[task] += 1
+        try:
+            done, _ = await asyncio.wait(
+                {task}, timeout=min(timeout_s, self._startup_timeout_s)
+            )
+            if not done:
+                raise LocalTtsTimeoutError("worker_startup_timeout")
+        finally:
+            self._startup_waiters[task] -= 1
+            if not self._startup_waiters[task]:
+                del self._startup_waiters[task]
+                if self._startup_task is task and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        if task.cancelled() or self._startup_task is not task:
+            raise LocalTtsNotReadyError("worker_not_ready")
+        if (error := task.exception()) is not None:
+            raise LocalTtsError("worker_crashed") from error
+        if not self.is_ready(model_id):
+            raise self._failed_error or LocalTtsNotReadyError("worker_not_ready")
+
     async def _start_worker(
         self,
         model_id: str,
@@ -264,6 +327,11 @@ class LocalTtsWorkerClient:
             if self._closed or self._worker_key != desired_key:
                 return
             try:
+                cache_dir = (
+                    self._pocket_cache_dir
+                    if is_local_pocket_tts_model(model_id)
+                    else self._cache_dir
+                )
                 proc = await asyncio.create_subprocess_exec(
                     str(self._worker_python),
                     "-u",
@@ -271,7 +339,7 @@ class LocalTtsWorkerClient:
                     "--model-id",
                     model_id,
                     "--cache-dir",
-                    str(self._cache_dir),
+                    str(cache_dir),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,

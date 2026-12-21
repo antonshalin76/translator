@@ -5,6 +5,7 @@ import {
   DEFAULT_GEMINI_MODEL_ID,
   DEFAULT_VIDEO_STATE,
   DEFAULT_VOICE_CLONE_TTS_MODEL,
+  LOCAL_POCKET_TTS_MODEL,
   type DebugTextSnapshot,
   type RuntimeSnapshot,
 } from "./uiModel";
@@ -937,6 +938,88 @@ describe("DOM control stability across status polls", () => {
     await flushAsync();
     expect(monitorToggle.checked).toBe(true);
     expect(speakerPanel.textContent).toContain("Translator Monitor");
+  });
+
+  test("Pocket hot switching observes readiness and keeps the selected model when leaving English", async () => {
+    const voiceClone = {
+      cloud_available: true,
+      local_runtime_available: true,
+      local_reference_present: true,
+      recording_active: false,
+    };
+    currentSnapshot = makeSnapshot({ translation_running: true, voice_clone: voiceClone });
+    currentSnapshot.directions![0]!.voice_clone_enabled = true;
+    stopApp = await startApp(rootEl as unknown as HTMLElement);
+    await flushAsync();
+
+    const micPanel = getDirectionPanel(rootEl, 0);
+    const modelSelect = micPanel.findOne(el => el.getAttribute("data-control") === "voice-clone-tts-model");
+    const pocket = modelSelect.findOne(el => el.value === LOCAL_POCKET_TTS_MODEL);
+    const toggle = micPanel.findOne(el => el.getAttribute("data-control") === "voice-clone-enabled");
+    const target = micPanel.findOne(el => el.getAttribute("data-control") === "target-language");
+    const record = micPanel.findOne(el => el.getAttribute("data-control") === "voice-clone-record");
+    const remove = micPanel.findOne(el => el.getAttribute("data-control") === "voice-clone-delete");
+    expect(pocket.textContent).toContain("английский");
+    expect(pocket.disabled).toBe(true);
+
+    const pocketRuntime = { ...voiceClone, local_pocket_runtime_available: true };
+    currentSnapshot = { ...currentSnapshot, voice_clone: pocketRuntime };
+    intervalCallback?.();
+    await flushAsync();
+    expect(pocket.disabled).toBe(false);
+    modelSelect.value = LOCAL_POCKET_TTS_MODEL;
+    modelSelect.dispatchEvent("change");
+    await flushAsync();
+    expect(invokeCalls.at(-1)).toEqual({
+      command: "translator_set_direction",
+      args: { directionId: "microphone", voiceCloneTtsModel: LOCAL_POCKET_TTS_MODEL },
+    });
+    expect(toggle.checked).toBe(true);
+    expect(record.hidden).toBe(false);
+    expect(record.disabled).toBe(true);
+    expect(remove.disabled).toBe(true);
+
+    window.confirm = () => false;
+    const beforeCancel = invokeCalls.length;
+    target.value = "ru";
+    target.dispatchEvent("change");
+    expect(target.value).toBe("en");
+    expect(invokeCalls).toHaveLength(beforeCancel);
+    expect(toggle.checked).toBe(true);
+
+    window.confirm = () => true;
+    target.value = "ru";
+    target.dispatchEvent("change");
+    await flushAsync();
+    expect(target.value).toBe("ru");
+    expect(modelSelect.value).toBe(LOCAL_POCKET_TTS_MODEL);
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(true);
+    expect(pocket.disabled).toBe(true);
+    expect(micPanel.textContent).toContain("только английский язык");
+    const callsBeforeEnable = invokeCalls.length;
+    toggle.checked = true;
+    toggle.dispatchEvent("change");
+    expect(invokeCalls).toHaveLength(callsBeforeEnable);
+
+    target.value = "en";
+    target.dispatchEvent("change");
+    await flushAsync();
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.checked).toBe(false);
+    expect(invokeCalls.some(c => ["translator_stop", "translator_start"].includes(c.command))).toBe(false);
+
+    currentSnapshot = {
+      ...currentSnapshot,
+      translation_running: false,
+      voice_clone: { ...pocketRuntime, local_reference_present: false },
+    };
+    intervalCallback?.();
+    await flushAsync();
+    expect(toggle.disabled).toBe(true);
+    expect(record.disabled).toBe(false);
+    expect(remove.hidden).toBe(true);
+    expect(micPanel.textContent).toContain("загрузите WAV");
   });
 
   test("local Qwen3-TTS controls work during translation while sample management stays exclusive", async () => {

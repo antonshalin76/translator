@@ -33,6 +33,7 @@ final class VoiceClone {
 
     private final BrokerClient broker;
     private final String brokerSession;
+    private final PocketVoice pocket;
     private final VoicePhrases phrases = new VoicePhrases();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayDeque<PendingPhrase> pending = new ArrayDeque<>(MAX_PENDING_PHRASES);
@@ -47,6 +48,21 @@ final class VoiceClone {
     VoiceClone(BrokerClient broker, String brokerSession) {
         this.broker = broker;
         this.brokerSession = brokerSession;
+        pocket = null;
+    }
+
+    VoiceClone(PocketVoice pocket) {
+        broker = null;
+        brokerSession = null;
+        this.pocket = pocket;
+    }
+
+    int prepare(String language, IntConsumer fail) {
+        if (pocket == null) return 0;
+        int error = pocket.error(language);
+        if (error != 0) return error;
+        worker.execute(() -> local(null, 0, null, fail));
+        return 0;
     }
 
     synchronized void accept(JSONObject content, Playback playback, IntConsumer fail) {
@@ -154,6 +170,7 @@ final class VoiceClone {
         phrases.clear();
         pending.clear();
         separateNextPhrase = false;
+        if (pocket != null) pocket.cancel(newGeneration, closed);
         if (activeCall != null) {
             activeCall.cancel();
         }
@@ -168,7 +185,23 @@ final class VoiceClone {
         worker.shutdownNow();
     }
 
+    private void local(String text, int turn, Playback playback, IntConsumer fail) {
+        try {
+            pocket.run(turn, text, pcm -> playback.enqueue(turn, pcm));
+        } catch (IOException | RuntimeException e) {
+            synchronized (this) {
+                if (!closed && generation == turn) fail.accept(R.string.error_pocket);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void synthesize(String text, int turn, Playback playback, IntConsumer fail) {
+        if (pocket != null) {
+            local(text, turn, playback, fail);
+            return;
+        }
         Call request;
         synchronized (this) {
             if (closed || generation != turn) {

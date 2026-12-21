@@ -23,25 +23,30 @@ from translator_sidecar.gemini_provider import (
     GEMINI_OUTPUT_RATE_HZ,
     GeminiLiveConfig,
 )
-from translator_sidecar.gemini_runtime import GeminiLiveProvider
+from translator_sidecar.gemini_runtime import GeminiLiveProvider, GeminiProviderProtocolError
 from translator_sidecar.local_voice_clone_tts import (
     LocalTtsError,
     LocalTtsTimeoutError,
     LocalTtsWorkerClient,
+    resolve_pocket_tts_cache_dir_from_env,
 )
 from translator_sidecar.provider_contract import (
     AudioDirection,
     CloseProviderSession,
     CloseRequestReason,
+    LOCAL_POCKET_TTS_MODEL,
     LOCAL_QWEN3_TTS_1_7B_MODEL,
     OpenProviderSession,
     PcmFormat,
+    PrivacySafeProviderError,
     ProviderAudioDelta,
     ProviderHealth,
     ProviderId,
+    ProviderSessionClosed,
     ProviderState,
     SafeErrorCode,
     SampleFormat,
+    SessionCloseReason,
 )
 from translator_sidecar.voice_clone_tts import (
     CLOUD_CLAUSE_MIN_CHARS,
@@ -141,6 +146,10 @@ class _FakeLocalClient:
         if not self.ready:
             self.starting = True
 
+    async def wait_until_ready(self, model_id: str, *, timeout_s: float) -> None:
+        self.ensure_started(model_id)
+        assert self.is_ready(model_id)
+
     async def stop_worker(self) -> None:
         self.stopped_count += 1
         self.ready = False
@@ -167,6 +176,121 @@ class _FakeLocalClient:
                     yield chunk
             return
         yield b"\x55" * GEMINI_OUTPUT_FRAME_BYTES
+
+
+@pytest.mark.parametrize("failure", [None, "idle", "before_pcm", "after_pcm"])
+def test_pocket_session_routes_only_local_pcm(failure: str | None) -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        start_output = asyncio.Event()
+        output = asyncio.Event()
+        closed = asyncio.Event()
+        local_pcm = b"\x55" * 40
+        native_pcm = b"\x99" * GEMINI_OUTPUT_FRAME_BYTES
+        phrase = "One translated sentence."
+        cloud_calls = []
+        published = []
+
+        async def synth(*args):
+            if failure != "before_pcm":
+                yield local_pcm
+            if failure:
+                raise LocalTtsError("synthesis_failed")
+
+        client.synth_handler = synth
+
+        async def cloud(*args):
+            cloud_calls.append(args)
+            yield native_pcm
+
+        class Live:
+            async def receive(self):
+                await start_output.wait()
+                if failure is None:
+                    yield _live_msg(text=phrase[:3], native_pcm=native_pcm)
+                    await asyncio.sleep(0.7)
+                    yield _live_msg(text=phrase[3:], native_pcm=native_pcm, turn_complete=True)
+                else:
+                    yield _live_msg(text=phrase, native_pcm=native_pcm, turn_complete=True)
+                await asyncio.Event().wait()
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            yield Live()
+
+        async def publish(batch, commit):
+            published.extend(batch)
+            commit()
+            for event in batch:
+                if isinstance(event, ProviderAudioDelta):
+                    output.set()
+                if isinstance(event, ProviderSessionClosed):
+                    closed.set()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=1.0, voice_clone_min_segment_chars=1),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "synthetic-voice"},
+            session_factory=connect,
+            tts_stream_factory=cloud,
+            local_tts_client=client,
+        )
+        try:
+            request = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+            _, health = await provider.open_session(request, publish)
+            assert health.state is ProviderState.READY
+            if failure == "idle":
+                client.ready = False
+            start_output.set()
+            await asyncio.wait_for((closed if failure else output).wait(), timeout=2.0)
+            errors = [
+                event for event in published if isinstance(event, PrivacySafeProviderError)
+            ]
+            if failure:
+                assert [(error.code, error.retryable) for error in errors] == [
+                    (SafeErrorCode.PROVIDER_UNAVAILABLE, False)
+                ]
+                assert [
+                    event.reason
+                    for event in published
+                    if isinstance(event, ProviderSessionClosed)
+                ] == [SessionCloseReason.PROVIDER_FAILURE]
+            else:
+                assert errors == []
+            expected_pcm = (
+                []
+                if failure in {"idle", "before_pcm"}
+                else [local_pcm.ljust(GEMINI_OUTPUT_FRAME_BYTES, b"\0")]
+            )
+            assert [
+                event.pcm for event in published if isinstance(event, ProviderAudioDelta)
+            ] == expected_pcm
+            assert client.calls == (
+                [] if failure == "idle" else [(LOCAL_POCKET_TTS_MODEL, phrase, "en")]
+            )
+            assert cloud_calls == []
+            assert client.started_models == [LOCAL_POCKET_TTS_MODEL]
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+def test_pocket_unsupported_target_preserves_running_worker() -> None:
+    async def run() -> None:
+        client = _FakeLocalClient()
+        provider = GeminiLiveProvider(
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "synthetic-voice"},
+            local_tts_client=client,
+        )
+        request = _open_local_request(
+            voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL, target_language_code="fr"
+        )
+        with pytest.raises(GeminiProviderProtocolError, match="^unsupported_language$"):
+            await provider.open_session(request, lambda batch, commit: None)
+        assert client.started_models == []
+        assert client.stopped_count == 0
+
+    asyncio.run(run())
 
 
 # --- Scenario 9: Clause-level segmentation (Item 3a) ---
@@ -255,6 +379,149 @@ for raw in sys.stdin:
 """.strip(),
         encoding="utf-8",
     )
+
+
+def test_pocket_worker_uses_own_cache_and_warm_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        _write_fake_worker_script(tmp_path / "local_tts_worker.py")
+        ref_dir = tmp_path / "reference"
+        ref_dir.mkdir()
+        (ref_dir / "reference.wav").write_bytes(b"RIFF")
+        state_dir = tmp_path / "state"
+        pocket_cache = state_dir / "translator/pocket-tts"
+        qwen_cache = state_dir / "translator/qwen3-tts/hf_cache"
+        client = LocalTtsWorkerClient.from_env({
+            "TRANSLATOR_TTS_ROOT": str(tmp_path),
+            "TRANSLATOR_TTS_PYTHON": sys.executable,
+            "TRANSLATOR_VOICE_CLONE_DIR": str(ref_dir),
+            "XDG_STATE_HOME": str(state_dir),
+        })
+        spawn = asyncio.create_subprocess_exec
+        invocations = []
+
+        async def record_model_and_cache(*args, **kwargs):
+            invocations.append(args[-4:])
+            return await spawn(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", record_model_and_cache)
+        try:
+            await client.wait_until_ready(LOCAL_QWEN3_TTS_1_7B_MODEL, timeout_s=2.0)
+            qwen_proc = client._proc
+            assert qwen_proc is not None
+            await client.wait_until_ready(LOCAL_POCKET_TTS_MODEL, timeout_s=2.0)
+            assert qwen_proc.returncode is not None
+            pocket_proc = client._proc
+            assert pocket_proc is not None
+            await client.wait_until_ready(LOCAL_POCKET_TTS_MODEL, timeout_s=2.0)
+            assert client._proc is pocket_proc
+            (ref_dir / "reference.txt").write_text("Synthetic text.", encoding="utf-8")
+            assert not client.is_ready(LOCAL_POCKET_TTS_MODEL)
+            await client.wait_until_ready(LOCAL_POCKET_TTS_MODEL, timeout_s=2.0)
+            assert pocket_proc.returncode is not None
+            assert invocations == [
+                ("--model-id", LOCAL_QWEN3_TTS_1_7B_MODEL, "--cache-dir", str(qwen_cache)),
+                ("--model-id", LOCAL_POCKET_TTS_MODEL, "--cache-dir", str(pocket_cache)),
+                ("--model-id", LOCAL_POCKET_TTS_MODEL, "--cache-dir", str(pocket_cache)),
+            ]
+        finally:
+            await client.close()
+
+    assert resolve_pocket_tts_cache_dir_from_env({"HOME": str(tmp_path)}) == (
+        tmp_path / ".local/state/translator/pocket-tts"
+    )
+    assert resolve_pocket_tts_cache_dir_from_env({
+        "TRANSLATOR_POCKET_TTS_CACHE_DIR": str(tmp_path / "override"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+    }) == tmp_path / "override"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["missing", "worker_exit", "timeout", "cancel", "switch", "shared"])
+def test_pocket_open_does_not_start_live_during_failed_warmup(
+    tmp_path: Path, failure: str
+) -> None:
+    async def run() -> None:
+        script = tmp_path / "worker.py"
+        if failure == "worker_exit":
+            script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        else:
+            _write_fake_worker_script(script)
+            script.write_text(
+                "import sys, time\n"
+                f"if {LOCAL_POCKET_TTS_MODEL!r} in sys.argv:\n"
+                "    sys.stdin.readline()\n"
+                "    time.sleep(30)\n" + script.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        if failure != "missing":
+            (tmp_path / "reference.wav").write_bytes(b"RIFF")
+        client = LocalTtsWorkerClient(
+            worker_python=Path(sys.executable),
+            worker_script=script,
+            voice_clone_dir=tmp_path,
+            cache_dir=tmp_path / "qwen",
+            pocket_cache_dir=tmp_path / "pocket",
+        )
+        live_calls = []
+
+        @contextlib.asynccontextmanager
+        async def connect(*args):
+            live_calls.append(args)
+            yield None
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(connect_timeout_s=0.2 if failure == "timeout" else 3.0),
+            environ={"GEMINI_API_KEY": "fake-key", "VOICE_ID": "synthetic-voice"},
+            session_factory=connect,
+            local_tts_client=client,
+        )
+        request = _open_local_request(voice_clone_tts_model=LOCAL_POCKET_TTS_MODEL)
+        opening = asyncio.create_task(provider.open_session(request, lambda *args: None))
+
+        async def wait_for_spawn():
+            while client._proc is None:
+                await asyncio.sleep(0.01)
+
+        try:
+            if failure in {"cancel", "switch", "shared"}:
+                await asyncio.wait_for(wait_for_spawn(), timeout=2.0)
+                proc = client._proc
+                assert proc is not None
+                if failure == "switch":
+                    client.ensure_started(LOCAL_QWEN3_TTS_1_7B_MODEL)
+                    replacement = client._startup_task
+                if failure == "shared":
+                    other = asyncio.create_task(client.wait_until_ready(LOCAL_POCKET_TTS_MODEL, timeout_s=3))
+                    await asyncio.sleep(0)
+                opening.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await opening
+                if failure == "shared":
+                    assert proc.returncode is None and client.is_starting(LOCAL_POCKET_TTS_MODEL)
+                    other.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await other
+                if failure == "switch":
+                    assert client._startup_task is replacement
+                    await client.wait_until_ready(LOCAL_QWEN3_TTS_1_7B_MODEL, timeout_s=2.0)
+                    assert client._startup_task is replacement
+                    assert client.is_ready(LOCAL_QWEN3_TTS_1_7B_MODEL)
+                else:
+                    assert client._proc is None
+                assert proc.returncode is not None
+            else:
+                with pytest.raises(GeminiProviderProtocolError, match="^provider_unavailable$"):
+                    await asyncio.wait_for(opening, timeout=2.0)
+                assert client._proc is None
+            assert live_calls == []
+        finally:
+            opening.cancel()
+            await asyncio.gather(opening, return_exceptions=True)
+            await provider.shutdown()
+
+    asyncio.run(run())
 
 
 def test_local_worker_client_reuses_warm_worker_invalidates_on_mtime_and_bounds_post_chunk_stall(

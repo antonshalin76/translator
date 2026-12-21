@@ -29,17 +29,21 @@ final class VoicePcm {
     }
 
     void read(BufferedSource source) throws IOException, InterruptedException {
+        readPhrase(source, true);
+    }
+
+    boolean readPhrase(BufferedSource source, boolean requireEof) throws IOException, InterruptedException {
         while (true) {
             int length = source.readInt();
             if (length == 0) {
-                if (!source.exhausted()) throw new IOException("Trailing voice data");
+                if (requireEof && !source.exhausted()) throw new IOException("Trailing voice data");
                 finish();
-                return;
+                return true;
             }
             if (length < 0 || length > 65536 || (length & 1) != 0 || length > MAX_BYTES - total) {
                 throw new IOException("Invalid voice frame");
             }
-            if (!accept(source.readByteArray(length))) return;
+            if (!accept(source.readByteArray(length))) return false;
         }
     }
 

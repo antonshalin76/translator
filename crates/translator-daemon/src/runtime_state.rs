@@ -94,6 +94,8 @@ pub struct OutgoingPcmChunk {
 pub struct VoiceCloneState {
     pub cloud_available: bool,
     pub local_runtime_available: bool,
+    #[serde(default)]
+    pub local_pocket_runtime_available: bool,
     pub local_reference_present: bool,
     #[serde(default)]
     pub local_reference_deletable: bool,
@@ -103,8 +105,16 @@ pub struct VoiceCloneState {
 }
 
 impl VoiceCloneState {
-    pub const fn local_ready(&self) -> bool {
+    pub const fn local_qwen_ready(&self) -> bool {
         self.local_runtime_available && self.local_reference_present
+    }
+
+    pub const fn local_pocket_ready(&self) -> bool {
+        self.local_pocket_runtime_available && self.local_reference_present
+    }
+
+    pub const fn local_ready(&self) -> bool {
+        self.local_qwen_ready() || self.local_pocket_ready()
     }
 
     pub const fn any_available(&self) -> bool {
@@ -149,12 +159,35 @@ impl RuntimeSnapshot {
         self.translation_running && self.direction_enabled(AudioDirection::Speaker)
     }
 
-    pub fn is_voice_clone_model_available(&self, model: &VoiceCloneTtsModel) -> bool {
-        if model.is_local() {
-            self.voice_clone.local_ready()
+    fn is_voice_clone_model_ready(&self, model: &VoiceCloneTtsModel) -> bool {
+        if model.is_local_pocket() {
+            self.voice_clone.local_pocket_ready()
+        } else if model.is_local() {
+            self.voice_clone.local_qwen_ready()
         } else {
             self.voice_clone.cloud_available
                 || (self.voice_clone_available && !self.voice_clone.local_ready())
+        }
+    }
+
+    fn is_voice_clone_model_available_for_target(
+        &self,
+        model: &VoiceCloneTtsModel,
+        target_language: &TargetLanguageCode,
+    ) -> bool {
+        self.is_voice_clone_model_ready(model) && model.supports_target_language(target_language)
+    }
+
+    pub fn is_voice_clone_model_available(&self, model: &VoiceCloneTtsModel) -> bool {
+        match self
+            .directions
+            .iter()
+            .find(|direction| direction.direction_id == AudioDirection::Microphone)
+        {
+            Some(mic) => {
+                self.is_voice_clone_model_available_for_target(model, &mic.target_language)
+            }
+            None => self.is_voice_clone_model_ready(model),
         }
     }
 
@@ -776,20 +809,41 @@ impl RuntimeStore {
         local_reference_duration_ms: Option<u32>,
         last_error_code: Option<String>,
     ) {
+        let pocket_available = self
+            .snapshot
+            .read()
+            .expect("runtime state lock poisoned")
+            .voice_clone
+            .local_pocket_runtime_available;
+        self.set_local_voice_clone_runtimes_state(
+            local_runtime_available,
+            pocket_available,
+            local_reference_present,
+            local_reference_deletable,
+            local_reference_duration_ms,
+            last_error_code,
+        );
+    }
+
+    pub fn set_local_voice_clone_runtimes_state(
+        &self,
+        local_runtime_available: bool,
+        local_pocket_runtime_available: bool,
+        local_reference_present: bool,
+        local_reference_deletable: bool,
+        local_reference_duration_ms: Option<u32>,
+        last_error_code: Option<String>,
+    ) {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         snapshot.voice_clone.local_runtime_available = local_runtime_available;
+        snapshot.voice_clone.local_pocket_runtime_available = local_pocket_runtime_available;
         snapshot.voice_clone.local_reference_present = local_reference_present;
         snapshot.voice_clone.local_reference_deletable =
             local_reference_present || local_reference_deletable;
         snapshot.voice_clone.local_reference_duration_ms = local_reference_duration_ms;
         snapshot.voice_clone.last_error_code = last_error_code;
         snapshot.voice_clone_available = snapshot.voice_clone.any_available();
-        if !snapshot.voice_clone.local_ready() {
-            let mic = direction_mut(&mut snapshot, AudioDirection::Microphone);
-            if mic.voice_clone_enabled && mic.voice_clone_tts_model.is_local() {
-                mic.voice_clone_enabled = false;
-            }
-        }
+        reconcile_mic_local_voice_clone(&mut snapshot);
         drop(snapshot);
         self.publish_snapshot_changed();
     }
@@ -808,12 +862,7 @@ impl RuntimeStore {
         snapshot.voice_clone.local_reference_duration_ms = local_reference_duration_ms;
         snapshot.voice_clone.last_error_code = last_error_code;
         snapshot.voice_clone_available = snapshot.voice_clone.any_available();
-        if !snapshot.voice_clone.local_ready() {
-            let mic = direction_mut(&mut snapshot, AudioDirection::Microphone);
-            if mic.voice_clone_enabled && mic.voice_clone_tts_model.is_local() {
-                mic.voice_clone_enabled = false;
-            }
-        }
+        reconcile_mic_local_voice_clone(&mut snapshot);
         drop(snapshot);
         self.publish_snapshot_changed();
     }
@@ -942,13 +991,19 @@ impl RuntimeStore {
                 .iter()
                 .find(|direction| direction.direction_id == AudioDirection::Microphone)
                 .expect("microphone direction present");
-            let effective_enabled = patch
-                .voice_clone_enabled
-                .unwrap_or(current.voice_clone_enabled);
+            let effective_target_language =
+                target_language.as_ref().unwrap_or(&current.target_language);
             let effective_model = voice_clone_tts_model
                 .as_ref()
                 .unwrap_or(&current.voice_clone_tts_model);
-            if effective_enabled && !snapshot.is_voice_clone_model_available(effective_model) {
+            if patch
+                .voice_clone_enabled
+                .unwrap_or(current.voice_clone_enabled)
+                && !snapshot.is_voice_clone_model_available_for_target(
+                    effective_model,
+                    effective_target_language,
+                )
+            {
                 return Err(RuntimeMutationError::VoiceCloneUnavailable);
             }
         }
@@ -1427,6 +1482,21 @@ fn direction_mut(
         .iter_mut()
         .find(|direction| direction.direction_id == direction_id)
         .expect("both runtime directions always exist")
+}
+
+fn reconcile_mic_local_voice_clone(snapshot: &mut RuntimeSnapshot) {
+    let should_disable = snapshot
+        .directions
+        .iter()
+        .find(|direction| direction.direction_id == AudioDirection::Microphone)
+        .is_some_and(|mic| {
+            mic.voice_clone_enabled
+                && mic.voice_clone_tts_model.is_local()
+                && !snapshot.is_voice_clone_model_available(&mic.voice_clone_tts_model)
+        });
+    if should_disable {
+        direction_mut(snapshot, AudioDirection::Microphone).voice_clone_enabled = false;
+    }
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
@@ -1977,6 +2047,149 @@ mod tests {
         store.set_voice_clone_available(true);
         assert!(!store.snapshot().directions[0].voice_clone_enabled);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn pocket_tts_readiness_is_separate_from_qwen_and_guards_non_english_without_cloud_fallback() {
+        use translator_core::{
+            AudioDirection::Microphone, DEFAULT_VOICE_CLONE_TTS_MODEL, LOCAL_POCKET_TTS_MODEL,
+            LOCAL_QWEN3_TTS_1_7B_MODEL, VoiceCloneTtsModel,
+        };
+
+        // Additive default-false snapshot field preserves backwards-compatible deserialization.
+        let legacy: super::VoiceCloneState = serde_json::from_value(serde_json::json!({
+            "cloud_available": false,
+            "local_runtime_available": true,
+            "local_reference_present": true,
+            "local_reference_duration_ms": 6000,
+            "recording_active": false,
+            "last_error_code": null
+        }))
+        .unwrap();
+        assert!(!legacy.local_pocket_runtime_available);
+        assert!(legacy.local_qwen_ready());
+        assert!(!legacy.local_pocket_ready());
+
+        let pocket = VoiceCloneTtsModel::try_new(LOCAL_POCKET_TTS_MODEL).unwrap();
+        let qwen = VoiceCloneTtsModel::try_new(LOCAL_QWEN3_TTS_1_7B_MODEL).unwrap();
+        let cloud = VoiceCloneTtsModel::try_new(DEFAULT_VOICE_CLONE_TTS_MODEL).unwrap();
+
+        let store = RuntimeStore::default();
+        // Qwen worker + reference ready, but Pocket cache missing -> Qwen ready, Pocket unavailable.
+        store.set_local_voice_clone_runtimes_state(true, false, true, true, Some(6000), None);
+        let snap = store.snapshot();
+        assert!(snap.is_voice_clone_model_available(&qwen));
+        assert!(!snap.is_voice_clone_model_available(&pocket));
+        assert!(!snap.is_voice_clone_model_available(&cloud));
+        assert_eq!(
+            store.set_direction(super::DirectionPatch {
+                direction_id: Microphone,
+                target_language: None,
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(true),
+                voice_clone_tts_model: Some(LOCAL_POCKET_TTS_MODEL.to_owned()),
+            }),
+            Err(RuntimeMutationError::VoiceCloneUnavailable)
+        );
+
+        // Pocket cache ready, but shared reference missing -> Pocket unavailable until ref present.
+        store.set_local_voice_clone_runtimes_state(false, true, false, false, None, None);
+        assert!(!store.snapshot().is_voice_clone_model_available(&pocket));
+        assert!(!store.snapshot().voice_clone_available);
+        assert_eq!(
+            store.set_direction(super::DirectionPatch {
+                direction_id: Microphone,
+                target_language: None,
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(true),
+                voice_clone_tts_model: Some(LOCAL_POCKET_TTS_MODEL.to_owned()),
+            }),
+            Err(RuntimeMutationError::VoiceCloneUnavailable)
+        );
+
+        // With shared reference present (and no cloud VOICE_ID): Pocket ready on English only.
+        store.set_local_reference_state(true, true, Some(5000), None);
+        let snap = store.snapshot();
+        assert!(snap.voice_clone_available);
+        assert!(snap.is_voice_clone_model_available(&pocket));
+        assert!(!snap.is_voice_clone_model_available(&qwen));
+        assert!(!snap.is_voice_clone_model_available(&cloud));
+
+        store
+            .set_direction(super::DirectionPatch {
+                direction_id: Microphone,
+                target_language: None,
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(true),
+                voice_clone_tts_model: Some(LOCAL_POCKET_TTS_MODEL.to_owned()),
+            })
+            .unwrap();
+        assert!(store.snapshot().directions[0].voice_clone_enabled);
+
+        // Changing language must not implicitly replace the selected clone with native audio.
+        store.set_voice_clone_available(true);
+        let switch_language = |voice_clone_enabled| super::DirectionPatch {
+            direction_id: Microphone,
+            target_language: Some("ru".to_owned()),
+            echo_target_language: None,
+            enabled: None,
+            voice_clone_enabled,
+            voice_clone_tts_model: None,
+        };
+        assert_eq!(
+            store.set_direction(switch_language(None)),
+            Err(RuntimeMutationError::VoiceCloneUnavailable)
+        );
+        assert!(store.snapshot().directions[0].voice_clone_enabled);
+        store.set_direction(switch_language(Some(false))).unwrap();
+        let after_ru = store.snapshot();
+        assert_eq!(after_ru.directions[0].target_language.as_str(), "ru");
+        assert!(!after_ru.directions[0].voice_clone_enabled);
+        assert_eq!(
+            after_ru.directions[0].voice_clone_tts_model.as_str(),
+            LOCAL_POCKET_TTS_MODEL
+        );
+        assert!(!after_ru.is_voice_clone_model_available(&pocket));
+
+        // Explicitly enabling Pocket on non-English is rejected.
+        assert_eq!(
+            store.set_direction(super::DirectionPatch {
+                direction_id: Microphone,
+                target_language: None,
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(true),
+                voice_clone_tts_model: None,
+            }),
+            Err(RuntimeMutationError::VoiceCloneUnavailable)
+        );
+
+        // Switching back to English + enabling in one patch succeeds.
+        store
+            .set_direction(super::DirectionPatch {
+                direction_id: Microphone,
+                target_language: Some("en".to_owned()),
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(true),
+                voice_clone_tts_model: None,
+            })
+            .unwrap();
+        assert!(store.snapshot().directions[0].voice_clone_enabled);
+
+        // Losing Pocket readiness while Qwen is still ready disables active Pocket clone.
+        store.set_local_voice_clone_runtimes_state(true, false, true, true, Some(5000), None);
+        let after_pocket_lost = store.snapshot();
+        assert!(!after_pocket_lost.directions[0].voice_clone_enabled);
+        assert_eq!(
+            after_pocket_lost.directions[0]
+                .voice_clone_tts_model
+                .as_str(),
+            LOCAL_POCKET_TTS_MODEL
+        );
     }
 
     fn assert_single_change_then_no_duplicate(

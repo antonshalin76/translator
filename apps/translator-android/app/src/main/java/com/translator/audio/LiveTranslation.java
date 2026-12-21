@@ -183,6 +183,13 @@ final class LiveTranslation {
                             if (!stopping && voice != null) voice.finishTransport();
                         }
                     });
+            if (voice != null) {
+                int error = voice.prepare(language, this::fail);
+                if (error != 0) {
+                    stop(error);
+                    return;
+                }
+            }
             connection.open(token);
         } catch (JSONException e) {
             throw new IllegalArgumentException(e);

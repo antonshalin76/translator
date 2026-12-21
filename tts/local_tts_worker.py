@@ -1,4 +1,4 @@
-"""Isolated GPU voice-clone TTS worker for Qwen3-TTS 1.7B via faster-qwen3-tts.
+"""Isolated local voice-clone TTS worker (Qwen3-TTS 1.7B GPU and Pocket TTS 4.0.1 CPU).
 
 Protocol:
   - stdin:  NDJSON commands:
@@ -21,6 +21,7 @@ import argparse
 import io
 import json
 import os
+import re
 import stat
 import struct
 import sys
@@ -41,9 +42,16 @@ TARGET_SAMPLE_RATE_HZ = 24_000
 DEFAULT_CHUNK_SIZE = 4
 DEFAULT_MAX_NEW_TOKENS = 400
 DEFAULT_MAX_SEQ_LEN = 2048
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+LOCAL_QWEN3_TTS_1_7B_MODEL = "local-qwen3-tts-1.7b"
+LOCAL_POCKET_TTS_EN_MODEL = "local-pocket-tts-en"
+POCKET_TTS_LANGUAGE = "english"
+POCKET_NUM_THREADS = 4
+POCKET_OUTPUT_GAIN_F32 = np.float32(10.0 ** (-3.0 / 20.0))
 
 MODEL_ID_TO_HF_REPO: dict[str, str] = {
-    "local-qwen3-tts-1.7b": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    LOCAL_QWEN3_TTS_1_7B_MODEL: "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
 }
 
 BCP47_TO_QWEN_LANGUAGE: dict[str, str] = {
@@ -87,12 +95,24 @@ def write_json_frame(stream: BinaryIO, kind: int, req_id: int, data: dict[str, A
     write_frame(stream, kind, req_id, json.dumps(data, separators=(",", ":")).encode("utf-8"))
 
 
+class UnsupportedLanguageError(ValueError):
+    """Raised when a model does not support the requested target language."""
+
+
 def resolve_qwen_language(language: str) -> str:
     if language in BCP47_TO_QWEN_LANGUAGE:
         return BCP47_TO_QWEN_LANGUAGE[language]
     if language in BCP47_TO_QWEN_LANGUAGE.values():
         return language
-    raise ValueError(f"unsupported_language:{language}")
+    raise UnsupportedLanguageError(f"unsupported_language:{language}")
+
+
+def resolve_model_language(language: str, *, model_id: str = LOCAL_QWEN3_TTS_1_7B_MODEL) -> str:
+    if model_id == LOCAL_POCKET_TTS_EN_MODEL:
+        if language != "en":
+            raise UnsupportedLanguageError(f"unsupported_language:{language}")
+        return POCKET_TTS_LANGUAGE
+    return resolve_qwen_language(language)
 
 
 def float_audio_to_pcm24k_s16le(audio: Any, sample_rate: int) -> bytes:
@@ -185,16 +205,126 @@ def _clear_cuda_cache() -> None:
         pass
 
 
-def _is_safe_regular_ref_file(ref_wav: str) -> bool:
+def _stat_safe_regular_ref_file(
+    ref_wav: str,
+) -> tuple[str, int, int, int, int, int] | None:
     if not ref_wav:
-        return False
+        return None
     p = Path(ref_wav)
     try:
         parent_stat = p.parent.lstat()
         file_stat = p.lstat()
     except OSError:
-        return False
-    return stat.S_ISDIR(parent_stat.st_mode) and stat.S_ISREG(file_stat.st_mode) and file_stat.st_size > 0
+        return None
+    if not (
+        stat.S_ISDIR(parent_stat.st_mode)
+        and stat.S_ISREG(file_stat.st_mode)
+        and file_stat.st_size > 0
+    ):
+        return None
+    return (
+        str(p),
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        file_stat.st_ctime_ns,
+    )
+
+
+def _is_safe_regular_ref_file(ref_wav: str) -> bool:
+    return _stat_safe_regular_ref_file(ref_wav) is not None
+
+
+def _pocket_chunk_to_mono_f32(chunk: Any) -> np.ndarray:
+    arr = chunk.detach().float().cpu().numpy().reshape(-1)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("non_finite_audio")
+    return arr
+
+
+_CARDINAL = re.compile(r"(?<!\S)(?<![0-9]\s)[1-9][0-9]{0,2}(?=[.!?,;:]?(?:\s|$))(?!\s[0-9])")
+
+
+def pocket_spoken_text(text: str) -> str:
+    from num2words import num2words
+
+    return _CARDINAL.sub(lambda match: num2words(int(match[0]), lang="en"), text)
+
+
+class PocketVoiceCloneAdapter:
+    """Adapter exposing Kyutai Pocket TTS 4.0.1 through StreamingVoiceCloneModel."""
+
+    model_id = LOCAL_POCKET_TTS_EN_MODEL
+
+    def __init__(self, model: Any) -> None:
+        sample_rate = int(getattr(model, "sample_rate", 0))
+        if sample_rate != TARGET_SAMPLE_RATE_HZ:
+            raise RuntimeError(f"unexpected_sample_rate:{sample_rate}")
+        self._model = model
+        self._sample_rate = sample_rate
+        self._cached_ref_key: tuple[str, int, int, int, int, int] | None = None
+        self._cached_state: Any = None
+
+    def _get_or_build_state(self, ref_audio: str) -> Any:
+        ref_key = _stat_safe_regular_ref_file(ref_audio)
+        if ref_key is None:
+            raise FileNotFoundError("missing_reference_audio")
+        if self._cached_state is None or self._cached_ref_key != ref_key:
+            self._cached_state = None
+            self._cached_ref_key = None
+            from pocket_tts.data.audio import audio_read
+            from pocket_tts.data.audio_utils import convert_audio
+
+            samples, rate = audio_read(Path(ref_audio))
+            samples = convert_audio(samples, rate, self._sample_rate, 1)
+            peak = float(samples.abs().max())
+            if not 0 < peak <= 2:
+                raise ValueError("invalid_reference_level")
+            # Quiet recordings degrade consonants and numbers. Set the prompt
+            # peak to -3 dBFS in memory, leaving the shared Qwen WAV untouched.
+            self._cached_state = self._model.get_state_for_audio_prompt(
+                samples * (float(POCKET_OUTPUT_GAIN_F32) / peak)
+            )
+            self._cached_ref_key = ref_key
+        return self._cached_state
+
+    def warmup(self, ref_audio: str | None) -> None:
+        if not ref_audio or not _is_safe_regular_ref_file(ref_audio):
+            return
+        state = self._get_or_build_state(ref_audio)
+        # Exhaust the iterator so Pocket joins both decoder threads before READY.
+        total = sum(_pocket_chunk_to_mono_f32(chunk).size
+                    for chunk in self._model.generate_audio_stream(state, "Hello."))
+        if total == 0:
+            raise ValueError("empty_audio")
+
+    def generate_voice_clone_streaming(
+        self,
+        *,
+        text: str,
+        language: str,
+        ref_audio: str,
+        ref_text: str,
+        xvec_only: bool,
+        chunk_size: int,
+        max_new_tokens: int,
+    ) -> Iterator[tuple[np.ndarray, int, dict[str, Any]]]:
+        del ref_text, xvec_only, chunk_size, max_new_tokens
+        if language not in ("en", POCKET_TTS_LANGUAGE):
+            raise UnsupportedLanguageError("unsupported_language")
+        state = self._get_or_build_state(ref_audio)
+        stream = self._model.generate_audio_stream(state, pocket_spoken_text(text))
+        try:
+            for chunk in stream:
+                samples = _pocket_chunk_to_mono_f32(chunk)
+                if samples.size == 0:
+                    continue
+                yield samples * POCKET_OUTPUT_GAIN_F32, self._sample_rate, {}
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
 
 
 def run_worker_loop(
@@ -202,10 +332,12 @@ def run_worker_loop(
     protocol_out: BinaryIO,
     model: StreamingVoiceCloneModel,
     *,
+    model_id: str | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     on_oom: Any = _clear_cuda_cache,
 ) -> None:
+    resolved_model_id = model_id or getattr(model, "model_id", LOCAL_QWEN3_TTS_1_7B_MODEL)
     for raw_line in stdin:
         line = raw_line.strip()
         if not line:
@@ -265,7 +397,7 @@ def run_worker_loop(
             )
             continue
         try:
-            qwen_lang = resolve_qwen_language(language)
+            model_lang = resolve_model_language(language, model_id=resolved_model_id)
         except ValueError:
             write_json_frame(
                 protocol_out,
@@ -282,7 +414,7 @@ def run_worker_loop(
         try:
             for audio_chunk, sr, _timing in model.generate_voice_clone_streaming(
                 text=text,
-                language=qwen_lang,
+                language=model_lang,
                 ref_audio=ref_wav,
                 ref_text=ref_text,
                 xvec_only=xvec_only,
@@ -294,8 +426,14 @@ def run_worker_loop(
                     continue
                 if ttfa_ms is None:
                     ttfa_ms = (time.perf_counter() - t_start) * 1000.0
-                write_frame(protocol_out, KIND_PCM_CHUNK, req_id, pcm)
-                chunks_emitted += 1
+                for offset in range(0, len(pcm), MAX_FRAME_BYTES):
+                    write_frame(
+                        protocol_out,
+                        KIND_PCM_CHUNK,
+                        req_id,
+                        pcm[offset : offset + MAX_FRAME_BYTES],
+                    )
+                    chunks_emitted += 1
             if chunks_emitted == 0:
                 write_json_frame(
                     protocol_out,
@@ -314,6 +452,13 @@ def run_worker_loop(
                     "ttfa_ms": round(ttfa_ms or total_ms, 2),
                     "total_ms": round(total_ms, 2),
                 },
+            )
+        except UnsupportedLanguageError:
+            write_json_frame(
+                protocol_out,
+                KIND_ERROR,
+                req_id,
+                {"code": "unsupported_language", "message": "Unsupported target language"},
             )
         except Exception as exc:
             if _is_cuda_oom(exc):
@@ -342,6 +487,37 @@ def _isolate_protocol_stdout() -> BinaryIO:
     return io.BufferedWriter(os.fdopen(protocol_fd, "wb", buffering=0))
 
 
+def _load_and_warmup_pocket_model(
+    *,
+    cache_dir: str | None,
+    ref_wav: str | None,
+) -> tuple[PocketVoiceCloneAdapter, float, float]:
+    # Pocket TTS must stay strictly offline and resolve HF_HOME from --cache-dir
+    # before lazy imports initialize huggingface_hub constants.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    if cache_dir:
+        os.environ["HF_HOME"] = cache_dir
+        os.environ.pop("HUGGINGFACE_HUB_CACHE", None)
+        os.environ.pop("HF_HUB_CACHE", None)
+
+    import torch
+    from pocket_tts import TTSModel
+
+    torch.set_num_threads(POCKET_NUM_THREADS)
+
+    t0 = time.perf_counter()
+    raw_model = TTSModel.load_model(language=POCKET_TTS_LANGUAGE)
+    if not raw_model.has_voice_cloning:
+        raise RuntimeError("voice_cloning_unavailable")
+    adapter = PocketVoiceCloneAdapter(raw_model)
+    load_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    adapter.warmup(ref_wav)
+    warmup_ms = (time.perf_counter() - t1) * 1000.0
+    return adapter, load_ms, warmup_ms
+
+
 def _load_and_warmup_model(
     model_id: str,
     cache_dir: str | None,
@@ -349,6 +525,12 @@ def _load_and_warmup_model(
     ref_text: str,
     chunk_size: int,
 ) -> tuple[Any, float, float]:
+    if model_id == LOCAL_POCKET_TTS_EN_MODEL:
+        return _load_and_warmup_pocket_model(
+            cache_dir=cache_dir,
+            ref_wav=ref_wav,
+        )
+
     hf_repo = MODEL_ID_TO_HF_REPO.get(model_id)
     if hf_repo is None:
         raise ValueError(f"unsupported_model:{model_id}")
@@ -430,8 +612,8 @@ def _read_init_command(stdin: TextIO) -> tuple[str | None, str] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Translator local Qwen3-TTS 1.7B GPU worker")
-    parser.add_argument("--model-id", default="local-qwen3-tts-1.7b")
+    parser = argparse.ArgumentParser(description="Translator local voice-clone TTS worker")
+    parser.add_argument("--model-id", default=LOCAL_QWEN3_TTS_1_7B_MODEL)
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     args = parser.parse_args(argv)
@@ -472,7 +654,13 @@ def main(argv: list[str] | None = None) -> int:
             "warmup_ms": round(warmup_ms, 2),
         },
     )
-    run_worker_loop(sys.stdin, protocol_out, model, chunk_size=args.chunk_size)
+    run_worker_loop(
+        sys.stdin,
+        protocol_out,
+        model,
+        model_id=args.model_id,
+        chunk_size=args.chunk_size,
+    )
     return 0
 
 

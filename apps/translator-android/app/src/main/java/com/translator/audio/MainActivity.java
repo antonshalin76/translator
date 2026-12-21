@@ -455,7 +455,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
             showStatus(R.string.status_ready);
             return;
         }
-        VoiceClone voice = mode.createVoice(broker, brokerSession);
+        VoiceClone voice = mode.createVoice(this, broker, brokerSession);
         if (audio.requestAudioFocus(audioFocus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             if (voice != null) {
                 voice.close();
@@ -729,6 +729,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
                 preferences.edit().putInt("incoming_language", selected).apply();
                 applyIncomingSettings();
             } else {
+                if (!voiceMode.supported(ui, LANGUAGE_CODES[selected])) return;
                 language = selected;
                 target.setText(LANGUAGES[language]);
                 preferences.edit().putInt("language", selected).apply();
@@ -809,7 +810,7 @@ public final class MainActivity extends Activity implements LiveTranslation.List
 
     private void chooseVoice() {
         boolean live = session != null || mintRequest != null || (capture != null && capture.state().active());
-        chooseVoice(ui, voiceMode, live, selected -> {
+        chooseVoice(ui, voiceMode, LANGUAGE_CODES[language], live, selected -> {
             voiceMode = selected;
             showError(0);
             applyMicrophoneSettings(true);
@@ -817,14 +818,15 @@ public final class MainActivity extends Activity implements LiveTranslation.List
         });
     }
 
-    static void chooseVoice(Context ui, VoiceMode voiceMode, boolean live, Consumer<VoiceMode> apply) {
-        VoiceMode[] modes = VoiceMode.values();
+    static void chooseVoice(Context ui, VoiceMode voiceMode, String target, boolean live, Consumer<VoiceMode> apply) {
+        VoiceMode[] modes = PocketVoice.installed(ui) ? VoiceMode.values()
+                : new VoiceMode[]{VoiceMode.NATIVE, VoiceMode.GEMINI};
         String[] labels = Arrays.stream(modes).map(mode -> ui.getString(mode.label)).toArray(String[]::new);
         new AlertDialog.Builder(ui).setTitle(R.string.voice_mode)
                 .setSingleChoiceItems(labels, voiceMode.ordinal(), (dialog, choice) -> {
                     dialog.dismiss();
                     VoiceMode selected = modes[choice];
-                    if (selected == voiceMode) return;
+                    if (selected == voiceMode || !selected.supported(ui, target)) return;
                     if (live && selected == VoiceMode.GEMINI) {
                         new AlertDialog.Builder(ui).setTitle(selected.label).setMessage(R.string.voice_notice)
                                 .setNegativeButton(android.R.string.cancel, null)

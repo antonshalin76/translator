@@ -322,7 +322,7 @@ final class WebCallMicrophone implements LiveTranslation.Listener {
 
     private void stream(String session, String token) {
         try {
-            VoiceClone voice = mode.createVoice(broker, session);
+            VoiceClone voice = mode.createVoice(context, broker, session);
             controls.onState(R.string.status_connecting, true);
             live = LiveTranslation.forCall(this, this::resetPlayout);
             live.setCallLevels(originalLevel, translationLevel);

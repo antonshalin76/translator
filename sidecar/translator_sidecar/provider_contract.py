@@ -11,15 +11,18 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate"
 DEFAULT_VOICE_CLONE_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 LOCAL_QWEN3_TTS_1_7B_MODEL = "local-qwen3-tts-1.7b"
+LOCAL_POCKET_TTS_MODEL = "local-pocket-tts-en"
 SUPPORTED_VOICE_CLONE_TTS_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
     LOCAL_QWEN3_TTS_1_7B_MODEL,
+    LOCAL_POCKET_TTS_MODEL,
 )
 VoiceCloneTtsModel = Literal[
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
     "local-qwen3-tts-1.7b",
+    "local-pocket-tts-en",
 ]
 LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES: frozenset[str] = frozenset(
     {
@@ -36,9 +39,24 @@ LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES: frozenset[str] = frozenset(
     }
 )
 
-
 def is_local_voice_clone_tts_model(model: str) -> bool:
-    return model == LOCAL_QWEN3_TTS_1_7B_MODEL
+    return model in (LOCAL_QWEN3_TTS_1_7B_MODEL, LOCAL_POCKET_TTS_MODEL)
+
+
+def is_local_pocket_tts_model(model: str) -> bool:
+    return model == LOCAL_POCKET_TTS_MODEL
+
+
+def is_local_voice_clone_target_language_supported(
+    model: str, target_language_code: str
+) -> bool:
+    if is_local_pocket_tts_model(model):
+        return target_language_code == "en"
+    return (
+        model == LOCAL_QWEN3_TTS_1_7B_MODEL
+        and target_language_code in LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES
+    )
+
 
 SUPPORTED_TARGET_LANGUAGE_CODES: tuple[str, ...] = (
     "en",

@@ -113,7 +113,7 @@ public final class VoiceCloneQueueTest {
             });
             server.start(InetAddress.getByName("127.0.0.1"), 0);
             HttpUrl endpoint = HttpUrl.get("https://127.0.0.1:" + server.getPort() + "/");
-            VoiceClone voice = VoiceMode.GEMINI.createVoice(new BrokerClient(endpoint, client), "test-session");
+            VoiceClone voice = VoiceMode.GEMINI.createVoice(null, new BrokerClient(endpoint, client), "test-session");
             try {
                 send(voice, "First response", true, errors);
                 assertRequest(server, "First response");

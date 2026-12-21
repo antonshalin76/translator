@@ -1,7 +1,7 @@
 [project]
 name = "translator-tts"
 version = "0.5.1"
-description = "Isolated local GPU voice-cloning worker (Qwen3-TTS 1.7B via faster-qwen3-tts)"
+description = "Local voice cloning with Qwen3-TTS 1.7B on GPU and Pocket TTS English on CPU"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch==2.11.0+cu128",
@@ -10,6 +10,8 @@ dependencies = [
     "faster-qwen3-tts==0.5.4",
     "numpy>=1.26,<3",
     "soundfile>=0.12,<1",
+    "pocket-tts==4.0.1",
+    "num2words==0.5.14",
 ]
 
 [dependency-groups]

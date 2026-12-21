@@ -10,11 +10,13 @@ export type AudioMixField = keyof AudioMixVolumes;
 export const DEFAULT_GEMINI_MODEL_ID = "gemini-4-live-translate";
 export const DEFAULT_VOICE_CLONE_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 export const LOCAL_QWEN3_TTS_1_7B_MODEL = "local-qwen3-tts-1.7b";
+export const LOCAL_POCKET_TTS_MODEL = "local-pocket-tts-en";
 
 export const SUPPORTED_VOICE_CLONE_TTS_MODELS = [
   ["gemini-3.8-flash-lite-tts", "Flash Lite TTS · быстрее (облако)"],
   ["gemini-3.8-flash-tts", "Flash TTS · выше качество (облако)"],
   [LOCAL_QWEN3_TTS_1_7B_MODEL, "Qwen3-TTS 1.7B · локально GPU"],
+  [LOCAL_POCKET_TTS_MODEL, "Pocket TTS · локально CPU · только английский"],
 ] as const;
 
 export type VoiceCloneTtsModel =
@@ -34,7 +36,14 @@ export const LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES = new Set<string>([
 ]);
 
 export function isLocalVoiceCloneModel(model: string | undefined): boolean {
-  return model === LOCAL_QWEN3_TTS_1_7B_MODEL;
+  return model === LOCAL_QWEN3_TTS_1_7B_MODEL || model === LOCAL_POCKET_TTS_MODEL;
+}
+
+export function supportsVoiceCloneTarget(
+  model: VoiceCloneTtsModel,
+  targetLanguage: TargetLanguageCode,
+): boolean {
+  return model !== LOCAL_POCKET_TTS_MODEL || targetLanguage === "en";
 }
 
 export const SUPPORTED_TARGET_LANGUAGES = [
@@ -251,6 +260,7 @@ export const DEFAULT_VIDEO_STATE: VideoState = {
 export interface VoiceCloneState {
   cloud_available: boolean;
   local_runtime_available: boolean;
+  local_pocket_runtime_available?: boolean;
   local_reference_present: boolean;
   local_reference_deletable?: boolean;
   local_reference_duration_ms?: number | null;
@@ -261,6 +271,7 @@ export interface VoiceCloneState {
 export const DEFAULT_VOICE_CLONE_STATE: VoiceCloneState = {
   cloud_available: false,
   local_runtime_available: false,
+  local_pocket_runtime_available: false,
   local_reference_present: false,
   local_reference_deletable: false,
   local_reference_duration_ms: null,
@@ -564,13 +575,25 @@ export function voiceCloneDeleteIntent() {
   };
 }
 
+export function isLocalVoiceCloneRuntimeAvailable(
+  vc: VoiceCloneState | undefined,
+  model: VoiceCloneTtsModel,
+): boolean {
+  if (model === LOCAL_POCKET_TTS_MODEL) {
+    return Boolean(vc?.local_pocket_runtime_available);
+  }
+  return model === LOCAL_QWEN3_TTS_1_7B_MODEL && Boolean(vc?.local_runtime_available);
+}
+
 export function isVoiceCloneModelAvailable(
   snapshot: RuntimeSnapshot,
   model: VoiceCloneTtsModel,
+  targetLanguage: TargetLanguageCode,
 ): boolean {
   const vc = snapshot.voice_clone;
   if (isLocalVoiceCloneModel(model)) {
-    return Boolean(vc?.local_runtime_available && vc?.local_reference_present);
+    return isLocalVoiceCloneRuntimeAvailable(vc, model) &&
+      Boolean(vc?.local_reference_present) && supportsVoiceCloneTarget(model, targetLanguage);
   }
   if (vc) {
     return vc.cloud_available;
@@ -591,12 +614,19 @@ export function formatVoiceCloneHint(
     return "Запись образца (6 с) — говорите обычным голосом...";
   }
   if (isLocalVoiceCloneModel(model)) {
-    if (!vc?.local_runtime_available) {
-      return "Локальная среда Qwen3-TTS не установлена (tts/.venv)";
+    const pocket = model === LOCAL_POCKET_TTS_MODEL;
+    const modelName = pocket ? "Pocket TTS" : "Qwen3-TTS";
+    if (!supportsVoiceCloneTarget(model, direction.target_language)) {
+      return "Pocket TTS поддерживает только английский язык";
+    }
+    if (!vc || !isLocalVoiceCloneRuntimeAvailable(vc, model)) {
+      return pocket
+        ? "Локальная среда или кеш Pocket TTS недоступны"
+        : "Локальная среда Qwen3-TTS не установлена (tts/.venv)";
     }
     if (!vc.local_reference_present) {
       if (snapshot.translation_running) {
-        return "Для Qwen3-TTS нужен образец голоса. Запись и загрузка доступны после остановки.";
+        return `Для ${modelName} нужен образец голоса. Запись и загрузка доступны после остановки.`;
       }
       if (vc.local_reference_deletable) {
         return vc.last_error_code
@@ -612,7 +642,7 @@ export function formatVoiceCloneHint(
       typeof vc.local_reference_duration_ms === "number" && vc.local_reference_duration_ms > 0
         ? `${(vc.local_reference_duration_ms / 1000).toFixed(1)} с`
         : "готов";
-    if (!LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES.has(direction.target_language)) {
+    if (!pocket && !LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES.has(direction.target_language)) {
       if (enabled) {
         return vc.cloud_available
           ? "Язык не поддерживается Qwen3-TTS — автопереход на Flash Lite TTS"
@@ -622,18 +652,22 @@ export function formatVoiceCloneHint(
         ? "Язык не поддерживается Qwen3-TTS — при включении автопереход на Flash Lite TTS"
         : "Язык не поддерживается Qwen3-TTS — при включении будет голос Gemini Live";
     }
+    const activeModelName = pocket ? modelName : "Qwen3-TTS 1.7B";
     if (snapshot.translation_running && enabled && direction.enabled) {
-      return `Локальный Qwen3-TTS 1.7B активен (${durSec})`;
+      return `Локальный ${activeModelName} активен (${durSec})`;
     }
     return enabled
-      ? `Локальный Qwen3-TTS 1.7B активен · образец ${durSec}`
+      ? `Локальный ${activeModelName} активен · образец ${durSec}`
       : `Образец голоса ${durSec} · можно включить Voice Clone`;
   }
 
   const cloudAvailable = vc ? vc.cloud_available : Boolean(snapshot.voice_clone_available);
   if (!cloudAvailable) {
-    return vc?.local_runtime_available
-      ? "VOICE_ID не задан · выберите Qwen3-TTS 1.7B для локального GPU"
+    if (vc?.local_runtime_available) {
+      return "VOICE_ID не задан · выберите Qwen3-TTS 1.7B для локального GPU";
+    }
+    return vc?.local_pocket_runtime_available
+      ? "VOICE_ID не задан · Pocket TTS доступен для английского языка"
       : "VOICE_ID не задан";
   }
   return enabled ? "Каскад TTS активен" : "";

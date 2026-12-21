@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "translator-pocket"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+fancy-regex = "0.17.0"
+hound = "3.5.1"
+num2words = "1.2.0"
+ptts = { version = "=0.10.0", features = ["hf"] }
+xn = "=0.2.16"

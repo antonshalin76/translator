@@ -70,6 +70,7 @@ final class CallSettings {
             language.setAllCaps(false);
             language.setText(side.language());
             language.setOnClickListener(v -> MainActivity.chooseLanguage(ui, side.target, selected -> {
+                if (!side.incoming && !voice.supported(ui, MainActivity.LANGUAGE_CODES[selected])) return;
                 side.target = selected;
                 preferences.edit().putInt(side.targetKey, selected).apply();
                 language.setText(side.language());
@@ -90,7 +91,7 @@ final class CallSettings {
                 Button selectVoice = new Button(ui);
                 selectVoice.setAllCaps(false);
                 selectVoice.setText(voice.label);
-                selectVoice.setOnClickListener(v -> MainActivity.chooseVoice(ui, voice, true, selected -> {
+                selectVoice.setOnClickListener(v -> MainActivity.chooseVoice(ui, voice, mic.code(), true, selected -> {
                     voice = selected;
                     selectVoice.setText(selected.label);
                     changed.run();

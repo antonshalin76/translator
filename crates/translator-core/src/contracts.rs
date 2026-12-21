@@ -5,17 +5,19 @@ use uuid::Uuid;
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-live-translate";
 pub const DEFAULT_VOICE_CLONE_TTS_MODEL: &str = "gemini-3.8-flash-lite-tts";
 pub const LOCAL_QWEN3_TTS_1_7B_MODEL: &str = "local-qwen3-tts-1.7b";
+pub const LOCAL_POCKET_TTS_MODEL: &str = "local-pocket-tts-en";
 pub const SUPPORTED_VOICE_CLONE_TTS_MODELS: &[&str] = &[
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
     LOCAL_QWEN3_TTS_1_7B_MODEL,
+    LOCAL_POCKET_TTS_MODEL,
 ];
 pub const LOCAL_QWEN3_SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
     "en", "ru", "de", "es", "fr", "it", "pt-BR", "ja", "ko", "zh-Hans",
 ];
 
 pub fn is_local_voice_clone_tts_model(model: &str) -> bool {
-    model == LOCAL_QWEN3_TTS_1_7B_MODEL
+    matches!(model, LOCAL_QWEN3_TTS_1_7B_MODEL | LOCAL_POCKET_TTS_MODEL)
 }
 
 pub const SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
@@ -104,6 +106,14 @@ impl VoiceCloneTtsModel {
 
     pub fn is_local(&self) -> bool {
         is_local_voice_clone_tts_model(&self.0)
+    }
+
+    pub fn is_local_pocket(&self) -> bool {
+        self.0 == LOCAL_POCKET_TTS_MODEL
+    }
+
+    pub fn supports_target_language(&self, target_language: &TargetLanguageCode) -> bool {
+        !self.is_local_pocket() || target_language.as_str() == "en"
     }
 }
 
@@ -318,6 +328,15 @@ impl<'de> Deserialize<'de> for OpenProviderSession {
         if unchecked.voice_clone_enabled && unchecked.direction_id != AudioDirection::Microphone {
             return Err(serde::de::Error::custom(
                 "voice_clone_enabled is supported only for microphone direction",
+            ));
+        }
+        if unchecked.voice_clone_enabled
+            && !unchecked
+                .voice_clone_tts_model
+                .supports_target_language(&unchecked.target_language_code)
+        {
+            return Err(serde::de::Error::custom(
+                "voice_clone_tts_model does not support the requested target_language_code",
             ));
         }
         Ok(Self {
@@ -660,4 +679,85 @@ pub struct ProviderLatency {
     pub tts_first_audio_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_total_ms: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pocket_tts_model_contract_is_local_english_only() {
+        let pocket = VoiceCloneTtsModel::try_new(LOCAL_POCKET_TTS_MODEL).unwrap();
+        assert!(pocket.is_local());
+        assert!(pocket.is_local_pocket());
+        assert!(is_local_voice_clone_tts_model(LOCAL_POCKET_TTS_MODEL));
+
+        let qwen = VoiceCloneTtsModel::try_new(LOCAL_QWEN3_TTS_1_7B_MODEL).unwrap();
+        assert!(qwen.is_local());
+        assert!(!qwen.is_local_pocket());
+
+        let cloud = VoiceCloneTtsModel::default();
+        assert!(!cloud.is_local());
+        assert!(!cloud.is_local_pocket());
+
+        let en = TargetLanguageCode::try_new("en").unwrap();
+        let ru = TargetLanguageCode::try_new("ru").unwrap();
+        assert!(pocket.supports_target_language(&en));
+        assert!(!pocket.supports_target_language(&ru));
+        assert!(qwen.supports_target_language(&en));
+        assert!(qwen.supports_target_language(&ru));
+        assert!(cloud.supports_target_language(&ru));
+    }
+
+    #[test]
+    fn open_provider_session_guards_pocket_tts_to_english_microphone() {
+        let base = serde_json::json!({
+            "schema_version": "translator.provider.open_session.v1",
+            "session_id": Uuid::new_v4(),
+            "provider_id": "gemini",
+            "model_id": DEFAULT_GEMINI_MODEL_ID,
+            "direction_id": "microphone",
+            "target_language_code": "en",
+            "echo_target_language": false,
+            "requested_input_format": {
+                "sample_rate_hz": 16000,
+                "channels": 1,
+                "sample_format": "s16le",
+                "frame_duration_ms": 20
+            },
+            "requested_output_format": {
+                "sample_rate_hz": 24000,
+                "channels": 1,
+                "sample_format": "s16le",
+                "frame_duration_ms": 20
+            },
+            "debug_text_enabled": false,
+            "voice_clone_enabled": true,
+            "voice_clone_tts_model": LOCAL_POCKET_TTS_MODEL
+        });
+
+        let ok: OpenProviderSession = serde_json::from_value(base.clone())
+            .expect("English microphone Pocket TTS session should deserialize");
+        assert_eq!(ok.voice_clone_tts_model.as_str(), LOCAL_POCKET_TTS_MODEL);
+        assert!(ok.voice_clone_enabled);
+
+        let mut non_english_enabled = base.clone();
+        non_english_enabled["target_language_code"] = serde_json::json!("ru");
+        assert!(serde_json::from_value::<OpenProviderSession>(non_english_enabled).is_err());
+
+        let mut non_english_disabled = base.clone();
+        non_english_disabled["target_language_code"] = serde_json::json!("ru");
+        non_english_disabled["voice_clone_enabled"] = serde_json::json!(false);
+        let disabled: OpenProviderSession = serde_json::from_value(non_english_disabled)
+            .expect("non-English session with disabled Pocket clone should deserialize");
+        assert!(!disabled.voice_clone_enabled);
+        assert_eq!(
+            disabled.voice_clone_tts_model.as_str(),
+            LOCAL_POCKET_TTS_MODEL
+        );
+
+        let mut speaker_enabled = base;
+        speaker_enabled["direction_id"] = serde_json::json!("speaker");
+        assert!(serde_json::from_value::<OpenProviderSession>(speaker_enabled).is_err());
+    }
 }

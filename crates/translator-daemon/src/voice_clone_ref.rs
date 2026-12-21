@@ -1950,4 +1950,39 @@ mod tests {
         assert!(saved.is_ok());
         assert!(deleted.is_ok());
     }
+
+    #[test]
+    fn shared_reference_delete_disables_active_pocket_tts_and_preserves_runtime_flag() {
+        let tmp = tempdir().unwrap();
+        let ref_store = VoiceCloneReferenceStore::new(tmp.path().join("voice-clone"));
+        let rt_store = RuntimeStore::default();
+        rt_store.set_local_voice_clone_runtimes_state(false, true, false, false, None, None);
+        let mgr =
+            VoiceCloneReferenceManager::new(rt_store.clone(), ref_store, AudioOperationGate::new());
+
+        let wav = encode_mono_s16le_wav(24_000, &sine_pcm(24_000, 3, 2000));
+        mgr.upload(&BASE64_STANDARD.encode(&wav), None).unwrap();
+        rt_store
+            .set_direction(crate::DirectionPatch {
+                direction_id: translator_core::AudioDirection::Microphone,
+                target_language: None,
+                echo_target_language: None,
+                enabled: None,
+                voice_clone_enabled: Some(true),
+                voice_clone_tts_model: Some(translator_core::LOCAL_POCKET_TTS_MODEL.to_owned()),
+            })
+            .unwrap();
+        assert!(rt_store.snapshot().directions[0].voice_clone_enabled);
+
+        mgr.delete().unwrap();
+        let snap = rt_store.snapshot();
+        assert!(snap.voice_clone.local_pocket_runtime_available);
+        assert!(!snap.voice_clone.local_reference_present);
+        assert!(!snap.voice_clone_available);
+        assert!(!snap.directions[0].voice_clone_enabled);
+        assert_eq!(
+            snap.directions[0].voice_clone_tts_model.as_str(),
+            translator_core::LOCAL_POCKET_TTS_MODEL
+        );
+    }
 }
