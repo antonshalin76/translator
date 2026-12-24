@@ -52,12 +52,16 @@ async def _serve() -> None:
             context: grpc.aio.ServicerContext,
         ) -> AsyncIterator[provider_pb2.ProviderEvent]:
             async for event in stream(servicer, requests, context):
-                if event.HasField("session_opened"):
-                    mic = (
-                        event.session_opened.direction_id
-                        == provider_pb2.AUDIO_DIRECTION_MICROPHONE
-                    )
+                if event.HasField("session_opened") or event.HasField("session_closed"):
+                    opened = event.HasField("session_opened")
+                    session = event.session_opened if opened else event.session_closed
+                    mic = session.direction_id == provider_pb2.AUDIO_DIRECTION_MICROPHONE
                     gate = Path(gate_dir) / ("mic" if mic else "speaker")
+                    with gate.with_suffix(".sessions").open("a") as log:
+                        log.write(("+" if opened else "-") + session.session_id + "\n")
+                    if not opened:
+                        yield event
+                        continue
                     if gate.with_suffix(".hold").exists():
                         gate.with_suffix(".waiting").touch()
                         while gate.with_suffix(".hold").exists():

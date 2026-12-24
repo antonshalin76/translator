@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
-use translator_audio::{AudioGraphState, DeviceState, RouteCandidate, RoutingState};
+use translator_audio::{
+    AudioGraphState, DeviceState, RouteCandidate, RouteResolution, RoutingState,
+};
 use translator_core::{
     AudioDirection, DEFAULT_GEMINI_MODEL_ID, ProviderId, TargetLanguageCode, VoiceCloneTtsModel,
 };
@@ -418,6 +420,7 @@ pub struct RuntimeStore {
     debug_text: Arc<Mutex<DebugTextBuffer>>,
     live_debug_partials: Arc<Mutex<[LiveDebugPartial; 2]>>,
     debug_text_watch: watch::Sender<bool>,
+    incoming_route: watch::Sender<bool>,
     debug_capture: Arc<Mutex<DebugCaptureRuntime>>,
     debug_capture_deadline: watch::Sender<Option<u64>>,
     video_pcm_tx: broadcast::Sender<OutgoingPcmChunk>,
@@ -454,6 +457,7 @@ impl RuntimeStore {
                 LiveDebugPartial::default(),
             ])),
             debug_text_watch,
+            incoming_route: watch::Sender::new(false),
             debug_capture: Arc::new(Mutex::new(DebugCaptureRuntime::default())),
             debug_capture_deadline,
             video_pcm_tx,
@@ -911,6 +915,10 @@ impl RuntimeStore {
         self.publish_snapshot_changed();
     }
 
+    pub(crate) fn subscribe_incoming_route(&self) -> watch::Receiver<bool> {
+        self.incoming_route.subscribe()
+    }
+
     pub fn set_routes(&self, state: RoutingState) {
         let mut snapshot = self.snapshot.write().expect("runtime state lock poisoned");
         if snapshot.routes.as_ref() == Some(&state) {
@@ -923,7 +931,13 @@ impl RuntimeStore {
             conflict_count = state.conflicting_stream_ids.len(),
             active = state.active_route.is_some()
         );
+        // A conflict may retain the previous route for restoration.
+        let connected = state.resolution == RouteResolution::Routed
+            && state.active_route.is_some()
+            && state.conflicting_stream_ids.is_empty();
         snapshot.routes = Some(state);
+        self.incoming_route
+            .send_if_modified(|current| std::mem::replace(current, connected) != connected);
         drop(snapshot);
         self.publish_snapshot_changed();
     }
@@ -933,6 +947,7 @@ impl RuntimeStore {
         if snapshot.routes.take().is_none() {
             return;
         }
+        self.incoming_route.send_replace(false);
         drop(snapshot);
         tracing::warn!(event = "route_state_unavailable", code);
         self.publish_snapshot_changed();

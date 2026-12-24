@@ -85,6 +85,191 @@ impl ActiveDuplexRuntime for FakeActive {
 }
 
 #[test]
+fn incoming_live_session_follows_the_source_until_stop() {
+    use std::{
+        env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, thread,
+        time::Duration,
+    };
+    use translator_audio::{
+        AllowedApplication, AudioGraphState, GraphHealth, IncomingRoute, REMOTE_IN_SINK,
+        RouteResolution, RoutingState,
+    };
+    use translator_daemon::{ProcessDuplexConfig, ProcessDuplexRunner};
+
+    // Only the child test process sees the fake audio tools.
+    let Ok(dir) = env::var("TRANSLATOR_FAKE_PULSE") else {
+        let dir = tempfile::tempdir().unwrap();
+        let script = |file: &str, body: &str| {
+            let path = dir.path().join(file);
+            fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        script("mock", "exec .venv/bin/python tests/mock_sidecar_entry.py");
+        script("pacat", "exec /bin/cat >/dev/null");
+        script(
+            "parec",
+            r#"printf x >> "$TRANSLATOR_FAKE_PULSE/${2#--device=}.starts"
+exec /bin/sleep 60"#,
+        );
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "incoming_live_session_follows_the_source_until_stop",
+            ])
+            .env("TRANSLATOR_FAKE_PULSE", dir.path())
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(dir.path().join("speaker.sessions").exists());
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let config = ProcessDuplexConfig::from_runtime(
+        dir.join("mock"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sidecar"),
+        dir.join("sidecar.sock"),
+    )
+    .unwrap();
+    let store = RuntimeStore::default();
+    let runner = ProcessDuplexRunner::with_store(config, store.clone());
+    let mut snapshot = audio_snapshot(OutputMode::Headphones, AecCapability::Unavailable);
+    snapshot.audio_graph = Some(AudioGraphState {
+        health: GraphHealth::Ready,
+        endpoints: vec![],
+        owned_module_ids: vec![],
+        safe_error: None,
+    });
+    snapshot.directions[0].enabled = false;
+    snapshot.directions[1].enabled = true;
+    let routed = RoutingState {
+        candidates: vec![],
+        source_outputs: vec![],
+        conflicting_stream_ids: vec![],
+        active_route: Some(IncomingRoute {
+            stream_id: 1,
+            application: AllowedApplication::Chrome,
+            stable_app_key: "chrome".into(),
+            original_sink_id: 2,
+            original_sink_name: "alsa_output.physical".into(),
+            target_sink_name: REMOTE_IN_SINK.into(),
+            route_method: Default::default(),
+            pipewire_node_name: None,
+        }),
+        resolution: RouteResolution::Routed,
+    };
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let wait = |name: &str, count| {
+        let start = std::time::Instant::now();
+        while read(name)
+            .matches(if name.ends_with(".starts") { "x" } else { "\n" })
+            .count()
+            < count
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "waiting for {name} #{count}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut runtime = runner.start(snapshot.clone()).unwrap();
+    assert!(read("speaker.sessions").is_empty());
+    snapshot.directions[0].enabled = true;
+    assert_eq!(
+        runtime.reconfigure(snapshot.clone()).unwrap(),
+        Ok(InPlaceReconfigure::Applied)
+    );
+    wait("alsa_input.physical.starts", 1);
+    assert!(read("speaker.sessions").is_empty());
+    let capture = format!("{REMOTE_IN_SINK}.monitor.starts");
+    // Every loss of a valid route closes exactly one incoming session.
+    let losses = [
+        Some(RouteResolution::RouteRemoved),
+        Some(RouteResolution::NoCandidate),
+        Some(RouteResolution::AwaitingSelection),
+        Some(RouteResolution::RouteConflict),
+        None,
+    ];
+    for (i, loss) in losses.into_iter().enumerate() {
+        store.set_routes(routed.clone());
+        wait("speaker.sessions", 2 * i + 1);
+        wait(&capture, i + 1);
+        store.set_routes(routed.clone());
+        if let Some(resolution) = loss {
+            let mut state = routed.clone();
+            state.resolution = resolution;
+            if resolution == RouteResolution::RouteConflict {
+                state.conflicting_stream_ids.push(2);
+            } else {
+                state.active_route = None;
+            }
+            store.set_routes(state);
+        } else {
+            store.clear_routes("discovery_failed");
+            // A fast restoration must not hide the intervening disconnect.
+            store.set_routes(routed.clone());
+        }
+        wait("speaker.sessions", 2 * (i + 1));
+    }
+    let sessions = losses.len() + 1;
+    wait(&capture, sessions);
+    store.clear_routes("removed");
+    wait("speaker.sessions", 2 * sessions);
+    assert_eq!(read("mic.sessions").lines().count(), 1);
+    assert_eq!(read("alsa_input.physical.starts"), "x");
+    runtime.stop().unwrap();
+    store.set_routes(routed.clone());
+    let log = read("speaker.sessions");
+    let entries = log.lines().collect::<Vec<_>>();
+    assert_eq!(entries.len(), 2 * sessions);
+    assert_eq!(
+        entries
+            .iter()
+            .step_by(2)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        sessions
+    );
+    for pair in entries.chunks_exact(2) {
+        assert_eq!(
+            pair[0].strip_prefix('+').unwrap(),
+            pair[1].strip_prefix('-').unwrap()
+        );
+    }
+
+    // An isolated mic failure before the first route must not disarm the speaker.
+    store.clear_routes("no_source");
+    store
+        .set_direction(translator_daemon::DirectionPatch {
+            direction_id: translator_core::AudioDirection::Microphone,
+            enabled: Some(true),
+            target_language: None,
+            echo_target_language: None,
+            voice_clone_enabled: None,
+            voice_clone_tts_model: None,
+        })
+        .unwrap();
+    fs::write(dir.join("mic.reject"), []).unwrap();
+    let mut runtime = runner.start(snapshot).unwrap();
+    let start = std::time::Instant::now();
+    while store.snapshot().directions[0].last_error_code.as_deref() != Some("direction_unavailable")
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(read("speaker.sessions"), log);
+    store.set_routes(routed);
+    wait(&capture, sessions + 1);
+    runtime.stop().unwrap();
+}
+
+#[test]
 fn translation_controller_is_single_flight_and_can_restart_after_stop() {
     let runner = Arc::new(FakeRunner::default());
     let controller = DuplexRuntimeHandle::with_runner(runner.clone());

@@ -10,6 +10,8 @@ The microphone uses [Live Translate voice replication](https://ai.google.dev/gem
 
 With both directions enabled, the first ready direction can start while the other connects. If one desktop direction exhausts its retries, the other continues. Toggle the failed direction to reconnect it. A shared sidecar failure can still affect both directions.
 
+On Linux, incoming translation waits for a routed application. When that route disappears, conflicts or becomes unavailable, the daemon closes the incoming Gemini Live session. It resumes with the latest settings once routing succeeds again. The route check runs every two seconds. Silence on a connected stream still counts as audio, and an enabled microphone continues independently. Press Stop to end both directions and prevent automatic resumption.
+
 See the [latency measurements and remaining acceptance checks](docs/duplex-latency.md).
 
 The experimental [Zoom voices mode](apps/translator-zoom/README.md) distinguishes up to three voices locally on Linux and Android. Each voice uses a separate translation session. Overlapping speech may be assigned to the wrong voice.
