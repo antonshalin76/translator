@@ -98,6 +98,7 @@
     <string name="status_authorizing">Getting a translation session…</string>
     <string name="status_connecting">Connecting…</string>
     <string name="status_listening">Listening live</string>
+    <string name="status_waiting_audio">Waiting for app audio · Gemini paused</string>
     <string name="status_playing">Playing translation</string>
     <string name="status_stopping">Stopping…</string>
     <string name="error_permission">Allow microphone access in Android app settings to start.</string>

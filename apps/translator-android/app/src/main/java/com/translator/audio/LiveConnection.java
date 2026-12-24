@@ -267,6 +267,8 @@ final class LiveConnection extends WebSocketListener {
         if (renewal != null) main.postDelayed(rotate, ThreadLocalRandom.current().nextInt(510_000, 540_000));
         if (!started) {
             started = true;
+            // A successful on-demand setup leaves the full recovery budget.
+            attempts = 0;
             listener.ready();
         }
         flush();
@@ -408,6 +410,20 @@ final class LiveConnection extends WebSocketListener {
         }
     }
 
+    // External media keeps the newest unsent audio across setup and reconnects.
+    // Only this stream owns a PCM-only queue, with no turn boundaries to evict.
+    synchronized boolean sendPlayback(String frame, boolean speech) {
+        if (active != null) return send(frame, speech);
+        if (closed || frame.length() > GAP_LIMIT) return false;
+        while (buffered + frame.length() > GAP_LIMIT) buffered -= pending.removeFirst().length();
+        pending.addLast(frame);
+        buffered += frame.length();
+        lastInput = SystemClock.elapsedRealtime();
+        if (speech) lastSpeech = lastInput;
+        schedule();
+        return !closed;
+    }
+
     // Only frames that OkHttp has never accepted can cross a reconnect.
     boolean send(String frame, boolean speech) {
         return send(frame, speech, false);
@@ -476,6 +492,14 @@ final class LiveConnection extends WebSocketListener {
 
     synchronized int sendError() {
         return terminalError;
+    }
+
+    // Failures are terminal for the capture. Do not rearm while the owner is
+    // still waiting for a failure callback already posted to the main thread.
+    synchronized int pausePlayback() {
+        if (closed) return terminalError;
+        close();
+        return mintUncertain ? R.string.error_broker : 0;
     }
 
     private void fail(int error) {

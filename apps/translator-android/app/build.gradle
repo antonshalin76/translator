@@ -35,8 +35,8 @@ android {
         applicationId 'com.translator.audio'
         minSdk 26
         targetSdk 36
-        versionCode 7
-        versionName '0.6.0'
+        versionCode 8
+        versionName '0.6.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'BROKER_URL', groovy.json.JsonOutput.toJson(brokerUrl.get())
         buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', groovy.json.JsonOutput.toJson(googleClientId.get())

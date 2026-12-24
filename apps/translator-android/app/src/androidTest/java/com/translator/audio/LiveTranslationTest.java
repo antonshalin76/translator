@@ -29,7 +29,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 import okhttp3.OkHttpClient;
@@ -903,26 +902,27 @@ public final class LiveTranslationTest {
     }
 
     @Test
-    public void opensPlaybackCaptureAfterSetupAndReportsCaptureFailure() throws Exception {
+    public void playbackCaptureFailureNeverRequestsCloudAccess() throws Exception {
         BlockingQueue<AudioFormat> formats = new LinkedBlockingQueue<>();
-        acceptWebSocket();
-        start("ru", false, null, (format, bufferBytes) -> {
-            formats.add(format);
-            throw new IllegalStateException("Test capture is unavailable");
-        }, () -> 90);
-        request();
-        WebSocket connection = connections.poll(5, TimeUnit.SECONDS);
-        assertNotNull(connection);
-        assertNull(formats.poll(250, TimeUnit.MILLISECONDS));
-
-        assertTrue(connection.send("{\"setupComplete\":{}}"));
+        instrumentation.runOnMainSync(() -> {
+            session = new LiveTranslation(listener(), (format, bufferBytes) -> {
+                formats.add(format);
+                throw new IllegalStateException("Test capture is unavailable");
+            }, () -> 90);
+            session.start(null, "ru", false, client, endpoint, null, (language, echo, result) -> {
+                requests.add("unexpected mint");
+                return () -> {};
+            });
+        });
         AudioFormat format = formats.poll(5, TimeUnit.SECONDS);
         assertNotNull(format);
         assertEquals(16_000, format.getSampleRate());
         assertEquals(AudioFormat.CHANNEL_IN_MONO, format.getChannelMask());
         assertEquals(AudioFormat.ENCODING_PCM_16BIT, format.getEncoding());
         assertEquals(Integer.valueOf(R.string.error_audio), results.poll(5, TimeUnit.SECONDS));
-        assertNull(statuses.poll(250, TimeUnit.MILLISECONDS));
+        assertTrue(statuses.isEmpty());
+        assertTrue(requests.isEmpty());
+        assertEquals(0, server.getRequestCount());
     }
 
     @Test
@@ -1006,13 +1006,8 @@ public final class LiveTranslationTest {
     private void start(String language, boolean echo, VoiceClone voice) {
         assertEquals("The test installation must grant microphone access", PackageManager.PERMISSION_GRANTED,
                 instrumentation.getTargetContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO));
-        start(language, echo, voice, null, null);
-    }
-
-    private void start(String language, boolean echo, VoiceClone voice,
-                       LiveTranslation.AudioInput input, IntSupplier playbackVolume) {
         instrumentation.runOnMainSync(() -> {
-            session = input == null ? new LiveTranslation(listener()) : new LiveTranslation(listener(), input, playbackVolume);
+            session = new LiveTranslation(listener());
             session.start("auth_tokens/test-live-token", language, echo, client, endpoint, voice);
         });
     }

@@ -98,6 +98,7 @@
     <string name="status_authorizing">Открываю сеанс перевода…</string>
     <string name="status_connecting">Подключение…</string>
     <string name="status_listening">Слушаю</string>
+    <string name="status_waiting_audio">Жду звук приложения · Gemini на паузе</string>
     <string name="status_playing">Воспроизвожу перевод</string>
     <string name="status_stopping">Остановка…</string>
     <string name="error_permission">Чтобы начать, разрешите доступ к микрофону в настройках Android.</string>

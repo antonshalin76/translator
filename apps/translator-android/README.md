@@ -105,6 +105,13 @@ On Android 10 or later, choose **Incoming audio**, select the source app and
 target language, then start translation and approve Android's capture prompt.
 Open the selected app and play the media. Translator keeps running when you
 switch apps and sends only eligible playback from the selected app to Gemini.
+Until that app produces sound, capture stays local and no Live token is requested.
+After 12 seconds of digital silence or missing audio, Translator closes the
+incoming Live connection. Playback resumes translation automatically with the
+same capture grant. Background sound counts as activity, even without speech.
+During setup and reconnection the most recent three seconds of unsent audio are buffered.
+Longer connection delays can clip the beginning. This applies to **Incoming
+audio** only. Microphone and embedded call sessions run independently.
 Change the source app or target language in Translator during playback. The
 service keeps the current Android capture grant and replaces the audio session.
 The incoming translation uses Gemini's voice. Adjust its volume in Translator
@@ -120,8 +127,8 @@ confirmation. Account changes require an idle mic.
 
 The broker permits four immediate sessions and refills one slot every 10 seconds.
 If all four have been used, Translator can wait twice for a slot. When changing
-language or repeat, the current stream continues during that wait. Changing
-the source app or voice stops the previous stream immediately. A newer
+microphone language or repeat, the current stream continues during that wait.
+Changing the source app, incoming language or voice stops the previous stream immediately. A newer
 selection supersedes the previous one. Stop cancels pending changes.
 Gemini quota errors are reported immediately.
 

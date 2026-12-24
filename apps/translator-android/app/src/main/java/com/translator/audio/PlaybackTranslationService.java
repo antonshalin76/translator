@@ -61,7 +61,6 @@ public final class PlaybackTranslationService extends Service {
     private BrokerClient.PendingMint mintRequest;
     private LiveTranslation live;
     private Runnable replacement;
-    private int playbackUid;
     private volatile int volume;
     private boolean foreground;
     private boolean systemMicrophone;
@@ -150,14 +149,7 @@ public final class PlaybackTranslationService extends Service {
     void changePlayback(String session, String language, int uid) {
         if (systemMicrophone || projection == null || !state.active() || state.stopping()
                 || !validSessionRequest(session, language, uid)) return;
-        cancelMint();
-        // A source change revokes the previous app immediately. For a language
-        // change keep its AudioRecord running until the new token arrives.
-        if (uid != playbackUid || replacement != null) {
-            replaceSession(() -> connectPlayback(session, language, uid));
-        } else {
-            connectPlayback(session, language, uid);
-        }
+        replaceSession(() -> connectPlayback(session, language, uid));
     }
 
     @RequiresApi(36)
@@ -218,7 +210,6 @@ public final class PlaybackTranslationService extends Service {
 
     @RequiresApi(29)
     private void connectPlayback(String session, String language, int uid) {
-        playbackUid = uid;
         BrokerClient broker = BrokerClient.configured();
         if (broker == null) {
             finish(R.string.error_setup);
@@ -231,8 +222,7 @@ public final class PlaybackTranslationService extends Service {
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                     .build();
-            mintTranslation(broker, session, language, false, BrokerClient.SPEAKER,
-                    token -> startPlaybackTranslation(token, language, playback, broker.renewal(session, BrokerClient.SPEAKER)));
+            startPlaybackTranslation(language, playback, broker.renewal(session, BrokerClient.SPEAKER));
         } catch (RuntimeException e) {
             finish(R.string.error_capture);
         }
@@ -314,7 +304,7 @@ public final class PlaybackTranslationService extends Service {
     }
 
     @RequiresApi(29)
-    private void startPlaybackTranslation(String token, String language, AudioPlaybackCaptureConfiguration playback,
+    private void startPlaybackTranslation(String language, AudioPlaybackCaptureConfiguration playback,
                                           BrokerClient.Renewal renewal) {
         live = new LiveTranslation(translationListener(), (format, bufferBytes) -> {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -326,8 +316,8 @@ public final class PlaybackTranslationService extends Service {
                     .setAudioPlaybackCaptureConfig(playback)
                     .build();
         }, () -> volume);
-        update(new State(R.string.status_connecting, 0, true, false));
-        live.start(token, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null, renewal);
+        update(new State(R.string.status_waiting_audio, 0, true, false));
+        live.start(null, language, false, LiveTranslation.HTTP, LiveTranslation.ENDPOINT, null, renewal);
     }
 
     @RequiresApi(36)

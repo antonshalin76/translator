@@ -26,6 +26,7 @@ import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -47,7 +48,7 @@ final class LiveTranslation {
 
     static final int INPUT_RATE = 16_000;
     static final int OUTPUT_RATE = 24_000;
-    private static final int INPUT_FRAME = INPUT_RATE * 2 / 50;
+    static final int INPUT_FRAME = INPUT_RATE * 2 / 50;
     static final int OUTPUT_CHUNK = OUTPUT_RATE * 2 * 80 / 1_000;
     private static final int MAX_RESPONSE_CHUNKS = 24;
     // A 3 s renderer stall plus one full Gemini response, at 80 ms per chunk.
@@ -84,6 +85,7 @@ final class LiveTranslation {
 
     private final ArrayBlockingQueue<PcmChunk> output;
     private LiveConnection connection;
+    private PlaybackStream playback;
     private VoiceClone voice;
     private Thread audioThread;
     private volatile boolean stopping;
@@ -163,10 +165,11 @@ final class LiveTranslation {
                 setup.put("outputAudioTranscription", new JSONObject());
             }
             String handshake = new JSONObject().put("setup", setup).toString();
-            connection = new LiveConnection(client, endpoint, handshake, language, echo, renewal,
+            Supplier<LiveConnection> connect = () -> new LiveConnection(client, endpoint, handshake, language, echo, renewal,
                     new LiveConnection.Listener() {
                         @Override public void ready() {
-                            main.post(LiveTranslation.this::startAudio);
+                            if (playbackInput != null) postStatus(R.string.status_listening);
+                            else main.post(LiveTranslation.this::startAudio);
                         }
 
                         @Override public void content(JSONObject content) throws JSONException {
@@ -183,6 +186,12 @@ final class LiveTranslation {
                             if (!stopping && voice != null) voice.finishTransport();
                         }
                     });
+            if (playbackInput != null) {
+                playback = new PlaybackStream(connect, this::postStatus);
+                startAudio();
+                return;
+            }
+            connection = connect.get();
             if (voice != null) {
                 int error = voice.prepare(language, this::fail);
                 if (error != 0) {
@@ -306,11 +315,12 @@ final class LiveTranslation {
     }
 
     void stop(int message) {
-        if (stopping || (connection == null && flushCallAudio == null)) {
+        if (stopping || (connection == null && playback == null && flushCallAudio == null)) {
             return;
         }
         stopping = true;
         closeMessage = message;
+        if (playback != null) playback.close();
         if (connection != null) {
             connection.close();
         }
@@ -466,6 +476,10 @@ final class LiveTranslation {
     private void postStatus(int message) {
         main.post(() -> {
             if (!stopping) {
+                if (playback != null) {
+                    if (message == R.string.status_waiting_audio) sourceLanguage = "";
+                    else if (playback.waiting()) return;
+                }
                 if (remoteInput && message == R.string.status_listening) remoteReady = true;
                 listener.onStatus(message);
             }
@@ -551,7 +565,7 @@ final class LiveTranslation {
                         throw new IOException("Could not start the virtual microphone");
                     }
                 }
-                postStatus(R.string.status_listening);
+                if (!capturePlayback) postStatus(R.string.status_listening);
                 error = transfer(record, track, useVirtualMicrophone);
             }
         } catch (IOException e) {
@@ -603,15 +617,20 @@ final class LiveTranslation {
         }
     }
 
-    private boolean sendFrame(byte[] input, boolean callerBuffers) throws JSONException {
+    static String audioFrame(byte[] input) throws JSONException {
         JSONObject audio = new JSONObject().put("mimeType", "audio/pcm;rate=16000")
                 .put("data", Base64.encodeToString(input, Base64.NO_WRAP));
-        JSONObject frame = new JSONObject().put("realtimeInput", new JSONObject().put("audio", audio));
-        return connection.send(frame.toString(), ZoomClassifier.audible(input), callerBuffers);
+        return new JSONObject().put("realtimeInput", new JSONObject().put("audio", audio)).toString();
+    }
+
+    private boolean sendFrame(byte[] input, boolean callerBuffers) throws JSONException {
+        return connection.send(audioFrame(input), ZoomClassifier.audible(input), callerBuffers);
     }
 
     private int transfer(AudioRecord record, AudioTrack track, boolean keepMicrophoneOpen)
             throws JSONException, InterruptedException {
+        PlaybackStream.Reader source = playback == null ? null :
+                (frame, offset, length) -> record.read(frame, offset, length, AudioRecord.READ_NON_BLOCKING);
         byte[] input = new byte[INPUT_FRAME];
         byte[] silence = keepMicrophoneOpen ? new byte[OUTPUT_CHUNK] : null;
         int captured = 0;
@@ -631,11 +650,14 @@ final class LiveTranslation {
                     appliedVolume = volume;
                 }
             }
-            int read = remoteInput ? 0 : record.read(input, captured, input.length - captured, AudioRecord.READ_NON_BLOCKING);
-            if (read < 0) {
-                return R.string.error_audio;
+            if (playback != null) {
+                int error = playback.capture(source, SystemClock.elapsedRealtime());
+                if (error != 0) return error;
+            } else if (!remoteInput) {
+                int read = record.read(input, captured, input.length - captured, AudioRecord.READ_NON_BLOCKING);
+                if (read < 0) return R.string.error_audio;
+                captured += read;
             }
-            captured += read;
             if (captured == input.length) {
                 if (stopping) {
                     return 0;

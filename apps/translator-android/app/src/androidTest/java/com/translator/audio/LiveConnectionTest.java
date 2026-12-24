@@ -432,21 +432,166 @@ public class LiveConnectionTest {
         public void cancel() { reject = true; }
     }
 
-    private void startControlled(FakeSocket... sockets) throws Exception {
-        live.close();
-        var pool = new java.util.ArrayDeque<>(java.util.Arrays.asList(sockets));
-        live = new LiveConnection((request, listener) -> pool.removeFirst(), server.url("/live"),
+    private LiveConnection controlled(java.util.ArrayDeque<FakeSocket> pool) {
+        return new LiveConnection((request, listener) -> pool.removeFirst(), server.url("/live"),
                 "setup", "ru", false, (language, echo, result) -> {
                     renewals.add(result);
-                    return () -> {};
+                    return () -> cancelled.set(true);
                 }, new LiveConnection.Listener() {
                     public void ready() { events.add("ready"); }
                     public void content(JSONObject content) { fail(); }
                     public void failed(int error) { events.add("error:" + error); }
                 });
+    }
+
+    private void startControlled(FakeSocket... sockets) throws Exception {
+        live.close();
+        live = controlled(new java.util.ArrayDeque<>(java.util.Arrays.asList(sockets)));
         live.open("auth_tokens/1");
         live.onMessage(sockets[0], READY);
         assertEquals("ready", take(events));
+    }
+
+    private static int capture(PlaybackStream playback, byte[] pcm, long now) throws Exception {
+        return playback.capture((frame, offset, length) -> {
+            if (pcm == null) return 0;
+            int count = Math.min(length, pcm.length);
+            System.arraycopy(pcm, 0, frame, offset, count);
+            return count;
+        }, now);
+    }
+
+    @Test public void playbackPausesResumesAndCancelsEveryTransport() throws Exception {
+        live.close();
+        var pool = new java.util.ArrayDeque<FakeSocket>();
+        var status = new LinkedBlockingQueue<Integer>();
+        PlaybackStream playback = new PlaybackStream(() -> live = controlled(pool), status::add);
+        byte[] sound = new byte[640];
+        sound[2] = 4;
+        byte[] quiet = new byte[640];
+        byte[] partial = {12, 0};
+        assertEquals(0, capture(playback, partial, 0));
+        assertEquals(0, capture(playback, null, 12_000));
+        for (int t = 12_000; t < 180_000; t += 20) assertEquals(0, capture(playback, quiet, t));
+        assertTrue(playback.waiting());
+        assertTrue(status.isEmpty());
+        assertTrue(renewals.isEmpty());
+        for (int cycle = 0; cycle < 4; cycle++) {
+            long t = 192_000L + cycle * 90_000L;
+            FakeSocket socket = new FakeSocket();
+            pool.add(socket);
+            assertEquals(0, capture(playback, new byte[2], t - 12_000));
+            assertEquals(0, capture(playback, new byte[]{4, 0}, t - 1));
+            assertEquals(0, capture(playback, quiet, t));
+            assertEquals(R.string.status_connecting, (int) take(status));
+            assertEquals(0, capture(playback, quiet, t + 20));
+            take(renewals).complete(null, 200, "auth_tokens/start");
+            assertTrue(socket.received.isEmpty());
+            live.onMessage(socket, READY);
+            assertEquals("ready", take(events));
+            assertEquals(LiveTranslation.audioFrame(sound), take(socket.received));
+            assertEquals(LiveTranslation.audioFrame(quiet), take(socket.received));
+            assertEquals(0, capture(playback, quiet, t + 11_998));
+            assertFalse(socket.reject);
+            assertEquals(LiveTranslation.audioFrame(quiet), take(socket.received));
+            assertEquals(0, capture(playback, partial, t + 11_998));
+            assertEquals(0, capture(playback, quiet, t + 12_000));
+            assertEquals(LiveTranslation.audioFrame(java.util.Arrays.copyOf(partial, 640)), take(socket.received));
+            live.onMessage(socket, AWAY);
+            BrokerClient.Result renewing = take(renewals);
+            cancelled.set(false);
+            assertEquals(0, capture(playback, partial, t + 12_019));
+            assertEquals(0, capture(playback, cycle % 2 == 0 ? null : quiet, t + 24_019));
+            assertTrue(socket.reject);
+            live.onFailure(socket, new java.io.IOException(), null);
+            assertTrue(events.isEmpty());
+            assertTrue(cancelled.get());
+            renewing.complete(null, 200, "auth_tokens/late");
+            assertEquals(R.string.status_waiting_audio, (int) take(status));
+            assertEquals(0, capture(playback, quiet, t + 70_000));
+            assertTrue(socket.received.isEmpty());
+            assertTrue(playback.waiting());
+            assertTrue(renewals.isEmpty());
+        }
+        playback.close();
+        assertEquals(0, capture(playback, sound, 600_000));
+        assertTrue(playback.waiting());
+        assertTrue(status.isEmpty());
+    }
+
+    @Test public void playbackRetainsLatestUnsentFramesAndFullRecoveryBudget() throws Exception {
+        live.close();
+        var pool = new java.util.ArrayDeque<FakeSocket>();
+        live = controlled(pool);
+        for (int cycle = 0; cycle <= 3; cycle++) {
+            FakeSocket socket = new FakeSocket();
+            pool.add(socket);
+            String payload = new String(new char[997]);
+            for (int i = 100; i < 300; i++) assertTrue(live.sendPlayback(payload + i, true));
+            take(renewals).complete(null, 200, "auth_tokens/test");
+            live.onMessage(socket, READY);
+            if (cycle == 0) assertEquals("ready", take(events));
+            assertEquals(150, socket.received.size());
+            for (int i = 150; i < 300; i++) assertEquals(payload + i, socket.received.remove());
+            if (cycle < 3) {
+                live.onClosing(socket, 1001, "disconnected");
+            } else {
+                socket.queued = 40_000;
+                for (int i = 100; i < 250; i++) assertTrue(live.sendPlayback(payload + i, true));
+                assertFalse(live.sendPlayback(payload + 250, true));
+                assertEquals(R.string.error_connection, live.sendError());
+            }
+        }
+        assertTrue(events.isEmpty());
+        assertTrue(renewals.isEmpty());
+    }
+
+    @Test public void playbackDoesNotRearmWhileAnAuthFailureIsInFlight() throws Exception {
+        live.close();
+        PlaybackStream playback = new PlaybackStream(() -> live = controlled(new java.util.ArrayDeque<>()), ignored -> {});
+        byte[] sound = new byte[640];
+        sound[1] = 20;
+        assertEquals(0, capture(playback, sound, 0));
+        take(renewals).complete(null, 401, null);
+        assertEquals(R.string.error_sign_in_again, capture(playback, sound, 12_000));
+        assertEquals("error:" + R.string.error_sign_in_again, take(events));
+        assertTrue(renewals.isEmpty());
+        playback.close();
+    }
+
+    @Test public void playbackPausePreservesAnUncertainWarmRenewal() throws Exception {
+        FakeSocket socket = new FakeSocket();
+        startControlled(socket);
+        live.onMessage(socket, AWAY);
+        take(renewals).complete(null, 503, null);
+        assertTrue(live.sendPlayback("still active", true));
+        assertEquals("still active", take(socket.received));
+        assertEquals(R.string.error_broker, live.pausePlayback());
+        assertTrue(socket.reject);
+        assertTrue(renewals.isEmpty());
+    }
+
+    @Test public void playbackCancelsSlowAuthorizationAndOpeningOnStop() throws Exception {
+        live.close();
+        var pool = new java.util.ArrayDeque<FakeSocket>();
+        PlaybackStream playback = new PlaybackStream(() -> live = controlled(pool), ignored -> {});
+        byte[] sound = new byte[640];
+        sound[1] = 20;
+        for (int t = 0; t < 5000; t += 20) assertEquals(0, capture(playback, sound, t));
+        BrokerClient.Result first = take(renewals);
+        assertEquals(0, capture(playback, null, 17_000));
+        assertTrue(cancelled.get());
+        first.complete(null, 200, "auth_tokens/late");
+        FakeSocket opening = new FakeSocket();
+        pool.add(opening);
+        assertEquals(0, capture(playback, sound, 18_000));
+        take(renewals).complete(null, 200, "auth_tokens/start");
+        playback.close();
+        assertTrue(opening.reject);
+        live.onMessage(opening, READY);
+        assertTrue(events.isEmpty());
+        assertTrue(opening.received.isEmpty());
+        assertTrue(renewals.isEmpty());
     }
 
     @Test public void backlogDrainsInOrderWithoutDuplicatingEndOnHandoff() throws Exception {
