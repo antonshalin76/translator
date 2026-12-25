@@ -1,6 +1,6 @@
 [project]
 name = "translator-sidecar"
-version = "0.6.1"
+version = "0.6.2"
 authors = [
     { name = "Anton Shalin", email = "anton.shalin@gmail.com" },
 ]
@@ -11,6 +11,8 @@ dependencies = [
     "grpcio>=1.83.0",
     "langcodes>=3.5.1,<4",
     "pydantic>=2.11,<3",
+    "onnxruntime==1.28.0",
+    "numpy>=2,<3",
 ]
 
 [dependency-groups]

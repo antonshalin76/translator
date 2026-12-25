@@ -74,6 +74,7 @@ final class LiveTranslation {
     private final int systemTargetUid;
     private final Runnable flushCallAudio;
     private final boolean remoteInput;
+    private final QuietReply microphone;
     private boolean remoteReady;
     static final int REMOTE_FRAME_BYTES = 512 * 2;
     private final ArrayBlockingQueue<byte[]> originals;
@@ -126,6 +127,7 @@ final class LiveTranslation {
         this.playbackVolume = playbackVolume;
         // The speaker receives PCM from WebRTC. Only external media capture needs an AudioRecord.
         remoteInput = playbackVolume != null && input == null;
+        microphone = remoteInput || input != null ? null : new QuietReply();
         this.microphoneAudio = microphoneAudio;
         this.systemMicrophoneContext = systemMicrophoneContext;
         this.systemTargetUid = systemTargetUid;
@@ -165,6 +167,7 @@ final class LiveTranslation {
                 setup.put("outputAudioTranscription", new JSONObject());
             }
             String handshake = new JSONObject().put("setup", setup).toString();
+            String direction = playbackVolume != null ? VadObserver.DIRECTION_INCOMING : VadObserver.DIRECTION_MIC;
             Supplier<LiveConnection> connect = () -> new LiveConnection(client, endpoint, handshake, language, echo, renewal,
                     new LiveConnection.Listener() {
                         @Override public void ready() {
@@ -185,7 +188,7 @@ final class LiveTranslation {
                         @Override public void boundary() {
                             if (!stopping && voice != null) voice.finishTransport();
                         }
-                    });
+                    }, VadObserver.start(direction));
             if (playbackInput != null) {
                 playback = new PlaybackStream(connect, this::postStatus);
                 startAudio();
@@ -223,6 +226,10 @@ final class LiveTranslation {
                 && samples.length != ZoomClassifier.HALF_BYTES) return false;
         if (!remoteInput || !remoteReady || stopping) return false;
         return sendRemoteSamples(samples, true);
+    }
+
+    void remoteGap() {
+        if (remoteInput && remoteReady && !stopping) connection.sourceGap();
     }
 
     void endRemoteSpeech() {
@@ -617,14 +624,16 @@ final class LiveTranslation {
         }
     }
 
-    static String audioFrame(byte[] input) throws JSONException {
+    static LiveConnection.Frame audioFrame(byte[] input) throws JSONException {
         JSONObject audio = new JSONObject().put("mimeType", "audio/pcm;rate=16000")
                 .put("data", Base64.encodeToString(input, Base64.NO_WRAP));
-        return new JSONObject().put("realtimeInput", new JSONObject().put("audio", audio)).toString();
+        String wire = new JSONObject().put("realtimeInput", new JSONObject().put("audio", audio)).toString();
+        return new LiveConnection.Frame(wire, input.length / 2);
     }
 
     private boolean sendFrame(byte[] input, boolean callerBuffers) throws JSONException {
-        return connection.send(audioFrame(input), ZoomClassifier.audible(input), callerBuffers);
+        byte[] wire = remoteInput ? input : microphone.apply(input, SystemClock.elapsedRealtime());
+        return connection.send(audioFrame(wire), ZoomClassifier.audible(input), callerBuffers);
     }
 
     private int transfer(AudioRecord record, AudioTrack track, boolean keepMicrophoneOpen)

@@ -10,6 +10,7 @@ import { parseEnv } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { translate } from './gemini.js';
 import { Room } from './room.js';
+import { createVadObserver } from './vad.js';
 import { capture, sources } from './zoom.js';
 
 const files = new Map(['index.html', 'player.js', 'room.js', 'style.css'].map(name => [
@@ -19,7 +20,7 @@ const files = new Map(['index.html', 'player.js', 'room.js', 'style.css'].map(na
   },
 ]));
 
-export async function createPlayer(key, { list = sources, record = capture, geminiUrl } = {}) {
+export async function createPlayer(key, { list = sources, record = capture, geminiUrl, observe = createVadObserver } = {}) {
   if (!key) throw new Error('Set GEMINI_API_KEY in the Translator .env file');
   const capability = randomBytes(32).toString('hex');
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 4096 });
@@ -67,7 +68,11 @@ export async function createPlayer(key, { list = sources, record = capture, gemi
           starting = true;
           const source = (await list()).find(s => s.id === command.source);
           if (!source || socket.readyState !== WebSocket.OPEN) return fail();
-          room = new Room(command.target, (target, emit) => translate(key, target, emit, geminiUrl), send);
+          room = new Room(command.target, (target, emit, id) => {
+            let observer;
+            try { observer = observe?.(id); } catch {}
+            return translate(key, target, emit, geminiUrl, observer);
+          }, send);
           stop = record(source, (id, pcm, early) => room.audio(id, pcm, early), fail, () => room.prepare());
           clearTimeout(timer);
           send({ type: 'listening' });

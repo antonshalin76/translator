@@ -71,7 +71,7 @@ export class Room {
         if (message.type === 'status' && message.state === 'error') voice.stream = null;
         if (message.type === 'status') status(message.state);
         else if (this.pending !== voice) this.send({ ...message, id, generation });
-      });
+      }, id);
     } catch { status('error'); }
   }
 

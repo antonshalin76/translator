@@ -213,6 +213,7 @@ final class ZoomVoices {
         int early;
         boolean audible;
         boolean end;
+        boolean gapAfter;
 
         Window(byte[] pcm, long capturedAt) {
             this.pcm = pcm;
@@ -259,7 +260,7 @@ final class ZoomVoices {
                 authorize();
             }
             // Keep the most recent speech even if the handshake outlasts the buffer.
-            if (pending.size() >= MAX_PENDING_FRAMES) pending.removeFirst();
+            if (pending.size() >= MAX_PENDING_FRAMES) dropOldest();
             pending.addLast(new Window(pcm, SystemClock.elapsedRealtime()));
             if (ready && pending.size() == 1) send();
         }
@@ -304,6 +305,7 @@ final class ZoomVoices {
                 if (pending.size() == MAX_PENDING_WINDOWS + 1) {
                     pending.removeFirst();
                     if (pending.removeFirst().end) tail.end = true;
+                    tail.gapAfter = true;
                     pending.addFirst(tail);
                 }
             } else if (pending.size() == MAX_PENDING_WINDOWS) dropOldest();
@@ -316,6 +318,7 @@ final class ZoomVoices {
 
         private void dropOldest() {
             if (pending.removeFirst().end) finishTurn();
+            else if (live != null) live.remoteGap();
         }
 
         void endSpeech() {
@@ -352,6 +355,7 @@ final class ZoomVoices {
             if (!hasAudio) startedSpeaking = window.capturedAt;
             hasAudio = true;
             if (window.end) finishTurn();
+            else if (window.gapAfter) live.remoteGap();
             nextSend = now + SEND_INTERVAL_MS;
             if (!pending.isEmpty()) main.postDelayed(drain, SEND_INTERVAL_MS);
         }

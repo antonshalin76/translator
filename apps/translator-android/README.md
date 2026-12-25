@@ -162,7 +162,8 @@ Use a full JDK 17 and Android SDK Platform 36. The app targets 64-bit Android
 8.0 or later. For Zoom the Gradle build runs
 `scripts/translator-zoom-assets` with Bash, curl and sha256sum, and packages
 the pinned WeSpeaker model and sherpa-onnx library. Speech examples are only
-included in the test APK.
+included in the test APK. The [speech detector](../../docs/vad.md) uses a
+separate verified model for passive measurements in each direction.
 
 Register an Android OAuth client for `com.translator.audio` and the signing
 certificate's SHA-1. Create a Web OAuth client in the same Google Cloud project.

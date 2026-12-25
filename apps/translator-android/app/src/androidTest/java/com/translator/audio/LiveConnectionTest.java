@@ -101,31 +101,31 @@ public class LiveConnectionTest {
         accept();
         renewal().complete(null, 200, "auth_tokens/two");
         WebSocket next = handshake("two");
-        assertTrue(live.send("first", true));
+        assertTrue(live.send(fakeFrame("first"), true));
         assertEquals("first", take(input));
         assertTrue(next.send(READY));
         assertNull(input.poll(250, TimeUnit.MILLISECONDS));
-        assertTrue(live.send("still speaking", true));
+        assertTrue(live.send(fakeFrame("still speaking"), true));
         assertEquals("still speaking", take(input));
-        assertEquals(LiveConnection.END, take(input));
+        assertEquals(LiveConnection.END.wire(), take(input));
         assertTrue(old.send("{\"serverContent\":{\"label\":\"tail\",\"outputTranscription\":{\"text\":\"part\"}}}"));
         assertEquals("tail", take(events));
         assertTrue(old.send("{\"serverContent\":{\"label\":\"interrupt\",\"interrupted\":true}}"));
         assertEquals("interrupt", take(events));
         assertTrue(next.send("{\"serverContent\":{\"modelTurn\":{},\"label\":\"new\"}}"));
         assertEquals("new", take(events));
-        assertTrue(live.send("second", true));
+        assertTrue(live.send(fakeFrame("second"), true));
         assertEquals("second", take(input));
         assertNull(events.poll(200, TimeUnit.MILLISECONDS));
     }
 
     @Test public void unexpectedCloseForwardsOnlyUnsentFramesAndTurnEndOnce() throws Exception {
-        assertTrue(live.send("sent", true));
+        assertTrue(live.send(fakeFrame("sent"), true));
         assertEquals("sent", take(input));
         assertTrue(old.close(1000, "ended"));
         BrokerClient.Result refresh = renewal();
-        assertTrue(live.send("one", true));
-        assertTrue(live.send("two", true));
+        assertTrue(live.send(fakeFrame("one"), true));
+        assertTrue(live.send(fakeFrame("two"), true));
         assertTrue(live.send(LiveConnection.END, false));
         accept();
         refresh.complete(null, 200, "auth_tokens/two");
@@ -133,17 +133,17 @@ public class LiveConnectionTest {
         assertTrue(next.send(READY));
         assertEquals("one", take(input));
         assertEquals("two", take(input));
-        assertEquals(LiveConnection.END, take(input));
+        assertEquals(LiveConnection.END.wire(), take(input));
         assertNull(input.poll(200, TimeUnit.MILLISECONDS));
         assertNull(events.poll());
     }
 
     @Test public void finishingOneZoomTurnDoesNotCancelAnotherOutstandingTurn() throws Exception {
         for (String turn : new String[]{"one", "two"}) {
-            assertTrue(live.send(turn, true));
+            assertTrue(live.send(fakeFrame(turn), true));
             assertTrue(live.send(LiveConnection.END, false));
             assertEquals(turn, take(input));
-            assertEquals(LiveConnection.END, take(input));
+            assertEquals(LiveConnection.END.wire(), take(input));
         }
         assertTrue(old.send(AWAY));
         accept();
@@ -169,7 +169,7 @@ public class LiveConnectionTest {
         live.close();
         assertTrue(cancelled.get());
         result.complete(null, 200, "auth_tokens/late");
-        assertFalse(live.send("after stop", true));
+        assertFalse(live.send(fakeFrame("after stop"), true));
         assertNull(server.takeRequest(300, TimeUnit.MILLISECONDS));
         assertNull(events.poll());
     }
@@ -178,7 +178,7 @@ public class LiveConnectionTest {
         assertTrue(old.close(1012, "restart"));
         renewal().complete(null, 429, null);
         assertEquals("error:" + R.string.error_broker_quota, take(events));
-        assertFalse(live.send("rejected", false));
+        assertFalse(live.send(fakeFrame("rejected"), false));
         assertNull(renewals.poll(300, TimeUnit.MILLISECONDS));
     }
 
@@ -196,7 +196,7 @@ public class LiveConnectionTest {
         assertTrue(old.send(AWAY));
         renewal().complete(null, 401, null);
         assertEquals("error:" + R.string.error_sign_in_again, take(events));
-        assertFalse(live.send("after rejection", true));
+        assertFalse(live.send(fakeFrame("after rejection"), true));
         assertTrue(renewals.isEmpty());
     }
 
@@ -206,14 +206,14 @@ public class LiveConnectionTest {
         renewal().complete(null, 200, "auth_tokens/unavailable");
         assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
         BrokerClient.Result warmRetry = renewal();
-        assertTrue(live.send("still active", true));
+        assertTrue(live.send(fakeFrame("still active"), true));
         assertEquals("still active", take(input));
 
         server.enqueue(new MockResponse().setResponseCode(503));
         assertTrue(old.close(1000, "expired"));
         warmRetry.complete(null, 200, "auth_tokens/recover");
         assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
-        assertTrue(live.send("held", true));
+        assertTrue(live.send(fakeFrame("held"), true));
         accept();
         renewal().complete(null, 200, "auth_tokens/restored");
         WebSocket next = handshake("restored");
@@ -234,7 +234,7 @@ public class LiveConnectionTest {
     @Test public void temporaryBrokerOutageAfterLossPreservesPendingSpeech() throws Exception {
         assertTrue(old.close(1012, "restart"));
         renewal().complete(null, BrokerClient.UNREACHABLE, null);
-        assertTrue(live.send("unsent", true));
+        assertTrue(live.send(fakeFrame("unsent"), true));
         accept();
         renewal().complete(null, 200, "auth_tokens/two");
         WebSocket next = handshake("two");
@@ -254,7 +254,7 @@ public class LiveConnectionTest {
         assertTrue(old.send(AWAY));
         renewal().complete(null, 502, null);
         assertTrue(old.send(AWAY));
-        assertTrue(live.send("last turn", true));
+        assertTrue(live.send(fakeFrame("last turn"), true));
         assertEquals("last turn", take(input));
         assertTrue(old.close(1000, "expired"));
         assertEquals("error:" + R.string.error_broker, take(events));
@@ -409,13 +409,13 @@ public class LiveConnectionTest {
         startControlled(first, next);
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/two");
-        assertTrue(live.send("first", true));
+        assertTrue(live.send(fakeFrame("first"), true));
         assertEquals("first", take(first.received));
         live.onMessage(next, READY);
         assertTrue(first.received.isEmpty());
         // A server-side close alone does not mean that OkHttp has delivered it yet.
         live.onClosing(first, 1000, "no time left");
-        assertTrue(live.send("second", true));
+        assertTrue(live.send(fakeFrame("second"), true));
         assertEquals("second", next.received.poll());
         assertNull(renewals.poll());
     }
@@ -461,6 +461,45 @@ public class LiveConnectionTest {
         }, now);
     }
 
+    private static byte[] pulse(int level) {
+        byte[] pcm = new byte[640];
+        for (int i = 0; i < 320; i++) {
+            int sample = i % 50 >= 10 ? 0 : (i % 100 < 50 ? level : -level);
+            pcm[2 * i] = (byte) sample;
+            pcm[2 * i + 1] = (byte) (sample >> 8);
+        }
+        return pcm;
+    }
+
+    @Test public void playbackQueuesConditionedFramesOnceAndResetsAfterPause() throws Exception {
+        live.close();
+        var pool = new java.util.ArrayDeque<FakeSocket>();
+        FakeSocket first = new FakeSocket();
+        FakeSocket second = new FakeSocket();
+        pool.add(first);
+        pool.add(second);
+        PlaybackStream playback = new PlaybackStream(() -> live = controlled(pool), ignored -> {});
+        for (int i = 0; i < 75; i++) assertEquals(0, capture(playback, pulse(4), i * 20L));
+        long now = 1500;
+        for (int level : new int[]{48, 100, 210, 240, 200}) {
+            assertEquals(0, capture(playback, pulse(level), now));
+            now += 20;
+        }
+        take(renewals).complete(null, 200, "auth_tokens/start");
+        live.onMessage(first, READY);
+        assertEquals("ready", take(events));
+        assertEquals(80, first.received.size());
+        for (int i = 0; i < 79; i++) first.received.remove();
+        assertEquals(LiveTranslation.audioFrame(pulse(1600)).wire(), take(first.received));
+
+        assertEquals(0, capture(playback, pulse(200), now + PlaybackStream.PAUSE_MS));
+        take(renewals).complete(null, 200, "auth_tokens/resume");
+        live.onMessage(second, READY);
+        assertEquals("ready", take(events));
+        assertEquals(LiveTranslation.audioFrame(pulse(200)).wire(), take(second.received));
+        playback.close();
+    }
+
     @Test public void playbackPausesResumesAndCancelsEveryTransport() throws Exception {
         live.close();
         var pool = new java.util.ArrayDeque<FakeSocket>();
@@ -489,14 +528,14 @@ public class LiveConnectionTest {
             assertTrue(socket.received.isEmpty());
             live.onMessage(socket, READY);
             assertEquals("ready", take(events));
-            assertEquals(LiveTranslation.audioFrame(sound), take(socket.received));
-            assertEquals(LiveTranslation.audioFrame(quiet), take(socket.received));
+            assertEquals(LiveTranslation.audioFrame(sound).wire(), take(socket.received));
+            assertEquals(LiveTranslation.audioFrame(quiet).wire(), take(socket.received));
             assertEquals(0, capture(playback, quiet, t + 11_998));
             assertFalse(socket.reject);
-            assertEquals(LiveTranslation.audioFrame(quiet), take(socket.received));
+            assertEquals(LiveTranslation.audioFrame(quiet).wire(), take(socket.received));
             assertEquals(0, capture(playback, partial, t + 11_998));
             assertEquals(0, capture(playback, quiet, t + 12_000));
-            assertEquals(LiveTranslation.audioFrame(java.util.Arrays.copyOf(partial, 640)), take(socket.received));
+            assertEquals(LiveTranslation.audioFrame(java.util.Arrays.copyOf(partial, 640)).wire(), take(socket.received));
             live.onMessage(socket, AWAY);
             BrokerClient.Result renewing = take(renewals);
             cancelled.set(false);
@@ -527,7 +566,7 @@ public class LiveConnectionTest {
             FakeSocket socket = new FakeSocket();
             pool.add(socket);
             String payload = new String(new char[997]);
-            for (int i = 100; i < 300; i++) assertTrue(live.sendPlayback(payload + i, true));
+            for (int i = 100; i < 300; i++) assertTrue(live.sendPlayback(fakeFrame(payload + i), true));
             take(renewals).complete(null, 200, "auth_tokens/test");
             live.onMessage(socket, READY);
             if (cycle == 0) assertEquals("ready", take(events));
@@ -537,8 +576,8 @@ public class LiveConnectionTest {
                 live.onClosing(socket, 1001, "disconnected");
             } else {
                 socket.queued = 40_000;
-                for (int i = 100; i < 250; i++) assertTrue(live.sendPlayback(payload + i, true));
-                assertFalse(live.sendPlayback(payload + 250, true));
+                for (int i = 100; i < 250; i++) assertTrue(live.sendPlayback(fakeFrame(payload + i), true));
+                assertFalse(live.sendPlayback(fakeFrame(payload + 250), true));
                 assertEquals(R.string.error_connection, live.sendError());
             }
         }
@@ -564,7 +603,7 @@ public class LiveConnectionTest {
         startControlled(socket);
         live.onMessage(socket, AWAY);
         take(renewals).complete(null, 503, null);
-        assertTrue(live.sendPlayback("still active", true));
+        assertTrue(live.sendPlayback(fakeFrame("still active"), true));
         assertEquals("still active", take(socket.received));
         assertEquals(R.string.error_broker, live.pausePlayback());
         assertTrue(socket.reject);
@@ -599,18 +638,18 @@ public class LiveConnectionTest {
         FakeSocket second = new FakeSocket();
         startControlled(first, second);
         first.queued = 40_000;
-        assertTrue(live.send("one", true));
-        assertTrue(live.send("two", true));
+        assertTrue(live.send(fakeFrame("one"), true));
+        assertTrue(live.send(fakeFrame("two"), true));
         assertTrue(live.send(LiveConnection.END, false));
         assertTrue(first.received.isEmpty());
         first.queued = 0;
         assertEquals("one", take(first.received));
         assertEquals("two", take(first.received));
-        assertEquals(LiveConnection.END, take(first.received));
+        assertEquals(LiveConnection.END.wire(), take(first.received));
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/2");
         live.onMessage(second, READY);
-        assertTrue(live.send("next turn", true));
+        assertTrue(live.send(fakeFrame("next turn"), true));
         assertEquals("next turn", take(second.received));
         assertTrue(first.received.isEmpty());
         assertTrue(second.received.isEmpty());
@@ -621,18 +660,18 @@ public class LiveConnectionTest {
         FakeSocket next = new FakeSocket();
         startControlled(first, next);
         first.queued = 40_000;
-        assertFalse(live.send("expired", true, true));
+        assertFalse(live.send(fakeFrame("expired"), true, true));
         first.queued = 0;
-        assertTrue(live.send("current", true, true));
+        assertTrue(live.send(fakeFrame("current"), true, true));
         assertEquals("current", first.received.remove());
         first.reject = true;
-        assertFalse(live.send("rejected", true, true));
+        assertFalse(live.send(fakeFrame("rejected"), true, true));
         live.onClosing(first, 1000, "closed");
-        assertFalse(live.send("during setup", true, true));
+        assertFalse(live.send(fakeFrame("during setup"), true, true));
         take(renewals).complete(null, 200, "auth_tokens/2");
         live.onMessage(next, READY);
         assertTrue(next.received.isEmpty());
-        assertTrue(live.send("retried", true, true));
+        assertTrue(live.send(fakeFrame("retried"), true, true));
         assertEquals("retried", next.received.remove());
         assertTrue(next.received.isEmpty());
     }
@@ -646,16 +685,16 @@ public class LiveConnectionTest {
         FakeSocket first = new FakeSocket();
         FakeSocket next = new FakeSocket();
         startControlled(first, next);
-        assertTrue(live.send("one", true, true));
+        assertTrue(live.send(fakeFrame("one"), true, true));
         first.queued = 40_000;
         if (!readyFirst) assertTrue(live.send(LiveConnection.END, false));
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/2");
         live.onMessage(next, READY);
         if (readyFirst) assertTrue(live.send(LiveConnection.END, false));
-        assertTrue(live.send("two", true, true));
+        assertTrue(live.send(fakeFrame("two"), true, true));
         assertEquals("one", first.received.remove());
-        assertEquals(LiveConnection.END, first.received.remove());
+        assertEquals(LiveConnection.END.wire(), first.received.remove());
         assertTrue(first.received.isEmpty());
         assertEquals("two", next.received.remove());
         assertTrue(next.received.isEmpty());
@@ -665,19 +704,19 @@ public class LiveConnectionTest {
         FakeSocket first = new FakeSocket();
         FakeSocket next = new FakeSocket();
         startControlled(first, next);
-        assertTrue(live.send("prefix", false));
+        assertTrue(live.send(fakeFrame("prefix"), false));
         assertEquals("prefix", take(first.received));
         first.queued = 40_000;
-        assertTrue(live.send("tail", false));
+        assertTrue(live.send(fakeFrame("tail"), false));
         assertTrue(live.send(LiveConnection.END, false));
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/2");
         live.onMessage(next, READY);
         assertTrue(first.received.isEmpty());
-        assertTrue(live.send("new", true));
+        assertTrue(live.send(fakeFrame("new"), true));
         first.queued = 0;
         assertEquals("tail", take(first.received));
-        assertEquals(LiveConnection.END, take(first.received));
+        assertEquals(LiveConnection.END.wire(), take(first.received));
         assertEquals("new", take(next.received));
         assertTrue(first.received.isEmpty());
     }
@@ -687,7 +726,7 @@ public class LiveConnectionTest {
         FakeSocket retiring = new FakeSocket();
         FakeSocket next = new FakeSocket();
         startControlled(first, retiring, next);
-        assertTrue(live.send("one", true));
+        assertTrue(live.send(fakeFrame("one"), true));
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/2");
         live.onMessage(retiring, READY);
@@ -696,9 +735,9 @@ public class LiveConnectionTest {
         assertTrue(live.send(LiveConnection.END, false));
         take(renewals).complete(null, 200, "auth_tokens/3");
         live.onMessage(next, READY);
-        assertTrue(live.send("two", true));
+        assertTrue(live.send(fakeFrame("two"), true));
         assertEquals("one", take(first.received));
-        assertEquals(LiveConnection.END, take(first.received));
+        assertEquals(LiveConnection.END.wire(), take(first.received));
         assertEquals("two", take(next.received));
         assertTrue(retiring.received.isEmpty());
     }
@@ -707,18 +746,18 @@ public class LiveConnectionTest {
         FakeSocket first = new FakeSocket();
         FakeSocket next = new FakeSocket();
         startControlled(first, next);
-        assertTrue(live.send("sent", true));
+        assertTrue(live.send(fakeFrame("sent"), true));
         first.queued = 40_000;
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/next");
         live.onMessage(next, READY);
         String frame = String.join("", java.util.Collections.nCopies(960, "a"));
-        for (int i = 0; i < 180; i++) assertTrue(live.send(frame + i, true));
+        for (int i = 0; i < 180; i++) assertTrue(live.send(fakeFrame(frame + i), true));
         assertTrue(live.send(LiveConnection.END, false));
         assertEquals("sent", first.received.remove());
-        assertEquals(LiveConnection.END, first.received.remove());
+        assertEquals(LiveConnection.END.wire(), first.received.remove());
         for (int i = 0; i < 180; i++) assertEquals(frame + i, next.received.remove());
-        assertEquals(LiveConnection.END, next.received.remove());
+        assertEquals(LiveConnection.END.wire(), next.received.remove());
         assertTrue(next.received.isEmpty());
     }
 
@@ -727,7 +766,7 @@ public class LiveConnectionTest {
         FakeSocket next = new FakeSocket();
         startControlled(first, next);
         first.reject = true;
-        assertTrue(live.send("new input", true));
+        assertTrue(live.send(fakeFrame("new input"), true));
         live.onClosing(first, 1008, "Session closed due to client inactivity.");
         take(renewals).complete(null, 200, "auth_tokens/2");
         live.onMessage(next, READY);
@@ -742,7 +781,7 @@ public class LiveConnectionTest {
         FakeSocket[] attempts = {new FakeSocket(), new FakeSocket(), new FakeSocket()};
         startControlled(first, attempts[0], attempts[1], attempts[2]);
         live.onClosing(first, 1000, "expired");
-        assertTrue(live.send("unsent", true));
+        assertTrue(live.send(fakeFrame("unsent"), true));
         for (FakeSocket attempt : attempts) {
             take(renewals).complete(null, 200, "auth_tokens/next");
             live.onFailure(attempt, new java.io.IOException(), null);
@@ -758,26 +797,210 @@ public class LiveConnectionTest {
         startControlled(first, spare, replacement);
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/2");
-        assertTrue(live.send("before", true));
+        assertTrue(live.send(fakeFrame("before"), true));
         live.onMessage(spare, READY);
         live.onClosing(spare, 1000, "closed during handoff");
-        assertTrue(live.send("after", true));
+        assertTrue(live.send(fakeFrame("after"), true));
         assertEquals("before", first.received.remove());
         assertEquals("after", first.received.remove());
         live.onMessage(first, AWAY);
         take(renewals).complete(null, 200, "auth_tokens/3");
-        assertTrue(live.send("speech", true));
+        assertTrue(live.send(fakeFrame("speech"), true));
         live.onMessage(replacement, READY);
         first.reject = true;
-        assertTrue(live.send("unsent", true));
+        assertTrue(live.send(fakeFrame("unsent"), true));
         assertTrue(replacement.received.isEmpty());
         live.onClosing(first, 1000, "ended");
         assertEquals("unsent", take(replacement.received));
         live.onClosing(first, 1008, "stale");
         replacement.reject = true;
-        assertTrue(live.send("never retry", true));
+        assertTrue(live.send(fakeFrame("never retry"), true));
         live.onFailure(replacement, new ProtocolException(), null);
         assertEquals("error:" + R.string.error_protocol, take(events));
         assertNull(renewals.poll(750, TimeUnit.MILLISECONDS));
+    }
+
+    private void startObserved(VadObserver observer, FakeSocket... sockets) throws Exception {
+        live.close();
+        var pool = new java.util.ArrayDeque<>(java.util.Arrays.asList(sockets));
+        live = new LiveConnection((request, listener) -> pool.removeFirst(), server.url("/live"),
+                "setup", "ru", false, (language, echo, result) -> {
+                    renewals.add(result);
+                    return () -> cancelled.set(true);
+                }, new LiveConnection.Listener() {
+                    public void ready() { events.add("ready"); }
+                    public void content(JSONObject content) { events.add(content.optString("label")); }
+                    public void failed(int error) { events.add("error:" + error); }
+                }, observer);
+        live.open("auth_tokens/1");
+        live.onMessage(sockets[0], READY);
+        assertEquals("ready", take(events));
+    }
+
+    private static LiveConnection.Frame fakeFrame(String wire) {
+        return new LiveConnection.Frame(wire, 0);
+    }
+
+    private static LiveConnection.Frame toneAudioFrame(int samples) throws Exception {
+        byte[] pcm = new byte[samples * 2];
+        for (int i = 0; i < samples; i++) {
+            short v = (short) Math.round(Math.sin(2.0 * Math.PI * 1000.0 * i / 16000.0) * 16000.0);
+            pcm[i * 2] = (byte) v;
+            pcm[i * 2 + 1] = (byte) (v >> 8);
+        }
+        return LiveTranslation.audioFrame(pcm);
+    }
+
+    private static VadDetector.Engine testEnergyEngine() {
+        return (input, h, c) -> {
+            double sum = 0.0;
+            for (int i = VadDetector.CONTEXT_SAMPLES; i < VadDetector.INPUT_SAMPLES; i++) {
+                sum += input[i] * input[i];
+            }
+            return Math.sqrt(sum / VadDetector.WINDOW_SAMPLES) >= 0.05 ? 0.9f : 0.05f;
+        };
+    }
+
+    @Test public void sourceGapSplitsAnalysisWithoutEndingTheCallOrDuplicatingPcm() throws Exception {
+        VadObserver observer = new VadObserver(VadObserver.DIRECTION_INCOMING, 64,
+                VadObserver::decodeWireAudio, LiveConnectionTest::testEnergyEngine, ignored -> {}, true);
+        FakeSocket socket = new FakeSocket();
+        startObserved(observer, socket);
+        LiveConnection.Frame first = toneAudioFrame(640);
+        LiveConnection.Frame next = toneAudioFrame(896);
+        assertTrue(live.send(first, true, true));
+        live.sourceGap();
+        assertTrue(live.send(next, true, true));
+        assertEquals(first.wire(), socket.received.remove());
+        assertEquals(next.wire(), socket.received.remove());
+        assertTrue(socket.received.isEmpty());
+        live.close();
+        VadObserver.Snapshot snap = observer.awaitClose(5_000);
+        assertNotNull(snap);
+        assertEquals(1536, snap.acceptedSamples());
+        assertEquals(1024, snap.analysedSamples());
+        assertEquals(512, snap.unanalysedSamples());
+        assertEquals(1, snap.discontinuities());
+    }
+
+    @Test public void vadObserverTracksAcceptedWritesIgnoresRejectedSendsAndStandbyFailures() throws Exception {
+        var logs = java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        VadObserver observer = new VadObserver(VadObserver.DIRECTION_MIC, 64,
+                VadObserver::decodeWireAudio, LiveConnectionTest::testEnergyEngine, logs::add, true);
+        FakeSocket first = new FakeSocket();
+        FakeSocket spare = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startObserved(observer, first, spare, next);
+
+        LiveConnection.Frame speech = toneAudioFrame(512);
+        assertTrue(live.send(speech, true, true));
+        assertEquals(speech.wire(), first.received.remove());
+
+        // Rejected caller-buffered send must not be observed.
+        first.queued = 40_000;
+        assertFalse(live.send(speech, true, true));
+        first.queued = 0;
+
+        // Standby creation and standby failure must not reset the active observer sequence.
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        live.onMessage(spare, READY);
+        live.onClosing(spare, 1000, "standby failed");
+
+        assertTrue(live.send(speech, true, true));
+        assertEquals(speech.wire(), first.received.remove());
+
+        // Failed active write is queued for retry, not observed until accepted by replacement.
+        first.reject = true;
+        assertTrue(live.send(speech, true));
+        assertTrue(first.received.isEmpty());
+        live.onClosing(first, 1000, "active lost");
+        take(renewals).complete(null, 200, "auth_tokens/3");
+        live.onMessage(next, READY);
+        assertEquals(speech.wire(), take(next.received));
+
+        live.close();
+        VadObserver.Snapshot snap = observer.awaitClose(5_000);
+        assertNotNull(snap);
+        assertFalse(snap.failed());
+        assertEquals(3 * 512L, snap.acceptedSamples());
+        assertEquals(3 * 512L, snap.analysedSamples());
+        assertEquals(1, snap.discontinuities());
+        assertEquals(2, snap.openings());
+        assertEquals(java.util.Arrays.asList(
+                new VadDetector.Range(0, 0L, 1024L),
+                new VadDetector.Range(1, 0L, 512L)), snap.ranges());
+        assertEquals(1, logs.size());
+    }
+
+    @Test public void vadObserverResetsOnPreparedPendingEndBypassAndCountsActiveTranscriptsOnce() throws Exception {
+        checkVadPreparedEndBypass(false);
+        checkVadPreparedEndBypass(true);
+    }
+
+    private void checkVadPreparedEndBypass(boolean readyFirst) throws Exception {
+        var logs = java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        VadObserver observer = new VadObserver(VadObserver.DIRECTION_INCOMING, 64,
+                VadObserver::decodeWireAudio, LiveConnectionTest::testEnergyEngine, logs::add, true);
+        FakeSocket first = new FakeSocket();
+        FakeSocket next = new FakeSocket();
+        startObserved(observer, first, next);
+
+        LiveConnection.Frame speech = toneAudioFrame(512);
+        assertTrue(live.send(speech, true, true));
+        assertEquals(speech.wire(), first.received.remove());
+
+        // Stall writer so END queues and promote() sends END directly on draining, bypassing write().
+        first.queued = 40_000;
+        if (!readyFirst) assertTrue(live.send(LiveConnection.END, false));
+        live.onMessage(first, AWAY);
+        take(renewals).complete(null, 200, "auth_tokens/2");
+        // Transcript on opening standby must be ignored.
+        live.onMessage(next, "{\"serverContent\":{\"inputTranscription\":{\"text\":\"standby\"}}}");
+        live.onMessage(next, READY);
+        if (readyFirst) assertTrue(live.send(LiveConnection.END, false));
+        assertEquals(LiveConnection.END.wire(), first.received.remove());
+
+        // Late transcript on draining old socket must not count against the reset active sequence.
+        live.onMessage(first, "{\"serverContent\":{\"label\":\"old\",\"modelTurn\":{},\"inputTranscription\":{\"text\":\"late-old\"}}}");
+        assertEquals("old", take(events));
+        // Language-only and blank transcripts must not count.
+        live.onMessage(next, "{\"serverContent\":{\"label\":\"lang\",\"inputTranscription\":{\"languageCode\":\"en\"}}}");
+        live.onMessage(next, "{\"serverContent\":{\"label\":\"blank\",\"inputTranscription\":{\"text\":\"   \"}}}");
+        // The marker after END counts, but has no scored window on the new socket.
+        live.onMessage(next, "{\"serverContent\":{\"label\":\"ghost\",\"inputTranscription\":{\"text\":\"ghost\"}}}");
+
+        assertEquals("lang", take(events));
+        assertEquals("blank", take(events));
+        assertEquals("ghost", take(events));
+        // Next speech frame starts sequence 1; staged overlap reply with transcript must count only once.
+        assertTrue(live.send(speech, true, true));
+        assertEquals(speech.wire(), next.received.remove());
+        live.onMessage(next, "{\"serverContent\":{\"label\":\"staged\",\"modelTurn\":{},\"inputTranscription\":{\"text\":\"hello\"}}}");
+        live.onMessage(first, "{\"serverContent\":{\"label\":\"done\",\"turnComplete\":true}}");
+        assertEquals("done", take(events));
+        assertEquals("staged", take(events));
+
+        live.close();
+        VadObserver.Snapshot snap = observer.awaitClose(5_000);
+        assertNotNull(snap);
+        assertFalse(snap.failed());
+        assertEquals(VadObserver.DIRECTION_INCOMING, snap.direction());
+        assertEquals(2 * 512L, snap.acceptedSamples());
+        assertEquals(2 * 512L, snap.analysedSamples());
+        assertEquals(1, snap.discontinuities());
+        assertEquals(2, snap.openings());
+        assertEquals(2, snap.transcriptEvents());
+        assertEquals(0, snap.inactiveTranscriptEvents());
+        assertEquals(java.util.Arrays.asList(
+                new VadDetector.Range(0, 0L, 512L),
+                new VadDetector.Range(1, 0L, 512L)), snap.ranges());
+        assertEquals(1, logs.size());
+        String logLine = logs.get(0);
+        assertFalse(logLine.contains("standby"));
+        assertFalse(logLine.contains("late-old"));
+        assertFalse(logLine.contains("ghost"));
+        assertFalse(logLine.contains("hello"));
+        events.clear();
     }
 }

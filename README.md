@@ -14,6 +14,8 @@ On Linux, incoming translation waits for a routed application. When that route d
 
 See the [latency measurements and remaining acceptance checks](docs/duplex-latency.md).
 
+[Local speech detection](docs/vad.md) estimates how much background audio could be skipped. It never holds or drops frames. On continuous 20 ms inputs, Translator can boost a faint reply after a quiet interval for Gemini. Original playback levels and automatic source pauses stay unchanged.
+
 The experimental [Zoom voices mode](apps/translator-zoom/README.md) distinguishes up to three voices locally on Linux and Android. Each voice uses a separate translation session. Overlapping speech may be assigned to the wrong voice.
 
 ## How It Works

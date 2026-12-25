@@ -27,7 +27,9 @@ final class LiveConnection extends WebSocketListener {
         default void boundary() {}
     }
 
-    static final String END = "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
+    // Retain the original sample count across retries without decoding on the send path.
+    record Frame(String wire, int samples) {}
+    static final Frame END = new Frame("{\"realtimeInput\":{\"audioStreamEnd\":true}}", 0);
     private static final int SOCKET_LIMIT = 32_768;
     // Three seconds of unsent 16 kHz PCM, including base64 and JSON framing.
     private static final int GAP_LIMIT = 150_000;
@@ -40,7 +42,8 @@ final class LiveConnection extends WebSocketListener {
     private final boolean echo;
     private final BrokerClient.Renewal renewal;
     private final Listener listener;
-    private final ArrayDeque<String> pending = new ArrayDeque<>();
+    private final VadObserver observer;
+    private final ArrayDeque<Frame> pending = new ArrayDeque<>();
     private record Staged(JSONObject content, int bytes, boolean turnComplete) {}
     private final ArrayDeque<Staged> nextReply = new ArrayDeque<>();
     private final Runnable renew = this::mint;
@@ -82,6 +85,11 @@ final class LiveConnection extends WebSocketListener {
 
     LiveConnection(WebSocket.Factory client, HttpUrl endpoint, String setup, String language, boolean echo,
                    BrokerClient.Renewal renewal, Listener listener) {
+        this(client, endpoint, setup, language, echo, renewal, listener, null);
+    }
+
+    LiveConnection(WebSocket.Factory client, HttpUrl endpoint, String setup, String language, boolean echo,
+                   BrokerClient.Renewal renewal, Listener listener, VadObserver observer) {
         this.client = client;
         this.endpoint = endpoint;
         this.setup = setup;
@@ -89,6 +97,7 @@ final class LiveConnection extends WebSocketListener {
         this.echo = echo;
         this.renewal = renewal;
         this.listener = listener;
+        this.observer = observer;
     }
 
     synchronized void open(String token) {
@@ -135,12 +144,20 @@ final class LiveConnection extends WebSocketListener {
             }
             JSONObject content = event.optJSONObject("serverContent");
             if (closed || content == null || socket == opening) return;
+            if (observer != null && socket == active && hasInputTranscript(content)) {
+                observer.onInputTranscript();
+            }
             if (draining == null) listener.content(content);
             else overlap(socket, content, message.length());
         } catch (JSONException | IllegalArgumentException ex) {
             if (socket == draining) finishDrain();
             else fail(R.string.error_protocol);
         }
+    }
+
+    private static boolean hasInputTranscript(JSONObject content) {
+        JSONObject transcription = content.optJSONObject("inputTranscription");
+        return transcription != null && transcription.opt("text") instanceof String text && !text.trim().isEmpty();
     }
 
     // Both sockets emit 250 ms of PCM even during silence. Playing both clocks grows
@@ -230,7 +247,7 @@ final class LiveConnection extends WebSocketListener {
         main.removeCallbacks(handoff);
         if (closed || !prepared || writeRejected) return;
         long now = SystemClock.elapsedRealtime();
-        if (active != null && !END.equals(pending.peekFirst())) {
+        if (active != null && pending.peekFirst() != END) {
             // Speech may have started during token minting or WebSocket setup.
             // The pump sends queued PCM up to the turn boundary or the hard deadline.
             long pause = pending.isEmpty() ? (streamOpen ? lastSpeech + 1500 - now : 0) : 50;
@@ -250,16 +267,18 @@ final class LiveConnection extends WebSocketListener {
         main.removeCallbacks(rotate);
         finishDrain();
         if (closed) return;
+        boolean switched = active != null;
         if (active != null) {
             draining = active;
             // Allow for a final response already in flight at promotion.
             lastTail = SystemClock.elapsedRealtime();
-            if (streamOpen) draining.send(END);
+            if (streamOpen) draining.send(END.wire());
             main.postDelayed(drain, 3000);
         }
         active = opening;
         streamOpen = false;
         opening = null;
+        if (switched && observer != null) observer.onBoundary();
         connectedAt = SystemClock.elapsedRealtime();
         main.postDelayed(stable, IDLE_MS);
         rotationDue = false;
@@ -391,6 +410,7 @@ final class LiveConnection extends WebSocketListener {
             writeRejected = false;
             active = null;
             switchBy = Long.MAX_VALUE;
+            if (observer != null) observer.onBoundary();
             finishDrain();
             // finishDrain may just have delivered partial text from the failed socket.
             if (!closed) listener.boundary();
@@ -412,12 +432,12 @@ final class LiveConnection extends WebSocketListener {
 
     // External media keeps the newest unsent audio across setup and reconnects.
     // Only this stream owns a PCM-only queue, with no turn boundaries to evict.
-    synchronized boolean sendPlayback(String frame, boolean speech) {
+    synchronized boolean sendPlayback(Frame frame, boolean speech) {
         if (active != null) return send(frame, speech);
-        if (closed || frame.length() > GAP_LIMIT) return false;
-        while (buffered + frame.length() > GAP_LIMIT) buffered -= pending.removeFirst().length();
+        if (closed || frame.wire().length() > GAP_LIMIT) return false;
+        while (buffered + frame.wire().length() > GAP_LIMIT) buffered -= pending.removeFirst().wire().length();
         pending.addLast(frame);
-        buffered += frame.length();
+        buffered += frame.wire().length();
         lastInput = SystemClock.elapsedRealtime();
         if (speech) lastSpeech = lastInput;
         schedule();
@@ -425,13 +445,17 @@ final class LiveConnection extends WebSocketListener {
     }
 
     // Only frames that OkHttp has never accepted can cross a reconnect.
-    boolean send(String frame, boolean speech) {
+    boolean send(Frame frame, boolean speech) {
         return send(frame, speech, false);
     }
 
-    synchronized boolean send(String frame, boolean speech, boolean callerBuffers) {
+    synchronized void sourceGap() {
+        if (observer != null) observer.onBoundary();
+    }
+
+    synchronized boolean send(Frame frame, boolean speech, boolean callerBuffers) {
         if (closed || !started) return false;
-        if (!END.equals(frame)) {
+        if (frame != END) {
             lastInput = SystemClock.elapsedRealtime();
             if (rotationDue && active != null) {
                 rotationDue = false;
@@ -449,21 +473,25 @@ final class LiveConnection extends WebSocketListener {
             return true;
         }
         if (speech) lastSpeech = lastInput;
-        if (prepared && !writeRejected && buffered + frame.length() > GAP_LIMIT) promote();
-        if (buffered + frame.length() > GAP_LIMIT) return false;
+        if (prepared && !writeRejected && buffered + frame.wire().length() > GAP_LIMIT) promote();
+        if (buffered + frame.wire().length() > GAP_LIMIT) return false;
         pending.addLast(frame);
-        buffered += frame.length();
+        buffered += frame.wire().length();
         if (active == null) schedule();
         else if (prepared && !writeRejected && buffered >= GAP_LIMIT / 2) promote();
         else if (pending.size() == 1) flush();
         return !closed;
     }
 
-    private boolean write(String frame) {
-        boolean ending = END.equals(frame);
+    private boolean write(Frame frame) {
+        boolean ending = frame == END;
         if (ending && !streamOpen) return true;
-        if (active.send(frame)) {
+        if (active.send(frame.wire())) {
             streamOpen = !ending;
+            if (observer != null) {
+                if (ending) observer.onBoundary();
+                else observer.onFrame(frame);
+            }
             return true;
         }
         // OkHttp can reject a send just before delivering the close code. Keep socket
@@ -476,7 +504,7 @@ final class LiveConnection extends WebSocketListener {
     private synchronized void flush() {
         main.removeCallbacks(pump);
         while (!closed && !writeRejected && active != null && !pending.isEmpty()) {
-            if (prepared && END.equals(pending.peekFirst())) {
+            if (prepared && pending.peekFirst() == END) {
                 // promote() appends END after accepted PCM even on a backed-up writer.
                 promote();
                 return;
@@ -486,7 +514,7 @@ final class LiveConnection extends WebSocketListener {
                 return;
             }
             if (!write(pending.peekFirst())) return;
-            buffered -= pending.removeFirst().length();
+            buffered -= pending.removeFirst().wire().length();
         }
     }
 
@@ -518,5 +546,6 @@ final class LiveConnection extends WebSocketListener {
         if (active != null) active.cancel();
         finishDrain();
         pending.clear();
+        if (observer != null) observer.close();
     }
 }

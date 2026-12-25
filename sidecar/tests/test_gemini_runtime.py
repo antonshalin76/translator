@@ -1,4 +1,7 @@
 import asyncio
+import json
+from pathlib import Path
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -6,6 +9,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+
+from translator_sidecar.vad import VadObserver
 
 from translator_sidecar.gemini_provider import (
     GEMINI_INPUT_FRAME_BYTES,
@@ -135,6 +140,54 @@ def test_missing_api_key_fails_closed_without_leaking_secrets() -> None:
         with pytest.raises(GeminiProviderProtocolError, match="provider_auth_failed"):
             await provider.open_session(req, publish)
         assert published == []
+
+    asyncio.run(run())
+
+
+def test_quiet_reply_reaches_live_without_waiting_for_another_frame() -> None:
+    async def run() -> None:
+        mic, speaker = FakeLiveSession([]), FakeLiveSession([])
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            yield mic if req.direction_id == AudioDirection.MICROPHONE else speaker
+
+        async def publish(batch, commit):
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "offline"},
+            session_factory=factory,
+        )
+        async def send(frame, live):
+            await provider.submit_frame(frame)
+            async with asyncio.timeout(3):
+                while len(live.sent_audio) <= frame.sequence:
+                    await asyncio.sleep(0)
+            wire, mime = live.sent_audio[frame.sequence]
+            assert (len(wire), mime) == (len(frame.pcm), "audio/pcm;rate=16000")
+            return wire
+
+        req, stream, turn = make_open_request(), uuid4(), uuid4()
+        other = make_open_request().model_copy(update={"direction_id": AudioDirection.SPEAKER})
+        try:
+            await provider.open_session(req, publish)
+            await provider.open_session(other, publish)
+            for i, level in enumerate([0] * 75 + [48, 100, 210, 240, 200]):
+                pulse = level.to_bytes(2, "little") * 10 + bytes(80)
+                pulse += (-level).to_bytes(2, "little", signed=True) * 10 + bytes(80)
+                pcm = (pulse * 4)[:GEMINI_INPUT_FRAME_BYTES]
+                frame = make_input_frame(req, stream, turn, i).model_copy(update={"pcm": pcm})
+                wire = await send(frame, mic)
+                assert frame.pcm == pcm
+                if i < 78:
+                    assert wire == pcm
+            assert int.from_bytes(wire[:2], "little") == 1600
+            frame = make_input_frame(other, uuid4(), uuid4(), 0).model_copy(update={"pcm": pcm})
+            assert await send(frame, speaker) == pcm
+        finally:
+            await provider.shutdown()
 
     asyncio.run(run())
 
@@ -1356,5 +1409,645 @@ def test_resumed_reload_clears_uncommitted_partial_audio_remainder() -> None:
             )
         )
         await provider.wait_publications(req.session_id)
+
+    asyncio.run(run())
+
+
+def test_vad_observer_observes_sent_pcm_once_on_retry_rotations_long_gaps_and_transcripts(
+    tmp_path: Path,
+) -> None:
+    class _FixedScorer:
+        def __init__(self, prob: float) -> None:
+            self._prob = prob
+
+        def score(self, input_tensor) -> float:
+            return self._prob
+
+        def reset(self) -> None:
+            return None
+
+    async def run() -> None:
+        clock = [10_000_000_000]
+
+        def now_ns() -> int:
+            return clock[0]
+
+        created: list[VadObserver] = []
+        report_dir = tmp_path / "runtime"
+
+        def make_observer(direction: str) -> VadObserver:
+            obs = VadObserver(
+                direction,
+                environ={"XDG_RUNTIME_DIR": str(report_dir)},
+                scorer_factory=lambda: _FixedScorer(0.0),
+            )
+            created.append(obs)
+            return obs
+
+        live_1 = FakeLiveSession([], send_error=ConnectionError("socket reset"))
+        live_2 = FakeLiveSession(
+            [
+                # Non-empty text must be observed even when debug_text_enabled=False,
+                # without retaining text or publishing transcript deltas.
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        input_transcription=SimpleNamespace(
+                            text="CONFIDENTIAL_SPOKEN_PHRASE",
+                            language_code="en-US",
+                        )
+                    )
+                ),
+                # Language-only / empty text must NOT count as transcript events.
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        input_transcription=SimpleNamespace(language_code="en-US")
+                    )
+                ),
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        input_transcription=SimpleNamespace(text="   ")
+                    )
+                ),
+            ]
+        )
+        connects = 0
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            nonlocal connects
+            connects += 1
+            yield live_1 if connects == 1 else live_2
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(
+                input_batch_ms=40,
+                input_idle_flush_ms=50,
+                reconnect_backoff_base_s=0.01,
+            ),
+            environ={"GEMINI_API_KEY": "AIzaSecretKey"},
+            session_factory=factory,
+            vad_observer_factory=make_observer,
+            now_ns=now_ns,
+        )
+        req = make_open_request(debug_text_enabled=False)
+        batches: list[tuple[object, ...]] = []
+
+        async def publish(batch, commit):
+            batches.append(batch)
+            commit()
+
+        await provider.open_session(req, publish)
+        # Lazy: no observer created before audio or transcription arrives.
+        assert created == []
+
+        stream_id = uuid4()
+        utterance_id = uuid4()
+        # Submit 2 frames (40ms = 640 samples): live_1 fails send_realtime_input,
+        # reconnects to live_2, and retries pending_input_batch once.
+        f0 = make_input_frame(req, stream_id, utterance_id, 0)
+        f1 = make_input_frame(req, stream_id, utterance_id, 1)
+        await provider.submit_frame(f0)
+        await provider.submit_frame(f1)
+
+        for _ in range(50):
+            if live_2.sent_audio and created and created[0].snapshot()["transcript_events"] == 1:
+                break
+            await asyncio.sleep(0.02)
+
+        assert connects == 2
+        assert live_1.sent_audio == []
+        assert len(live_2.sent_audio) == 1
+        assert live_2.sent_audio[0][0] == f0.pcm + f1.pcm
+
+        # Advance clock past long-gap threshold (3s >= 2s) and send 2 more frames.
+        clock[0] += 3_000_000_000
+        f2 = make_input_frame(req, stream_id, utterance_id, 2)
+        f3 = make_input_frame(req, stream_id, utterance_id, 3)
+        await provider.submit_frame(f2)
+        await provider.submit_frame(f3)
+
+        for _ in range(50):
+            if len(live_2.sent_audio) == 2:
+                break
+            await asyncio.sleep(0.02)
+
+        assert live_2.sent_audio[1][0] == f2.pcm + f3.pcm
+
+        live_2.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(
+                session_id=req.session_id,
+                reason=CloseRequestReason.USER_STOP,
+            )
+        )
+        await provider.wait_publications(req.session_id)
+
+        assert len(created) == 1
+        assert created[0].join(timeout=3.0)
+        report_file = report_dir / "translator" / "vad-microphone.json"
+        raw_text = report_file.read_text(encoding="utf-8")
+        assert "CONFIDENTIAL_SPOKEN_PHRASE" not in raw_text
+        assert "AIzaSecretKey" not in raw_text
+        assert str(req.session_id) not in raw_text
+
+        data = json.loads(raw_text)
+        # 4 frames * 320 samples = 1280 accepted (failed send was NOT double-counted).
+        assert data["direction"] == "microphone"
+        assert data["accepted_samples"] == 1280
+        # 2 contiguous 640-sample sequences separated by long-gap reset -> 1 window (512) each.
+        assert data["analysed_samples"] == 1024
+        assert data["unanalysed_samples"] == 256
+        assert data["discontinuities"] == 1
+        assert data["transcript_events"] == 1
+        assert data["transcript_in_projected_inactivity"] == 1
+        # debug_text_enabled=False -> still no transcript deltas published to daemon.
+        assert not any(
+            isinstance(e, ProviderTranscriptDelta)
+            for b in batches
+            for e in b
+        )
+
+    asyncio.run(run())
+
+
+def test_vad_observer_terminates_on_failed_open_auth_error_and_cancellation() -> None:
+    class _ZeroScorer:
+        def score(self, input_tensor) -> float:
+            return 0.0
+
+        def reset(self) -> None:
+            return None
+
+    async def run() -> None:
+        # 1) Failed initial open never creates an observer.
+        created_fail: list[VadObserver] = []
+
+        @asynccontextmanager
+        async def failing_factory(req, api_key, resumption_handle):
+            raise RuntimeError("401 UNAUTHENTICATED")
+            yield  # pragma: no cover
+
+        provider_fail = GeminiLiveProvider(
+            GeminiLiveConfig(),
+            environ={"GEMINI_API_KEY": "AIzaBad"},
+            session_factory=failing_factory,
+            vad_observer_factory=lambda d: created_fail.append(
+                VadObserver(d, environ={}, scorer_factory=_ZeroScorer)
+            ) or created_fail[-1],
+        )
+        req_fail = make_open_request()
+
+        async def publish(batch, commit):
+            commit()
+
+        with pytest.raises(GeminiProviderProtocolError, match="provider_auth_failed"):
+            await provider_fail.open_session(req_fail, publish)
+        assert created_fail == []
+
+        # 2) Auth error during stream closes observer cleanly.
+        created_err: list[VadObserver] = []
+        live_err = FakeLiveSession([])
+
+        @asynccontextmanager
+        async def err_factory(req, api_key, resumption_handle):
+            yield live_err
+
+        provider_err = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=err_factory,
+            vad_observer_factory=lambda d: created_err.append(
+                VadObserver(d, environ={}, scorer_factory=_ZeroScorer)
+            ) or created_err[-1],
+        )
+        req_err = make_open_request()
+        closed_events: list[ProviderSessionClosed] = []
+
+        async def publish_err(batch, commit):
+            for e in batch:
+                if isinstance(e, ProviderSessionClosed):
+                    closed_events.append(e)
+            commit()
+
+        await provider_err.open_session(req_err, publish_err)
+        await provider_err.submit_frame(make_input_frame(req_err, uuid4(), uuid4(), 0))
+        for _ in range(30):
+            if created_err:
+                break
+            await asyncio.sleep(0.01)
+        assert len(created_err) == 1
+        live_err.push(RuntimeError("401 UNAUTHENTICATED"))
+        for _ in range(40):
+            if closed_events:
+                break
+            await asyncio.sleep(0.02)
+        await provider_err.wait_publications(req_err.session_id)
+        assert created_err[0].join(timeout=3.0)
+
+        # 3) Cancelled runner closes observer cleanly.
+        created_cancel: list[VadObserver] = []
+        live_cancel = FakeLiveSession([])
+
+        @asynccontextmanager
+        async def cancel_factory(req, api_key, resumption_handle):
+            yield live_cancel
+
+        provider_cancel = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=cancel_factory,
+            vad_observer_factory=lambda d: created_cancel.append(
+                VadObserver(d, environ={}, scorer_factory=_ZeroScorer)
+            ) or created_cancel[-1],
+        )
+        req_cancel = make_open_request()
+        await provider_cancel.open_session(req_cancel, publish)
+        await provider_cancel.submit_frame(make_input_frame(req_cancel, uuid4(), uuid4(), 0))
+        for _ in range(30):
+            if created_cancel:
+                break
+            await asyncio.sleep(0.01)
+        assert len(created_cancel) == 1
+        runner = provider_cancel._require_session(req_cancel.session_id).runner_task
+        assert runner is not None
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await provider_cancel.wait_publications(req_cancel.session_id)
+        assert created_cancel[0].join(timeout=3.0)
+
+    asyncio.run(run())
+
+
+def test_vad_observer_saturation_never_blocks_pcm_transport_and_protects_stale_publication(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        report_dir = tmp_path / "xdg"
+        entered = threading.Event()
+        gate = threading.Event()
+        observers: list[VadObserver] = []
+
+        class _BlockingScorer:
+            def score(self, input_tensor) -> float:
+                entered.set()
+                gate.wait(timeout=5.0)
+                return 0.9
+
+            def reset(self) -> None:
+                return None
+
+        class _FastZeroScorer:
+            def score(self, input_tensor) -> float:
+                return 0.0
+
+            def reset(self) -> None:
+                return None
+
+        def factory_obs(direction: str) -> VadObserver:
+            if not observers:
+                obs = VadObserver(
+                    direction,
+                    environ={"XDG_RUNTIME_DIR": str(report_dir)},
+                    scorer_factory=_BlockingScorer,
+                    max_queued_bytes=1280,
+                    max_queued_items=1,
+                )
+            else:
+                obs = VadObserver(
+                    direction,
+                    environ={"XDG_RUNTIME_DIR": str(report_dir)},
+                    scorer_factory=_FastZeroScorer,
+                )
+            observers.append(obs)
+            return obs
+
+        live_1 = FakeLiveSession([])
+        live_2 = FakeLiveSession([])
+        sessions_iter = iter((live_1, live_2))
+
+        @asynccontextmanager
+        async def session_factory(req, api_key, resumption_handle):
+            yield next(sessions_iter)
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=40, input_idle_flush_ms=50),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=session_factory,
+            vad_observer_factory=factory_obs,
+        )
+
+        async def publish(batch, commit):
+            commit()
+
+        # Session 1: saturates blocked VAD observer; FakeLiveSession must receive every PCM byte unaffected.
+        req1 = make_open_request()
+        await provider.open_session(req1, publish)
+        s1_stream, s1_utt = uuid4(), uuid4()
+        sent_expected = bytearray()
+        for seq in range(8):
+            frame = make_input_frame(req1, s1_stream, s1_utt, seq)
+            sent_expected.extend(frame.pcm)
+            await provider.submit_frame(frame)
+
+        for _ in range(50):
+            if sum(len(p) for p, _ in live_1.sent_audio) == len(sent_expected):
+                break
+            await asyncio.sleep(0.02)
+        assert b"".join(p for p, _ in live_1.sent_audio) == bytes(sent_expected)
+        assert entered.wait(timeout=2.0)
+
+        # Close Session 1 while its VAD worker is still blocked on gate.
+        live_1.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req1.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req1.session_id)
+
+        # Session 2 on same direction runs, closes, and writes newer report.
+        req2 = make_open_request()
+        await provider.open_session(req2, publish)
+        s2_stream, s2_utt = uuid4(), uuid4()
+        for seq in range(2):
+            await provider.submit_frame(make_input_frame(req2, s2_stream, s2_utt, seq))
+        for _ in range(50):
+            if len(live_2.sent_audio) == 1:
+                break
+            await asyncio.sleep(0.02)
+        live_2.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req2.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req2.session_id)
+
+        assert len(observers) == 2
+        assert observers[1].join(timeout=3.0)
+        report_file = report_dir / "translator" / "vad-microphone.json"
+        session2_report = json.loads(report_file.read_text(encoding="utf-8"))
+        assert session2_report["accepted_samples"] == 640
+        assert session2_report["projected_samples"] == 0
+
+        # Release Session 1's blocked worker AFTER Session 2 published -> must not overwrite!
+        gate.set()
+        assert observers[0].join(timeout=3.0)
+        assert json.loads(report_file.read_text(encoding="utf-8")) == session2_report
+        assert observers[0].snapshot()["dropped_samples"] > 0
+
+    asyncio.run(run())
+
+
+def test_vad_observer_resets_on_transport_rotation_and_isolates_speaker_direction(
+    tmp_path: Path,
+) -> None:
+    class _ZeroScorer:
+        def score(self, input_tensor) -> float:
+            return 0.0
+
+        def reset(self) -> None:
+            return None
+
+    async def run() -> None:
+        report_dir = tmp_path / "rt"
+        observers: list[VadObserver] = []
+
+        def make_obs(direction: str) -> VadObserver:
+            obs = VadObserver(
+                direction,
+                environ={"XDG_RUNTIME_DIR": str(report_dir)},
+                scorer_factory=_ZeroScorer,
+            )
+            observers.append(obs)
+            return obs
+
+        live_1 = FakeLiveSession([])
+        live_2 = FakeLiveSession([])
+        connects = 0
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            nonlocal connects
+            connects += 1
+            yield live_1 if connects == 1 else live_2
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=40, input_idle_flush_ms=50),
+            environ={"GEMINI_API_KEY": "AIzaValid"},
+            session_factory=factory,
+            vad_observer_factory=make_obs,
+        )
+        req = make_open_request().model_copy(
+            update={"direction_id": AudioDirection.SPEAKER}
+        )
+
+        async def publish(batch, commit):
+            commit()
+
+        await provider.open_session(req, publish)
+        stream_id, utt_id = uuid4(), uuid4()
+        # Send 2 frames (640 samples) before go_away transport rotation.
+        await provider.submit_frame(make_input_frame(req, stream_id, utt_id, 0))
+        await provider.submit_frame(make_input_frame(req, stream_id, utt_id, 1))
+        for _ in range(50):
+            if live_1.sent_audio:
+                break
+            await asyncio.sleep(0.02)
+        assert len(live_1.sent_audio) == 1
+
+        # Trigger go_away -> rotates to live_2 and resets observer continuity.
+        live_1.push(SimpleNamespace(go_away=SimpleNamespace(time_left="1s")))
+        live_1.push(_STOP)
+        for _ in range(50):
+            if connects == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert connects == 2
+
+        await provider.submit_frame(make_input_frame(req, stream_id, utt_id, 2))
+        await provider.submit_frame(make_input_frame(req, stream_id, utt_id, 3))
+        for _ in range(50):
+            if live_2.sent_audio:
+                break
+            await asyncio.sleep(0.02)
+        assert len(live_2.sent_audio) == 1
+
+        live_2.push(_STOP)
+        await provider.close_session(
+            CloseProviderSession(session_id=req.session_id, reason=CloseRequestReason.USER_STOP)
+        )
+        await provider.wait_publications(req.session_id)
+
+        assert len(observers) == 1
+        assert observers[0].join(timeout=3.0)
+        report = json.loads((report_dir / "translator" / "vad-speaker.json").read_text(encoding="utf-8"))
+        assert report["direction"] == "speaker"
+        assert report["accepted_samples"] == 1280
+        assert report["analysed_samples"] == 1024
+        assert report["discontinuities"] == 1
+
+    asyncio.run(run())
+
+
+def test_vad_startup_error_cannot_interrupt_or_retry_audio() -> None:
+    async def run() -> None:
+        live = FakeLiveSession([])
+        attempts = 0
+
+        def unavailable(direction: str) -> VadObserver:
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("observer failed to start")
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            yield live
+
+        async def publish(batch, commit):
+            commit()
+
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "offline"},
+            session_factory=factory,
+            vad_observer_factory=unavailable,
+        )
+        req = make_open_request()
+        await provider.open_session(req, publish)
+        stream, turn = uuid4(), uuid4()
+        frames = [make_input_frame(req, stream, turn, i) for i in range(3)]
+        try:
+            for frame in frames:
+                await provider.submit_frame(frame)
+            for _ in range(50):
+                if len(live.sent_audio) == len(frames):
+                    break
+                await asyncio.sleep(0.01)
+            assert [p[0] for p in live.sent_audio] == [f.pcm for f in frames]
+            assert attempts == 1
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_vad_marker_during_post_gap_send_is_unclassified(tmp_path: Path, reject: bool) -> None:
+    async def run() -> None:
+        entered, resume, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class SlowLive(FakeLiveSession):
+            async def send_realtime_input(self, *, audio) -> None:
+                if len(self.sent_audio) == 2:
+                    entered.set()
+                    await resume.wait()
+                    completed.set()
+                    if reject:
+                        raise RuntimeError("401 UNAUTHENTICATED")
+                await super().send_realtime_input(audio=audio)
+
+        live = SlowLive([])
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            yield live
+
+        async def publish(batch, commit):
+            commit()
+
+        observer = VadObserver(
+            "microphone", report_path=tmp_path / "report.json",
+            scorer_factory=lambda: SimpleNamespace(score=lambda _: 0.0, reset=lambda: None),
+        )
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "offline"},
+            session_factory=factory,
+            vad_observer_factory=lambda _: observer,
+        )
+        req, stream, turn = make_open_request(), uuid4(), uuid4()
+        try:
+            await provider.open_session(req, publish)
+            session = provider._require_session(req.session_id)
+            async with asyncio.timeout(3):
+                for i in range(2):
+                    await provider.submit_frame(make_input_frame(req, stream, turn, i).model_copy(
+                        update={"pcm": bytes(GEMINI_INPUT_FRAME_BYTES)}
+                    ))
+                while observer.snapshot()["analysed_samples"] < 512:
+                    await asyncio.sleep(0.005)
+                # Evict one frame before the sender can run again.
+                for i in range(2, session.input_queue.maxsize + 3):
+                    await provider.submit_frame(make_input_frame(req, stream, turn, i))
+                await entered.wait()
+                assert session.vad_gap_offsets == [0]
+                live.push(SimpleNamespace(server_content=SimpleNamespace(
+                    input_transcription=SimpleNamespace(text="yes")
+                )))
+                while not observer.snapshot()["transcript_events"]:
+                    await asyncio.sleep(0.005)
+                resume.set()
+                await completed.wait()
+        finally:
+            resume.set()
+            await provider.shutdown()
+        assert observer.join(timeout=2)
+        assert observer.snapshot()["transcript_events"] == 1
+        assert observer.snapshot()["transcript_in_projected_inactivity"] == 0
+        assert (len(live.sent_audio) == 2) == reject
+
+    asyncio.run(run())
+
+
+def test_vad_gap_follows_inflight_audio_on_input_queue_overflow() -> None:
+    async def run() -> None:
+        entered, resume = asyncio.Event(), asyncio.Event()
+        events: list[int | str] = []
+
+        class SlowLive(FakeLiveSession):
+            async def send_realtime_input(self, *, audio) -> None:
+                entered.set()
+                await resume.wait()
+                await super().send_realtime_input(audio=audio)
+
+        live = SlowLive([])
+
+        @asynccontextmanager
+        async def factory(req, api_key, resumption_handle):
+            yield live
+
+        async def publish(batch, commit):
+            commit()
+
+        observer = SimpleNamespace(
+            audio=lambda pcm: events.append(pcm[0]),
+            reset=lambda: events.append("gap"),
+            close=lambda: None,
+        )
+        provider = GeminiLiveProvider(
+            GeminiLiveConfig(input_batch_ms=20),
+            environ={"GEMINI_API_KEY": "offline"},
+            session_factory=factory,
+            vad_observer_factory=lambda _: observer,
+        )
+        req = make_open_request()
+        await provider.open_session(req, publish)
+        stream, turn = uuid4(), uuid4()
+        capacity = provider._require_session(req.session_id).input_queue.maxsize
+        try:
+            for i in range(capacity + 2):
+                frame = make_input_frame(req, stream, turn, i).model_copy(
+                    update={"pcm": bytes([i]) * GEMINI_INPUT_FRAME_BYTES}
+                )
+                await provider.submit_frame(frame)
+                if not i:
+                    await asyncio.wait_for(entered.wait(), timeout=1)
+            resume.set()
+            for _ in range(50):
+                if len(live.sent_audio) == capacity + 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert [x[0] for x, _ in live.sent_audio] == [0, *range(2, capacity + 2)]
+            assert events == [0, "gap", *range(2, capacity + 2)]
+        finally:
+            resume.set()
+            await provider.shutdown()
 
     asyncio.run(run())

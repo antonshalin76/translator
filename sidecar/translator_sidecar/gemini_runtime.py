@@ -68,6 +68,8 @@ from .provider_contract import (
     is_local_voice_clone_tts_model,
     make_provider_error,
 )
+from .quiet_reply import QuietReply
+from .vad import VadObserver
 from .voice_clone_tts import (
     CLOUD_CLAUSE_MIN_CHARS,
     COALESCED_SEGMENT_MIN_CHARS,
@@ -90,6 +92,7 @@ SessionFactory = Callable[
 _INPUT_QUEUE_MAX_FRAMES = 16
 _MAX_LOCAL_TTS_RESTARTS = 2
 _CLOUD_PREFETCH_QUEUE_MAX_CHUNKS = 64
+_VAD_LONG_GAP_NS = 2_000_000_000
 
 
 class GeminiProviderProtocolError(ValueError):
@@ -159,7 +162,7 @@ class _GeminiSession:
     local_force_cloud_next_segment: bool = False
     voice_id: str | None = None
     publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    input_queue: asyncio.Queue[bytes | None] = field(
+    input_queue: asyncio.Queue[tuple[int, bytes] | None] = field(
         default_factory=lambda: asyncio.Queue(maxsize=_INPUT_QUEUE_MAX_FRAMES)
     )
     pending_input_batch: bytearray = field(default_factory=bytearray)
@@ -193,6 +196,12 @@ class _GeminiSession:
     startup_error: BaseException | None = None
     resumption_handle: str | None = None
     mapper: GeminiEventMapper | None = None
+    quiet_reply: QuietReply = field(default_factory=QuietReply)
+    vad_observer: VadObserver | None = None
+    vad_started: bool = False
+    last_vad_audio_ns: int | None = None
+    vad_next_sequence: int = 0
+    vad_gap_offsets: list[int] = field(default_factory=list)
 
 
 class GeminiLiveProvider:
@@ -205,6 +214,7 @@ class GeminiLiveProvider:
         tts_stream_factory: TtsStreamFactory | None = None,
         tts_scheduler: VoiceCloneTtsScheduler | None = None,
         local_tts_client: LocalTtsWorkerClient | None = None,
+        vad_observer_factory: Callable[[str], VadObserver] | None = None,
         now_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         self._config = config or GeminiLiveConfig()
@@ -220,6 +230,7 @@ class GeminiLiveProvider:
             if local_tts_client is not None
             else LocalTtsWorkerClient.from_env(self._environ)
         )
+        self._vad_observer_factory = vad_observer_factory
         self._now_ns = now_ns
         self._sessions: dict[UUID, _GeminiSession] = {}
         self._event_sequences: dict[UUID, int] = {}
@@ -432,22 +443,41 @@ class GeminiLiveProvider:
         if session.runner_task is not None and not session.runner_task.done():
             session.runner_task.cancel()
             await asyncio.gather(session.runner_task, return_exceptions=True)
+        if session.vad_observer is not None:
+            session.vad_observer.close()
         self._sessions.pop(session.request.session_id, None)
         self._event_sequences.pop(session.request.session_id, None)
+
+    def _get_vad_observer(self, session: _GeminiSession) -> VadObserver | None:
+        if session.closed or session.close_requested or session.vad_started:
+            return session.vad_observer
+        session.vad_started = True
+        # Failure to allocate an analysis worker must never restart the Live session.
+        try:
+            direction = session.request.direction_id.value
+            if self._vad_observer_factory is not None:
+                session.vad_observer = self._vad_observer_factory(direction)
+            else:
+                session.vad_observer = VadObserver(direction, environ=self._environ)
+        except Exception:
+            return None
+        return session.vad_observer
 
     async def submit_frame(self, frame: ProviderInputFrame) -> None:
         session = self._require_session(frame.session_id)
         if session.close_requested or session.closed:
             return
         self._validate_frame(session, frame)
+        pcm = session.quiet_reply.apply(frame.pcm, frame.capture_monotonic_ns)
+        chunk = (frame.sequence, pcm)
         try:
-            session.input_queue.put_nowait(frame.pcm)
+            session.input_queue.put_nowait(chunk)
         except asyncio.QueueFull:
             # Drop oldest queued frame to keep live call audio bounded and low-latency.
             with contextlib.suppress(asyncio.QueueEmpty):
                 session.input_queue.get_nowait()
             with contextlib.suppress(asyncio.QueueFull):
-                session.input_queue.put_nowait(frame.pcm)
+                session.input_queue.put_nowait(chunk)
 
     async def cancel_utterance(self, request: CancelUtterance) -> None:
         self._require_session(request.session_id)
@@ -580,6 +610,9 @@ class GeminiLiveProvider:
                         first_connect = False
                         session.ready_event.set()
                     else:
+                        if session.vad_observer is not None:
+                            session.vad_observer.reset()
+                        session.last_vad_audio_ns = None
                         async with session.publish_lock:
                             session.source_language = None
                             session.current_turn_id += 1
@@ -700,6 +733,8 @@ class GeminiLiveProvider:
                 session.requested_close_reason or SessionCloseReason.USER_STOP,
             )
         finally:
+            if session.vad_observer is not None:
+                session.vad_observer.close()
             await self._stop_tts_worker(session)
             session.closed = True
             session.ready_event.set()
@@ -1993,17 +2028,43 @@ class GeminiLiveProvider:
                 if allow_tentative and delay_ms is None:
                     maybe_prepare_tentative_draft()
 
+        vad_send_pending = False
+
         async def send_pending() -> None:
+            nonlocal vad_send_pending
             if not session.pending_input_batch:
                 return
             payload = bytes(session.pending_input_batch)
+            # A failed send stays unresolved until this connection is replaced.
+            vad_send_pending = True
             await live_session.send_realtime_input(
                 audio=types.Blob(
                     data=payload,
                     mime_type=f"audio/pcm;rate={GEMINI_INPUT_RATE_HZ}",
                 )
             )
+            vad_send_pending = False
             del session.pending_input_batch[: len(payload)]
+            gaps = session.vad_gap_offsets
+            session.vad_gap_offsets = []
+            observer = self._get_vad_observer(session)
+            if observer is not None:
+                now = self._now_ns()
+                if (
+                    session.last_vad_audio_ns is not None
+                    and (now - session.last_vad_audio_ns) >= _VAD_LONG_GAP_NS
+                ):
+                    observer.reset()
+                session.last_vad_audio_ns = now
+                # A queue eviction may race an in-flight send or occur halfway
+                # through a batch. Split only the analysis copy at that offset.
+                start = 0
+                for gap in gaps:
+                    if gap > start:
+                        observer.audio(payload[start:gap])
+                    observer.reset()
+                    start = gap
+                observer.audio(payload[start:])
 
         async def sender() -> None:
             max_batch_bytes = GEMINI_INPUT_FRAME_BYTES * max(
@@ -2025,7 +2086,11 @@ class GeminiLiveProvider:
                     await send_pending()
                     return
 
-                session.pending_input_batch.extend(chunk)
+                sequence, pcm = chunk
+                if sequence != session.vad_next_sequence:
+                    session.vad_gap_offsets.append(len(session.pending_input_batch))
+                session.vad_next_sequence = sequence + 1
+                session.pending_input_batch.extend(pcm)
                 if len(session.pending_input_batch) >= max_batch_bytes:
                     await send_pending()
 
@@ -2046,6 +2111,13 @@ class GeminiLiveProvider:
                     if has_go_away(message):
                         go_away_seen = True
                     server_content = getattr(message, "server_content", None)
+                    if _has_input_transcription_text(server_content):
+                        observer = self._get_vad_observer(session)
+                        if observer is not None:
+                            if vad_send_pending or session.vad_gap_offsets:
+                                observer.unclassified_transcripts(1)
+                            else:
+                                observer.transcript()
                     turn_done = _is_interaction_complete(server_content)
                     pocket_tts = (
                         segmenter is not None
@@ -2501,6 +2573,16 @@ class GeminiLiveProvider:
         next_value = self._event_sequences.get(session_id, 0) + 1
         self._event_sequences[session_id] = next_value
         return next_value
+
+
+def _has_input_transcription_text(server_content: Any) -> bool:
+    if server_content is None:
+        return False
+    in_tr = getattr(server_content, "input_transcription", None)
+    if in_tr is None:
+        return False
+    in_text = getattr(in_tr, "text", None)
+    return isinstance(in_text, str) and bool(in_text.strip())
 
 
 def _has_native_audio(server_content: Any) -> bool:

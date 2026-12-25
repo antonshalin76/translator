@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -ne 0 ]]; then
+    echo 'Usage: translator-vad-assets' >&2
+    exit 2
+fi
+dir="${TRANSLATOR_VAD_DIR:-$HOME/.cache/translator/vad}"
+file="$dir/silero_vad_v6.onnx"
+hash=4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2
+url=https://raw.githubusercontent.com/SYSTRAN/faster-whisper/v1.2.1/faster_whisper/assets/silero_vad_v6.onnx
+check_sha() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$hash" "$1" | sha256sum --check --status
+    else
+        printf '%s  %s\n' "$hash" "$1" | shasum -a 256 --check --status
+    fi
+}
+if [[ -f "$file" ]] && check_sha "$file"; then
+    exit 0
+fi
+mkdir -p "$dir"
+tmp=$(mktemp "$file.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+curl --fail --silent --show-error --location --retry 2 "$url" -o "$tmp"
+if ! check_sha "$tmp"; then
+    echo "SHA-256 mismatch for $file" >&2
+    exit 1
+fi
+mv -- "$tmp" "$file"
+trap - EXIT

@@ -18,6 +18,7 @@ final class PlaybackStream {
     private final Supplier<LiveConnection> connect;
     private final IntConsumer status;
     private volatile LiveConnection current;
+    private QuietReply reply;
     private long lastSound;
     private boolean closed;
 
@@ -48,6 +49,7 @@ final class PlaybackStream {
                 int error = current.pausePlayback();
                 if (error != 0) return error;
                 current = null;
+                reply = null;
                 status.accept(R.string.status_waiting_audio);
             }
             captured = 0;
@@ -66,9 +68,10 @@ final class PlaybackStream {
         if (current == null) {
             if (!frameSound) return 0;
             current = connect.get();
+            reply = new QuietReply();
             status.accept(R.string.status_connecting);
         }
-        return current.sendPlayback(LiveTranslation.audioFrame(pcm), ZoomClassifier.audible(pcm))
+        return current.sendPlayback(LiveTranslation.audioFrame(reply.apply(pcm, now)), ZoomClassifier.audible(pcm))
                 ? 0 : current.sendError();
     }
 

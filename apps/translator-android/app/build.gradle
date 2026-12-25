@@ -22,8 +22,25 @@ def prepareZoomTests = tasks.register('prepareZoomTests', Exec) {
     dependsOn prepareZoom
     commandLine '../../../scripts/translator-zoom-assets', '--test'
 }
+def vadObserver = providers.gradleProperty('vadObserver').map { it != 'false' }.orElse(true).get()
+def vadDir = providers.environmentVariable('TRANSLATOR_VAD_DIR').orElse('').map {
+    it.isEmpty() ? new File(System.getProperty('user.home'), '.cache/translator/vad') : file(it)
+}
+def prepareVad = vadObserver ? tasks.register('prepareVad', Exec) {
+    commandLine '../../../scripts/translator-vad-assets'
+} : null
+def packageVadModel = vadObserver ? tasks.register('packageVadModel', Sync) {
+    dependsOn prepareVad
+    from(vadDir.map { new File(it, 'silero_vad_v6.onnx') }) {
+        into 'com/translator/audio'
+    }
+    into layout.buildDirectory.dir('generated/vad-resources')
+} : null
 tasks.configureEach {
-    if (name == 'preBuild') dependsOn prepareZoom
+    if (name == 'preBuild') {
+        dependsOn prepareZoom
+        if (packageVadModel != null) dependsOn packageVadModel
+    }
     if (name.endsWith('AndroidTestAssets')) dependsOn prepareZoomTests
 }
 
@@ -35,12 +52,13 @@ android {
         applicationId 'com.translator.audio'
         minSdk 26
         targetSdk 36
-        versionCode 8
-        versionName '0.6.1'
+        versionCode 9
+        versionName '0.6.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'BROKER_URL', groovy.json.JsonOutput.toJson(brokerUrl.get())
         buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', groovy.json.JsonOutput.toJson(googleClientId.get())
         buildConfigField 'boolean', 'SYSTEM_MICROPHONE', 'false'
+        buildConfigField 'boolean', 'VAD_OBSERVER', vadObserver.toString()
         ndk {
             abiFilters 'arm64-v8a', 'x86_64'
         }
@@ -51,12 +69,17 @@ android {
     }
 
     sourceSets.main.assets.srcDir new File(zoomAssets, 'model')
+    if (packageVadModel != null) {
+        sourceSets.main.resources.srcDir packageVadModel
+    }
     if (pocket) {
         sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('pocket')
         packaging.jniLibs.useLegacyPackaging = true
         packaging.jniLibs.keepDebugSymbols += ['**/libtranslator_pocket.so']
     }
     sourceSets.androidTest.assets.srcDir new File(zoomAssets, 'samples')
+    // Match abiFilters before mergeDebugNativeLibs: sherpa's unused x86 ABI ships a duplicate libonnxruntime.so.
+    packaging.jniLibs.excludes += ['lib/x86/**']
     androidResources { noCompress += 'onnx' }
     if (systemSdk.isPresent()) {
         flavorDimensions 'audioRouting'
@@ -98,6 +121,7 @@ if (systemSdk.isPresent()) {
 
 dependencies {
     implementation files(new File(zoomAssets, 'lib/sherpa-onnx-static-link-onnxruntime-2.0.4.aar')).builtBy(prepareZoom)
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.28.0'
     implementation 'androidx.webkit:webkit:1.14.0'
     implementation 'androidx.credentials:credentials:1.5.0'
     implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
