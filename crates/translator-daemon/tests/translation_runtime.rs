@@ -99,6 +99,7 @@ fn incoming_live_session_follows_the_source_until_stop() {
     // Only the child test process sees the fake audio tools.
     let Ok(dir) = env::var("TRANSLATOR_FAKE_PULSE") else {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let script = |file: &str, body: &str| {
             let path = dir.path().join(file);
             fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
